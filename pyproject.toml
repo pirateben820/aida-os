@@ -36,6 +36,8 @@ dependencies = [
     "sentence-transformers>=3",
     # Terminal UI for setup wizard
     "rich>=13",
+    # Identity system — lives in id/ as its own package; installed
+    # alongside by the installer: pip install -e ./id[full]
 ]
 
 [project.optional-dependencies]

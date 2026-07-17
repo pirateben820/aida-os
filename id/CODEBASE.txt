@@ -1,0 +1,2280 @@
+﻿AIDA-ID CODEBASE DUMP - every source file, concatenated for AI reading.
+Read CLAUDE.md for the map, docs/HANDBOOK.md for how to change everything.
+Binary assets (identity/assets/*.png, card.html) omitted.
+
+==============================================================================
+FILE: id/pyproject.toml
+==============================================================================
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aida-id"
+version = "0.1.0"
+description = ".id — signed identity files, AIN citizen numbers, trust ledger, and the visual card for AIDA OS"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+# Real Ed25519 signing + Tor onion anchor verification.
+# Without this extra: HMAC dev-fallback signing, no onion proofs —
+# AIN validation, ledger, and enrollment logic still work everywhere.
+full = [
+    "cryptography>=42",
+    "pysocks>=1.7",
+]
+
+[project.scripts]
+aida-id = "identity.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["identity*"]
+
+[tool.setuptools.package-data]
+identity = ["assets/*.html", "assets/*.png", "example.id"]
+
+==============================================================================
+FILE: id/README.md
+==============================================================================
+# id/ — the AIDA identity system
+
+Everything identity lives in this folder. Installable on its own:
+
+```bash
+pip install -e ./id            # lite — AIN validation, ledger, enrollment logic
+pip install -e "./id[full]"    # + Ed25519 signing, Tor onion proofs
+```
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `identity/` | The Python package (`import identity`) |
+| `identity/model.py` | `.id` file format — payload, capabilities, agreements, stamps |
+| `identity/issuer.py` | Issue/revoke sessions, permanent AIN registry |
+| `identity/ain.py` | AIDA Identity Number — the citizen number, offline checksum |
+| `identity/ledger.py` | Hash-chain audit trail (blockchain-style, free, local) |
+| `identity/trust.py` | Trust score 0–10, event deltas, rank tiers |
+| `identity/onion.py` | Tor onion anchor — what makes an id REAL |
+| `identity/enroll.py` | The funnel: guest → local → verified → real → member |
+| `identity/verify.py` | Signature + expiry verification |
+| `identity/cli.py` | `aida-id` command |
+| `identity/assets/` | card.html + tier backgrounds + default avatars |
+| `card/` | Card dev workspace — art prompts, generator, local server |
+| `docs/identity.md` | Full format spec |
+| `examples/` | Discord bot gate, website checks |
+
+## The 30-second tour
+
+```python
+from identity import ain, ledger, load
+from identity.enroll import PlaceRequirement, check_admission
+
+id_file = load()                      # reads $AIDA_SESSION
+print(id_file.payload.ain)            # AIDA-7K3M-XR9P-2QW4-J
+print(id_file.grade())                # "real" (onion verified) or "local"
+
+ain.validate("AIDA-7K3M-XR9P-2QW4-J") # offline checksum — no network
+
+ok, missing = check_admission(id_file, PlaceRequirement(
+    place_id="discord:guild/123", min_stage="real",
+    required_agreements=["discord-conduct-v1"],
+))
+```
+
+## Node API (what bots and websites call)
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /identity/lookup/{ain}` | Public record — rank, trust, agreements. Never email/capabilities. |
+| `POST /identity/admission` | "Can this AIN enter my place?" → ok or exact to-do list |
+| `POST /identity/onion/challenge` | Start proving you own an onion address |
+| `POST /identity/onion/verify` | Node fetches proof over Tor → id becomes REAL |
+| `GET /identity/ledger/{ain}` | Full tamper-evident history |
+
+## View the card
+
+```bash
+aida-id card        # opens identity/assets/card.html in your browser
+```
+
+Rank tiers: **Crew** (0–2) → **Pathfinder** (3–5) → **Captain** (6–8) → **Admiral** (9–10).
+Grades: **LOCAL** (this node only) → **REAL** (Tor onion anchor verified — network-wide trust).
+
+==============================================================================
+FILE: id/CLAUDE.md
+==============================================================================
+# aida-id — AI Developer Reference
+
+You are looking at the AIDA OS identity system. It is self-contained:
+nothing here imports from the rest of AIDA OS. Read this file first,
+then `CODEBASE.txt` for every line of source in one place.
+
+## What this system is
+
+A signed digital identity ("`.id` file") for users of AIDA OS — like a
+passport + SSN + login cookie in one. Users get a **visual card**
+(identity/assets/card.html) and a permanent **AIN** citizen number that
+external services (Discord bots, websites) use to check rank and
+privileges without ever seeing private data.
+
+## Core concepts — read in this order
+
+1. **`.id` file** (`identity/model.py`) — signed JSON at
+   `/run/aida/sessions/<session_id>.id`. Payload holds all claims;
+   Ed25519 signature makes it tamper-evident. `IdentityFile` is the
+   top-level object; `IdPayload` is the claims.
+
+2. **AIN** (`identity/ain.py`) — `AIDA-XXXX-XXXX-XXXX-C`, permanent
+   citizen number. Crockford base-32, last char is a checksum so bots
+   validate format OFFLINE. Assigned once (`issuer._ain_for_uid`),
+   survives reinstalls via `/var/lib/aida/ain_registry.json`.
+
+3. **Trust score** (`identity/trust.py`) — 0–10, moved by events
+   (`EVENTS` dict: first_login +2, capability_violation -2, ...).
+   Score maps to rank tiers: crew 0–2, pathfinder 3–5, captain 6–8,
+   admiral 9–10 (`rank_for_score`). Every change re-signs the file.
+
+4. **Ledger** (`identity/ledger.py`) — per-AIN hash chain (blockchain
+   without the blockchain) at `/var/lib/aida/ledger/<ain>.chain`.
+   JSON-lines; each block holds sha256 of the previous. Append-only,
+   `verify_chain()` detects tampering, `anchor()` returns tip hash for
+   free external timestamping.
+
+5. **Onion anchor** (`identity/onion.py`) — what makes an id REAL
+   instead of LOCAL. A v3 .onion address IS an Ed25519 pubkey. Owner
+   proves control via challenge-response: node gives a random string,
+   user serves it at `http://<onion>/.aida/proof`, node fetches over
+   Tor (SOCKS5 127.0.0.1:9050). `IdentityFile.grade()` returns
+   "real"/"local" — computed from proofs, never stored as a flag.
+
+6. **Enrollment funnel** (`identity/enroll.py`) —
+   `guest → local → verified → real`, then per-place membership.
+   `PlaceRequirement` = a community's door policy (min stage, required
+   signed agreements, min trust). `check_admission()` returns
+   (ok, missing-steps list). The missing list is shown to users as
+   their to-do list.
+
+7. **Agreements** (`model.SignedAgreement`) — user signs sha256 of the
+   exact terms text with their own key. Provable acceptance; services
+   gate on agreement ids.
+
+## API surface (implemented in the host daemon, aidad/api.py)
+
+- `GET  /identity/lookup/{ain}` → `IdentityFile.public_record()` only
+- `POST /identity/admission` → ok / missing list
+- `POST /identity/onion/challenge` + `/verify` → REAL upgrade
+- `GET  /identity/ledger/{ain}` → full chain + validity
+
+## Invariants — do not break these
+
+- **Default deny**: a capability must be in `capabilities.can`;
+  `cannot` beats `can` (`IdentityFile.can()`).
+- **`public_record()` must never leak** email, capabilities,
+  session_id, or keys. That is the entire privacy model.
+- **AIN is permanent** — never regenerate for an existing uid.
+- **Ledger is append-only** — never rewrite blocks; fixes are new blocks.
+- **Grade is computed** (`grade()`, `enroll.stage_of()`) — never store
+  a "real" boolean anyone could flip.
+- **Signature covers canonical bytes** — sorted keys, no whitespace
+  (`canonical_bytes()`). Any payload change requires re-signing.
+- Dev fallback (no `cryptography` installed) signs with HMAC — fine
+  for dev, NOT verifiable across machines. `[full]` extra fixes that.
+
+## Install & test
+
+```bash
+pip install -e ".[full]"     # from this folder
+aida-id new tester           # issue a dev id (needs writable /run/aida)
+aida-id validate AIDA-7K3M-XR9P-2QW4-J
+aida-id card                 # open the visual card
+```
+
+Pass `--session-dir ./tmp` to any command on non-Linux machines.
+
+## The card (identity/assets/card.html)
+
+Self-contained HTML — all art embedded as base64. Four tier
+backgrounds and four default avatars (AI-generated, anonymous).
+Front: photo, name, AIN, rank badge, LOCAL/REAL grade seal, trust bar,
+stamps. Back: capabilities, agreement chips, onion address, key
+fingerprint. `card/` folder holds the art pipeline (prompts.yaml +
+generate.py, Pollinations.ai, free).
+
+==============================================================================
+FILE: id/docs/HANDBOOK.md
+==============================================================================
+# The aida-id Handbook
+
+How everything works, and how to change everything.
+Read `CLAUDE.md` for the AI-oriented summary; this is the human manual.
+
+---
+
+## Part 1 — How the system works
+
+### 1.1 The big picture
+
+```
+                    enrollment                        the world
+ ┌─────────┐   username/password    ┌──────────┐   AIN lookup   ┌─────────────┐
+ │  user   │ ─────────────────────► │ .id file │ ◄───────────── │ Discord bot │
+ └─────────┘                        │ (signed) │                │  website    │
+      │  verify email/discord       └──────────┘                │ other node  │
+      │  prove tor onion                  │                     └─────────────┘
+      ▼                                   ▼
+  more trust,                    ┌──────────────────┐
+  higher grade                   │ ledger (per AIN) │  every event, hash-chained
+                                 └──────────────────┘
+```
+
+- At **login** the system issues a signed `.id` file (`identity/issuer.py`).
+- The file holds all claims: who you are, your **AIN** (permanent citizen
+  number), rank, trust score, capabilities, signed agreements, stamps.
+- **External services** never read the file — they call your node's API
+  with your AIN and get only the public subset.
+- **Everything that happens** is appended to a per-AIN hash chain
+  (`identity/ledger.py`). Nobody can edit history unnoticed.
+
+### 1.2 The trust loop
+
+`aidad` (the daemon) watches the system and fires events
+(`aidad/trust_watcher.py` in the main repo):
+
+| Event | Δ | Fired when |
+|---|---|---|
+| first_login | +2 | first ever login on this machine |
+| uptime_7d | +2 | node online 7 consecutive days |
+| clean_session | +1 | session expired naturally |
+| stamp_earned | +1 | new achievement stamp |
+| log_streak_30 | +1 | 30-day unbroken log stream |
+| config_write_ok | +1 | successful config change |
+| session_force_killed | -1 | session revoked early |
+| log_gap | -1 | log stream broke |
+| capability_violation | -2 | denied capability attempted |
+| signature_tamper | -3 | .id signature check failed |
+
+Score is clamped 0–10 and maps to rank:
+**crew** 0–2 · **pathfinder** 3–5 · **captain** 6–8 · **admiral** 9–10.
+
+### 1.3 Grades: LOCAL vs REAL
+
+- **LOCAL** — valid on the issuing node only.
+- **REAL** — the user proved they own a Tor v3 onion address
+  (challenge-response, `identity/onion.py`). Because a v3 address *is*
+  an Ed25519 public key, any node on Earth can independently re-verify.
+  `IdentityFile.grade()` computes this — it is never a stored flag.
+
+### 1.4 The enrollment funnel
+
+```
+guest → local → verified → real → member(place)
+```
+
+Communities ("places") declare requirements (`identity/enroll.py`):
+minimum stage, required signed agreements, minimum trust. The
+admission API answers ok/not-ok **plus the exact missing steps** —
+show that list to the user as their quest log.
+
+### 1.5 The card
+
+`identity/assets/card.html` — self-contained visual renderer.
+Six designs: 4 rank tiers + Founder + Agent. Front: photo, name, AIN,
+rank badge, LOCAL/REAL seal, trust bar, stamps, barcode. Back:
+capabilities, agreement chips, key fingerprint, onion anchor, QR code.
+
+---
+
+## Part 2 — How to change everything
+
+### 2.1 Per-person customization
+
+Each person's card is driven entirely by their `.id` payload. Set
+these at issue time (`issuer.issue(...)`) or store per-user defaults
+in your user database:
+
+| What | Field | Notes |
+|---|---|---|
+| Name on card | `display_name` | anything, shown big on front |
+| Subtitle/title | `title` | e.g. "Systems Navigator" — pure flavor, pick per person |
+| Photo | `avatar_url` | path to their image; empty = tier default avatar |
+| Card background | `card_art_url` | per-user art; empty = tier default background |
+| Art prompt | `card_art_prompt` | store the prompt used, regenerate any time |
+| Home node label | `node` | shown top-left, e.g. "NODE-B7C1" |
+| Rank label | `rank` | normally derived from trust score — override for special ranks |
+| Roles | `roles` | freeform list, checked by your own policy |
+| Capabilities | `capabilities.can / cannot` | THE permission system — see 2.2 |
+
+**Personal AI-generated portraits**: `card/generate.py` shows the
+pattern — Pollinations.ai is free, no key. Seed with the user's AIN
+for a reproducible, unique portrait:
+
+```python
+seed = int(hashlib.sha256(ain.encode()).hexdigest()[:8], 16) % 100000
+url = f"https://image.pollinations.ai/prompt/{quote(user_prompt)}?width=256&height=256&seed={seed}&model=flux&nologo=true"
+```
+
+### 2.2 Changing capabilities per person
+
+Default deny: a capability works only if it's in `can` and not in
+`cannot`. Grant at issue time:
+
+```python
+from identity.issuer import issue
+from identity.model import CapabilityGrant
+
+issue(
+    username="alice",
+    display_name="Alice",
+    capabilities=CapabilityGrant(
+        can=["read_system_status", "view_logs", "write_config"],
+        cannot=["system_commands"],
+    ),
+)
+```
+
+Checking anywhere: `id_file.can("write_config")`.
+Names are freeform strings — define your own vocabulary and keep it
+consistent with `config/agents.yaml` in the main repo.
+
+### 2.3 Changing trust events and rank thresholds
+
+- Add/remove/re-weight events: edit `EVENTS` in `identity/trust.py`.
+- Change tier boundaries: edit `rank_for_score()` in the same file.
+- Fire an event from your own code:
+
+```python
+from identity.trust import apply_event
+apply_event(id_file, "config_write_ok")      # +1, re-signs, ledgers
+```
+
+### 2.4 Adding a new achievement stamp
+
+Stamps are data, not code:
+
+```python
+from identity.model import AchievementStamp
+id_file.payload.stamps.append(AchievementStamp(
+    id="night_watch", label="Night Watch", icon="moon",
+    earned_at=datetime.now(timezone.utc).isoformat(),
+))
+# then re-sign + write (see trust.apply_event for the pattern)
+```
+
+On the card, stamps render automatically from the payload.
+
+### 2.5 Adding a new agreement (terms/contract)
+
+1. Write the terms document. Hash it: `sha256(document_text)`.
+2. User signs the hash with their key → `SignedAgreement` entry.
+3. Any place can now require it by id (`required_agreements=["my-terms-v1"]`).
+
+Never edit a published document — publish `-v2` instead (the hash
+would change, invalidating existing signatures — that's by design).
+
+### 2.6 Changing what a place requires
+
+```python
+from identity.enroll import PlaceRequirement
+PlaceRequirement(
+    place_id="discord:guild/999",
+    min_stage="verified",          # guest | local | verified | real
+    required_agreements=["tos-v2"],
+    min_trust=2,
+)
+```
+
+See `examples/discord_gate.py` for the full bot pattern.
+
+### 2.7 Customizing the card visuals
+
+Open `identity/assets/card.html`. Everything lives in two JS objects:
+
+- **`TIERS`** — one entry per card design. Each has: `overlay`
+  (gradient over the art), `holoBg` (holo strip color), `badge`
+  (rank pill style), `trustColor`, `title`, capabilities, stamps,
+  `magBits` (mag-strip density). Copy an entry to create a new design.
+- **`IMGS` / `AVATARS`** — base64 backgrounds and default photos.
+  Replace with your own: any 280×420 (bg) / 96×96 (avatar) JPEG,
+  base64-encoded.
+
+New art via the pipeline: add a prompt to `card/prompts.yaml`, run
+`card/generate.py` (or fetch the Pollinations URL with anything),
+then embed.
+
+Effects you can tune (CSS in the same file): `.tilt` transition speed,
+glare intensity (rgba alpha in the JS), `holoSweep` duration, QR size
+(`.qr-tile`).
+
+### 2.8 Changing the AIN format
+
+`identity/ain.py`. The format is `AIDA-` + 12 Crockford base-32 chars
++ 1 checksum char. To rebrand the prefix, change it in `generate()`,
+`validate()`, `normalize()` — but do it **before** issuing any real
+AINs; they're permanent.
+
+### 2.9 Where state lives (move/back up these paths)
+
+| Path | What |
+|---|---|
+| `/run/aida/sessions/*.id` | live session files (ephemeral) |
+| `/var/lib/aida/ain_registry.json` | uid → AIN (permanent — BACK UP) |
+| `/var/lib/aida/ledger/*.chain` | audit chains (append-only — BACK UP) |
+| `/etc/aida/identity/private.key` | node signing key (SECRET — BACK UP) |
+| `~/.aida/identity/private.key` | each user's key (theirs to back up) |
+
+All paths are parameters on the relevant functions — override
+`session_dir` / `ledger_dir` / `private_key_path` for tests or
+non-Linux machines.
+
+### 2.10 API endpoints (host daemon)
+
+Implemented in the main repo's `aidad/api.py`, port **8421**:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /identity/lookup/{ain}` | public record (never email/caps/session) |
+| `POST /identity/admission` | door check → ok or missing-steps list |
+| `POST /identity/onion/challenge` | start onion ownership proof |
+| `POST /identity/onion/verify` | complete proof → REAL grade |
+| `GET /identity/ledger/{ain}` | full audit chain + validity |
+
+To host identity on a different service, copy those ~120 lines into
+any FastAPI app — the `identity` package does all the work.
+
+---
+
+## Part 3 — Install anywhere
+
+```bash
+unzip aida-id-export.zip && cd id
+pip install -e ".[full]"        # or plain -e . for the lite version
+aida-id new alice --session-dir ./sessions   # works on any OS
+aida-id card                     # open the visual card
+```
+
+Requirements: Python ≥ 3.11. `[full]` adds `cryptography` (real
+Ed25519) and `pysocks` (Tor). Tor proofs need a Tor daemon on
+127.0.0.1:9050.
+
+==============================================================================
+FILE: id/identity/__init__.py
+==============================================================================
+"""identity — .id file format for AIDA OS."""
+from .model import (
+    CapabilityGrant,
+    AchievementStamp,
+    SignedAgreement,
+    VerifiedChannel,
+    IdPayload,
+    IdentityFile,
+)
+from .verify import IdentityError, load, load_all
+from .trust import apply_event, rank_for_score, EVENTS
+from . import ain
+from . import ledger
+from . import onion
+from . import enroll
+
+__all__ = [
+    "CapabilityGrant",
+    "AchievementStamp",
+    "SignedAgreement",
+    "VerifiedChannel",
+    "IdPayload",
+    "IdentityFile",
+    "IdentityError",
+    "load",
+    "load_all",
+    "apply_event",
+    "rank_for_score",
+    "EVENTS",
+    "ain",
+    "ledger",
+    "onion",
+    "enroll",
+]
+
+==============================================================================
+FILE: id/identity/model.py
+==============================================================================
+"""
+.id file format — AIDA OS identity token.
+
+An .id file is a signed JSON document that describes a logged-in user.
+It is created at login, lives in /run/aida/sessions/<session_id>.id,
+and is readable by any agent or service that needs to know who is present.
+
+Structure
+---------
+{
+  "version": 1,
+  "payload": { ... },   # all claims
+  "signature": "..."    # Ed25519 over canonical JSON of payload, hex-encoded
+}
+
+The payload is the single source of truth. The signature lets any party
+verify the file has not been tampered with since the system issued it.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Annotated
+
+from pydantic import BaseModel, Field
+
+
+# ---------------------------------------------------------------------------
+# Sub-models
+# ---------------------------------------------------------------------------
+
+class CapabilityGrant(BaseModel):
+    """What the user is explicitly allowed and denied."""
+    can: list[str] = Field(default_factory=list)
+    cannot: list[str] = Field(default_factory=list)
+
+
+class AchievementStamp(BaseModel):
+    """A badge earned by the user — shown on the card back panel."""
+    id: str                 # stable slug, e.g. "first_node"
+    label: str              # display name, e.g. "First Node"
+    icon: str               # Tabler icon name, e.g. "server"
+    earned_at: str          # ISO-8601 UTC
+
+
+class SignedAgreement(BaseModel):
+    """
+    Proof the user accepted a terms/contract document.
+
+    The user signs the SHA-256 of the document text with their own key,
+    so 'I signed the terms' is cryptographically provable — not just a
+    checkbox in a database. Discord servers and websites can require
+    specific agreement ids before granting access.
+    """
+    id: str                 # stable slug, e.g. "tos-v2", "discord-conduct-v1"
+    label: str              # display name, e.g. "AIDA Network Terms v2"
+    doc_sha256: str         # hash of the exact document text that was accepted
+    signed_at: str          # ISO-8601 UTC
+    user_signature: str = ""  # hex Ed25519 sig by USER key over doc_sha256
+
+
+class VerifiedChannel(BaseModel):
+    """An external account the user proved they control during enrollment."""
+    kind: str               # "discord" | "email" | "github" | "matrix" | ...
+    handle: str             # public handle, e.g. "benp#0042" — NOT the raw email
+    verified_at: str        # ISO-8601 UTC
+
+
+class IdPayload(BaseModel):
+    """All verifiable claims inside an .id file."""
+
+    # Identity
+    uid: str                        # stable user identifier (UUID4, no PII)
+    ain: str = ""                   # AIDA Identity Number — permanent citizen
+                                    # number, e.g. "AIDA-7K3M-XR9P-2QW4-H".
+                                    # Assigned once at enrollment, never changes.
+                                    # This is what Discord bots / websites use
+                                    # to look up rank + privileges via the
+                                    # public /identity/lookup/{ain} endpoint.
+    username: str                   # login name
+    display_name: str               # human-readable name shown in UI
+    email: str = ""                 # optional — only set if user provided it
+
+    # Card display fields
+    rank: str = "user"              # e.g. "pathfinder", "captain" — cosmetic tier label
+    node: str = ""                  # home machine/cluster label shown on card front
+    enrolled_year: int = 1          # year number within the AIDA OS epoch (not a real year)
+    trust_score: int = 0            # 0–10; updated by aidad based on behaviour history
+    title: str = ""                 # freeform subtitle shown on card, e.g. "System Architect"
+
+    # Session
+    session_id: str                 # unique to this login session
+    issued_at: str                  # ISO-8601 UTC
+    expires_at: str                 # ISO-8601 UTC
+
+    # Cryptography
+    public_key: str                 # "ed25519:<base64>" — private key never stored here
+    public_key_fingerprint: str = ""  # short hex shown on card back, e.g. "8F3A 7C21 9D4B"
+
+    # Onion anchor — what upgrades a LOCAL id to a REAL (network) id.
+    # A v3 .onion address IS an Ed25519 public key; ownership is proven
+    # by challenge-response over Tor (identity/onion.py). Any node on
+    # the network can independently re-verify this anchor.
+    onion_address: str = ""         # 56-char v3 address, no ".onion" suffix
+    onion_verified_at: str = ""     # ISO-8601 UTC; empty = not yet proven
+
+    # Roles & permissions
+    roles: list[str] = Field(default_factory=list)          # e.g. ["user", "admin"]
+    capabilities: CapabilityGrant = Field(default_factory=CapabilityGrant)
+
+    # Achievements
+    stamps: list[AchievementStamp] = Field(default_factory=list)
+
+    # Signed terms / contracts — provable acceptance, queryable by AIN
+    agreements: list[SignedAgreement] = Field(default_factory=list)
+
+    # External accounts proven at enrollment (public handles only)
+    verified_channels: list[VerifiedChannel] = Field(default_factory=list)
+
+    # Card art — paths filled by aidad image generation after first login
+    card_art_url: str = ""          # /var/aida/user-art/<uid>-bg.png
+    avatar_url: str = ""            # /var/aida/user-art/<uid>-avatar.png
+    card_art_prompt: str = ""       # prompt used to generate card_art_url
+
+    # System context
+    issuer: str = "aida-os/local"   # who signed this
+    machine_id: str = ""            # hostname or machine UUID
+    schema_version: int = 1
+
+
+class IdentityFile(BaseModel):
+    """Top-level .id document — payload + detached signature."""
+    version: int = 1
+    payload: IdPayload
+    signature: str          # hex-encoded Ed25519 signature over canonical_json(payload)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def canonical_bytes(self) -> bytes:
+        """Stable bytes that were (or will be) signed — sorted keys, no whitespace."""
+        return json.dumps(
+            self.payload.model_dump(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode()
+
+    def to_file(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(self.model_dump(), indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+
+    @classmethod
+    def from_file(cls, path: Path) -> "IdentityFile":
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return cls.model_validate(raw)
+
+    # ------------------------------------------------------------------
+    # Convenience accessors
+    # ------------------------------------------------------------------
+
+    def is_expired(self) -> bool:
+        exp = datetime.fromisoformat(self.payload.expires_at)
+        return datetime.now(timezone.utc) > exp
+
+    def can(self, capability: str) -> bool:
+        """Return True if the user has an explicit 'can' grant for capability."""
+        caps = self.payload.capabilities
+        if capability in caps.cannot:
+            return False
+        return capability in caps.can
+
+    def has_role(self, role: str) -> bool:
+        return role in self.payload.roles
+
+    def grade(self) -> str:
+        """
+        "real"  — onion anchor verified: other nodes will trust this id
+                  because they can independently challenge the address.
+        "local" — valid on this node only.
+        """
+        p = self.payload
+        return "real" if (p.onion_address and p.onion_verified_at) else "local"
+
+    def has_agreed(self, agreement_id: str) -> bool:
+        """True if the user has signed the given terms/contract document."""
+        return any(a.id == agreement_id for a in self.payload.agreements)
+
+    def public_record(self) -> dict:
+        """
+        The PUBLIC subset served at /identity/lookup/{ain}.
+
+        This is everything a Discord bot or website is allowed to see:
+        rank + trust for privilege mapping, signed agreements for gating,
+        verified handles for "this discord account really is this person".
+        Never includes email, capabilities, session ids, or keys.
+        """
+        p = self.payload
+        return {
+            "ain": p.ain,
+            "username": p.username,
+            "display_name": p.display_name,
+            "rank": p.rank,
+            "trust_score": p.trust_score,
+            "title": p.title,
+            "stamps_count": len(p.stamps),
+            "agreements": [a.id for a in p.agreements],
+            "verified_channels": [
+                {"kind": c.kind, "handle": c.handle} for c in p.verified_channels
+            ],
+            "issuer": p.issuer,
+            "public_key_fingerprint": p.public_key_fingerprint,
+            "grade": self.grade(),
+            "onion_address": p.onion_address,  # public by design — it's the contact point
+        }
+
+    def summary(self) -> str:
+        """Single-line human readable description — safe to log."""
+        return (
+            f"{self.payload.display_name} ({self.payload.username})"
+            f" | session={self.payload.session_id[:8]}"
+            f" | roles={','.join(self.payload.roles)}"
+            f" | expires={self.payload.expires_at}"
+        )
+
+==============================================================================
+FILE: id/identity/ain.py
+==============================================================================
+"""
+AIN — AIDA Identity Number.
+
+A permanent citizen number, like an SSN for the AIDA network.
+Format:  AIDA-XXXX-XXXX-XXXX-C
+
+  - 12 base-32 characters (Crockford alphabet — no I, L, O, U so it
+    can be read aloud or typed without ambiguity)
+  - C is a checksum character so any Discord bot or website can
+    validate the format OFFLINE before ever calling the lookup API
+  - Assigned ONCE at enrollment, never changes, survives re-installs
+    (it is bound to the uid, not the machine)
+
+What external services get from an AIN
+--------------------------------------
+An AIN by itself reveals NOTHING — it's just a pointer. A service
+(Discord bot, website) calls the public lookup endpoint:
+
+    GET /identity/lookup/{ain}
+
+and receives only the PUBLIC subset:
+
+    { ain, username, rank, trust_score, stamps_count,
+      agreements: ["tos-v2", "discord-conduct-v1"],
+      verified_channels: ["discord:benp#0042", "email"] }
+
+No email address, no capabilities, no session data. The service then
+maps rank -> its own privileges (e.g. Discord role sync).
+"""
+from __future__ import annotations
+
+import secrets
+
+# Crockford base-32 — no I, L, O, U
+_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def _checksum(body: str) -> str:
+    """One checksum char over the 12 body chars (mod-32 weighted sum)."""
+    total = 0
+    for i, ch in enumerate(body):
+        total += (i + 1) * _ALPHABET.index(ch)
+    return _ALPHABET[total % 32]
+
+
+def generate() -> str:
+    """Generate a new random AIN. Called once, at enrollment."""
+    body = "".join(secrets.choice(_ALPHABET) for _ in range(12))
+    chk = _checksum(body)
+    return f"AIDA-{body[0:4]}-{body[4:8]}-{body[8:12]}-{chk}"
+
+
+def validate(ain: str) -> bool:
+    """
+    Offline format + checksum validation.
+    Any bot can call this without touching the network.
+    """
+    parts = ain.strip().upper().split("-")
+    if len(parts) != 5 or parts[0] != "AIDA":
+        return False
+    body = "".join(parts[1:4])
+    if len(body) != 12 or any(c not in _ALPHABET for c in body):
+        return False
+    return _checksum(body) == parts[4]
+
+
+def normalize(ain: str) -> str:
+    """Uppercase and re-hyphenate a loosely-typed AIN."""
+    raw = "".join(c for c in ain.upper() if c in _ALPHABET)
+    if len(raw) != 13:
+        raise ValueError(f"AIN must have 13 significant chars, got {len(raw)}")
+    return f"AIDA-{raw[0:4]}-{raw[4:8]}-{raw[8:12]}-{raw[12]}"
+
+==============================================================================
+FILE: id/identity/issuer.py
+==============================================================================
+"""
+Create and sign .id files.
+
+The system keypair lives at /etc/aida/identity/{private,public}.key
+and is generated once at first boot by `aida-keygen` (see setup/).
+User keypairs are generated at account creation and stored in
+/home/<user>/.aida/identity/.
+
+Signing uses Ed25519 via the standard `cryptography` library.
+If the library is absent, issuer falls back to a HMAC-SHA256 stub
+so the rest of the system can still run (signature won't be
+verifiable externally, but the format is intact).
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import socket
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from .model import CapabilityGrant, IdPayload, IdentityFile
+from . import ain as ain_mod
+
+_SYSTEM_PRIVATE_KEY_PATH = Path("/etc/aida/identity/private.key")
+_SESSION_DIR = Path("/run/aida/sessions")
+_AIN_REGISTRY = Path("/var/lib/aida/ain_registry.json")  # uid -> permanent AIN
+
+# Try to import Ed25519 support; fall back gracefully in dev environments.
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        NoEncryption,
+        PrivateFormat,
+        PublicFormat,
+        load_pem_private_key,
+    )
+    _CRYPTO_AVAILABLE = True
+except ImportError:
+    _CRYPTO_AVAILABLE = False
+
+
+def _sign(private_key_path: Path, data: bytes) -> str:
+    """Sign data and return hex-encoded signature."""
+    if _CRYPTO_AVAILABLE and private_key_path.exists():
+        raw_pem = private_key_path.read_bytes()
+        key = load_pem_private_key(raw_pem, password=None)
+        sig = key.sign(data)
+        return sig.hex()
+    # Dev fallback: HMAC-SHA256 keyed on a machine-local secret.
+    # NOT cryptographically equivalent to Ed25519 — for development only.
+    secret = _dev_secret()
+    return hmac.new(secret, data, hashlib.sha256).hexdigest()
+
+
+def _dev_secret() -> bytes:
+    """Derive a stable local secret for dev-mode signing."""
+    seed = socket.gethostname() + str(os.getuid() if hasattr(os, "getuid") else 0)
+    return hashlib.sha256(seed.encode()).digest()
+
+
+def _ain_for_uid(uid: str, registry_path: Path = _AIN_REGISTRY) -> str:
+    """
+    Return the user's permanent AIN, creating one on first enrollment.
+
+    The AIN survives logout, re-install, and re-login — it is bound to
+    the uid in a persistent registry, never regenerated.
+    """
+    registry: dict = {}
+    if registry_path.exists():
+        try:
+            registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        except Exception:
+            registry = {}
+
+    if uid in registry:
+        return registry[uid]
+
+    new_ain = ain_mod.generate()
+    registry[uid] = new_ain
+    try:
+        registry_path.parent.mkdir(parents=True, exist_ok=True)
+        registry_path.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+        from . import ledger
+        ledger.append(new_ain, "enrolled", detail={"uid": uid})
+    except Exception:
+        pass  # dev environments without /var/lib/aida
+    return new_ain
+
+
+def issue(
+    *,
+    username: str,
+    display_name: str,
+    uid: str | None = None,
+    email: str = "",
+    roles: list[str] | None = None,
+    capabilities: CapabilityGrant | None = None,
+    ttl_hours: int = 24,
+    public_key_b64: str = "",
+    private_key_path: Path = _SYSTEM_PRIVATE_KEY_PATH,
+    session_dir: Path = _SESSION_DIR,
+) -> IdentityFile:
+    """
+    Create, sign, and write an .id file for a user session.
+
+    Returns the IdentityFile object. The file is written to
+    session_dir/<session_id>.id automatically.
+    """
+    now = datetime.now(timezone.utc)
+    expires = now + timedelta(hours=ttl_hours)
+    session_id = str(uuid.uuid4())
+    user_uid = uid or str(uuid.uuid4())
+
+    payload = IdPayload(
+        uid=user_uid,
+        ain=_ain_for_uid(user_uid),
+        username=username,
+        display_name=display_name,
+        email=email,
+        session_id=session_id,
+        issued_at=now.isoformat(),
+        expires_at=expires.isoformat(),
+        public_key=f"ed25519:{public_key_b64}" if public_key_b64 else "ed25519:",
+        roles=roles or ["user"],
+        capabilities=capabilities or CapabilityGrant(),
+        machine_id=socket.gethostname(),
+    )
+
+    id_file = IdentityFile(
+        payload=payload,
+        signature="",   # placeholder — we sign after constructing canonical bytes
+    )
+
+    sig = _sign(private_key_path, id_file.canonical_bytes())
+    id_file.signature = sig
+
+    out_path = session_dir / f"{session_id}.id"
+    id_file.to_file(out_path)
+
+    return id_file
+
+
+def revoke(session_id: str, session_dir: Path = _SESSION_DIR) -> bool:
+    """Delete the .id file for a session. Returns True if it existed."""
+    path = session_dir / f"{session_id}.id"
+    if path.exists():
+        path.unlink()
+        return True
+    return False
+
+==============================================================================
+FILE: id/identity/verify.py
+==============================================================================
+"""
+Verify and load .id files.
+
+Agents call `load()` to get a verified IdentityFile for the active session.
+The active session path is read from the AIDA_SESSION env var, which
+aidad sets when it spawns agent processes.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import os
+import socket
+from pathlib import Path
+
+from .model import IdentityFile
+
+log = logging.getLogger(__name__)
+
+_SYSTEM_PUBLIC_KEY_PATH = Path("/etc/aida/identity/public.key")
+_SESSION_DIR = Path("/run/aida/sessions")
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+    from cryptography.exceptions import InvalidSignature
+    _CRYPTO_AVAILABLE = True
+except ImportError:
+    _CRYPTO_AVAILABLE = False
+
+
+class IdentityError(Exception):
+    """Raised when an .id file is missing, expired, or has an invalid signature."""
+
+
+def _verify_sig(public_key_path: Path, data: bytes, sig_hex: str) -> bool:
+    """Return True if sig_hex is a valid signature over data."""
+    try:
+        sig_bytes = bytes.fromhex(sig_hex)
+    except ValueError:
+        return False
+
+    if _CRYPTO_AVAILABLE and public_key_path.exists():
+        try:
+            raw_pem = public_key_path.read_bytes()
+            key = load_pem_public_key(raw_pem)
+            key.verify(sig_bytes, data)
+            return True
+        except (InvalidSignature, Exception):
+            return False
+
+    # Dev fallback: HMAC-SHA256
+    seed = socket.gethostname() + str(os.getuid() if hasattr(os, "getuid") else 0)
+    secret = hashlib.sha256(seed.encode()).digest()
+    expected = hmac.new(secret, data, hashlib.sha256).digest()
+    return hmac.compare_digest(expected, sig_bytes)
+
+
+def load(
+    session_id: str | None = None,
+    session_dir: Path = _SESSION_DIR,
+    public_key_path: Path = _SYSTEM_PUBLIC_KEY_PATH,
+    skip_signature: bool = False,
+) -> IdentityFile:
+    """
+    Load and verify the .id file for a session.
+
+    If session_id is None, reads AIDA_SESSION from the environment.
+    Raises IdentityError on any failure.
+    """
+    sid = session_id or os.environ.get("AIDA_SESSION")
+    if not sid:
+        raise IdentityError("No session_id provided and AIDA_SESSION not set")
+
+    path = session_dir / f"{sid}.id"
+    if not path.exists():
+        raise IdentityError(f"Identity file not found: {path}")
+
+    try:
+        id_file = IdentityFile.from_file(path)
+    except Exception as exc:
+        raise IdentityError(f"Failed to parse identity file: {exc}") from exc
+
+    if id_file.is_expired():
+        raise IdentityError(
+            f"Identity for '{id_file.payload.username}' expired at {id_file.payload.expires_at}"
+        )
+
+    if not skip_signature:
+        valid = _verify_sig(public_key_path, id_file.canonical_bytes(), id_file.signature)
+        if not valid:
+            raise IdentityError("Identity file signature is invalid — possible tampering")
+
+    log.info("Identity verified: %s", id_file.summary())
+    return id_file
+
+
+def load_all(
+    session_dir: Path = _SESSION_DIR,
+    public_key_path: Path = _SYSTEM_PUBLIC_KEY_PATH,
+) -> list[IdentityFile]:
+    """Return all valid (non-expired, valid-sig) sessions in session_dir."""
+    results = []
+    for p in session_dir.glob("*.id"):
+        sid = p.stem
+        try:
+            results.append(load(sid, session_dir=session_dir, public_key_path=public_key_path))
+        except IdentityError as exc:
+            log.debug("Skipping %s: %s", p.name, exc)
+    return results
+
+==============================================================================
+FILE: id/identity/trust.py
+==============================================================================
+"""
+Trust score updater — called by aidad whenever a session-relevant
+event happens. Scores are written back into the .id file and
+re-signed so the change is tamper-evident.
+
+Score range: 0–10 (integers).
+The score lives in the .id payload and is visible on the card.
+
+Events that raise score
+-----------------------
++2  first_login          — very first login ever on this machine
++1  clean_session        — session expired naturally (not killed)
++1  stamp_earned         — user earned a new achievement stamp
++1  log_streak_30        — 30-day uninterrupted log streak
++1  config_write_ok      — successful system config modification
++2  uptime_7d            — node stayed online for 7 consecutive days
+
+Events that lower score
+-----------------------
+-1  session_force_killed — session was revoked before expiry
+-2  capability_violation — agent tried a denied capability
+-3  signature_tamper     — .id file signature check failed
+-1  log_gap              — log stream broke (suggests tampering)
+
+Score is clamped to [0, 10] at all times.
+It is NOT reset on logout — it persists in the user database
+and is re-embedded into new .id files at login.
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from .model import IdentityFile
+from .issuer import _sign
+
+log = logging.getLogger(__name__)
+
+_SYSTEM_PRIVATE_KEY_PATH = Path("/etc/aida/identity/private.key")
+
+EVENTS: dict[str, int] = {
+    "first_login":           +2,
+    "clean_session":         +1,
+    "stamp_earned":          +1,
+    "log_streak_30":         +1,
+    "config_write_ok":       +1,
+    "uptime_7d":             +2,
+    "session_force_killed":  -1,
+    "capability_violation":  -2,
+    "signature_tamper":      -3,
+    "log_gap":               -1,
+}
+
+
+def apply_event(
+    id_file: IdentityFile,
+    event: str,
+    session_dir: Path = Path("/run/aida/sessions"),
+    private_key_path: Path = _SYSTEM_PRIVATE_KEY_PATH,
+) -> IdentityFile:
+    """
+    Apply a trust event to an IdentityFile, re-sign it, and write it back.
+
+    Returns the updated IdentityFile.
+    Raises KeyError if event is unknown.
+    """
+    delta = EVENTS[event]
+    old = id_file.payload.trust_score
+    new = max(0, min(10, old + delta))
+
+    if new == old:
+        return id_file  # no change, skip re-sign
+
+    id_file.payload.trust_score = new
+
+    # Re-sign with updated payload
+    id_file.signature = _sign(private_key_path, id_file.canonical_bytes())
+
+    # Write back
+    sid = id_file.payload.session_id
+    path = session_dir / f"{sid}.id"
+    if path.exists():
+        id_file.to_file(path)
+
+    log.info(
+        "Trust score %s → %s for %s (event=%s)",
+        old, new, id_file.payload.username, event,
+    )
+
+    # Record to the tamper-evident ledger; rank tier crossings get their
+    # own block so Discord bridges can react to them in real time.
+    if id_file.payload.ain:
+        from . import ledger
+        try:
+            ledger.append(
+                id_file.payload.ain, "trust_event",
+                detail={"event": event, "old": old, "new": new},
+            )
+            old_rank, new_rank = rank_for_score(old), rank_for_score(new)
+            if old_rank != new_rank:
+                id_file.payload.rank = new_rank
+                ledger.append(
+                    id_file.payload.ain, "rank_changed",
+                    detail={"from": old_rank, "to": new_rank},
+                )
+        except Exception as exc:
+            log.warning("Ledger append failed: %s", exc)
+
+    return id_file
+
+
+def rank_for_score(trust_score: int) -> str:
+    """Return the rank label that matches a trust score."""
+    if trust_score <= 2:
+        return "crew"
+    if trust_score <= 5:
+        return "pathfinder"
+    if trust_score <= 8:
+        return "captain"
+    return "admiral"
+
+==============================================================================
+FILE: id/identity/ledger.py
+==============================================================================
+"""
+Identity ledger — blockchain-style tamper-evident audit trail.
+
+Every action tied to an AIN is appended as a block to a local hash
+chain at /var/lib/aida/ledger/<ain>.chain (JSON lines, one block per
+line). Each block contains the SHA-256 of the previous block, so the
+history CANNOT be edited or truncated without breaking every later
+block — the same guarantee a blockchain gives, with no tokens, no
+network, no fees.
+
+Block layout
+------------
+{
+  "index": 42,
+  "prev_hash": "ab3f...",          # sha256 of previous block line
+  "ts": "2026-07-04T12:00:00Z",
+  "ain": "AIDA-7K3M-XR9P-2QW4-H",
+  "event": "discord_role_sync",    # what happened
+  "actor": "discord:guild/123",    # who/where it happened
+  "detail": {...},                 # free-form, small
+  "hash": "9c1e..."                # sha256 of this block (minus hash field)
+}
+
+Verification: replay the file, re-hash every block, check the links.
+`verify_chain()` does this and reports the first broken block.
+
+Anchoring (optional, free): `anchor()` returns the tip hash — post it
+anywhere public (Discord, gist, a real chain) to timestamp the entire
+history externally.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+_LEDGER_DIR = Path("/var/lib/aida/ledger")
+
+# Well-known events the AI records. Anything can be logged, but these
+# are what aidad and external bridges (Discord bot, web) emit.
+KNOWN_EVENTS = [
+    "enrolled",              # AIN created
+    "agreement_signed",      # user signed terms/contract
+    "login", "logout",
+    "rank_changed",          # trust tier crossed a boundary
+    "stamp_earned",
+    "discord_role_sync",     # a Discord server mapped rank -> role
+    "lookup",                # an external service queried this AIN
+    "capability_violation",
+    "card_shared",           # public card link/QR generated
+    "guest_pass_issued",
+]
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _block_hash(block: dict) -> str:
+    body = {k: v for k, v in block.items() if k != "hash"}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _chain_path(ain: str, ledger_dir: Path = _LEDGER_DIR) -> Path:
+    safe = ain.replace("-", "")
+    return ledger_dir / f"{safe}.chain"
+
+
+def append(
+    ain: str,
+    event: str,
+    actor: str = "aidad",
+    detail: dict | None = None,
+    ledger_dir: Path = _LEDGER_DIR,
+) -> dict:
+    """Append one block to the AIN's chain. Returns the block."""
+    path = _chain_path(ain, ledger_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    prev_hash = "0" * 64
+    index = 0
+    if path.exists():
+        lines = path.read_text(encoding="utf-8").strip().splitlines()
+        if lines:
+            last = json.loads(lines[-1])
+            prev_hash = last["hash"]
+            index = last["index"] + 1
+
+    block = {
+        "index": index,
+        "prev_hash": prev_hash,
+        "ts": _now(),
+        "ain": ain,
+        "event": event,
+        "actor": actor,
+        "detail": detail or {},
+    }
+    block["hash"] = _block_hash(block)
+
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(block, sort_keys=True, separators=(",", ":")) + "\n")
+
+    log.info("Ledger %s #%d %s by %s", ain, index, event, actor)
+    return block
+
+
+def read(ain: str, ledger_dir: Path = _LEDGER_DIR) -> list[dict]:
+    """Return the full chain for an AIN (oldest first)."""
+    path = _chain_path(ain, ledger_dir)
+    if not path.exists():
+        return []
+    return [json.loads(l) for l in path.read_text(encoding="utf-8").strip().splitlines()]
+
+
+def verify_chain(ain: str, ledger_dir: Path = _LEDGER_DIR) -> tuple[bool, int]:
+    """
+    Re-hash and re-link every block.
+    Returns (ok, first_bad_index). first_bad_index is -1 when ok.
+    """
+    blocks = read(ain, ledger_dir)
+    prev_hash = "0" * 64
+    for b in blocks:
+        if b["prev_hash"] != prev_hash or _block_hash(b) != b["hash"]:
+            return False, b["index"]
+        prev_hash = b["hash"]
+    return True, -1
+
+
+def anchor(ain: str, ledger_dir: Path = _LEDGER_DIR) -> str:
+    """
+    Return the tip hash of the chain — 64 hex chars that commit to the
+    ENTIRE history. Post this anywhere public (Discord message, gist,
+    or an on-chain tx) to externally timestamp the ledger for free.
+    """
+    blocks = read(ain, ledger_dir)
+    return blocks[-1]["hash"] if blocks else "0" * 64
+
+==============================================================================
+FILE: id/identity/onion.py
+==============================================================================
+"""
+Onion identity anchor — a real ID requires owning a Tor onion address.
+
+Why an onion address?
+---------------------
+A v3 .onion address IS an Ed25519 public key (base32-encoded, plus a
+checksum and version byte). Proving you control the onion service =
+proving you hold its private key. That gives every AIDA identity a
+decentralized root that:
+
+  - costs nothing (Tor is free)
+  - can't be confiscated, no registrar, no company in the loop
+  - is globally reachable and verifiable by ANY node on the network
+  - doubles as the user's contact point ("message me here")
+
+An .id file without a verified onion anchor is a LOCAL id.
+An .id file with one is a REAL (network-grade) id — other nodes will
+trust it because they can independently challenge the onion address.
+
+Verification flow (challenge–response)
+--------------------------------------
+1. Node generates a random 32-byte challenge, stores it with a 10-min TTL.
+2. User places the challenge at:  http://<addr>.onion/.aida/proof
+   (their onion service serves this one file — a tiny static server or
+   `aida-id prove` does it automatically)
+3. Node fetches the URL over Tor (SOCKS5 127.0.0.1:9050).
+4. Match -> onion anchor verified; recorded to the ledger; the card
+   shows the onion address and a "network verified" seal.
+
+Address validation
+------------------
+v3 onion = base32( pubkey[32] || checksum[2] || version[1] ) = 56 chars.
+checksum = sha3_256(".onion checksum" || pubkey || version)[:2]
+We validate this OFFLINE — a fake address fails before any network I/O.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import secrets
+import time
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+_CHALLENGE_DIR = Path("/run/aida/onion_challenges")
+_CHALLENGE_TTL = 600  # seconds
+_TOR_SOCKS = ("127.0.0.1", 9050)
+
+
+# ---------------------------------------------------------------------------
+# Offline address validation
+# ---------------------------------------------------------------------------
+
+def validate_address(addr: str) -> bool:
+    """
+    Validate a v3 onion address offline (length, base32, checksum, version).
+    Accepts with or without the ".onion" suffix.
+    """
+    addr = addr.strip().lower().removesuffix(".onion")
+    if len(addr) != 56:
+        return False
+    try:
+        raw = base64.b32decode(addr.upper())
+    except Exception:
+        return False
+    if len(raw) != 35:
+        return False
+    pubkey, checksum, version = raw[:32], raw[32:34], raw[34:]
+    if version != b"\x03":
+        return False
+    expected = hashlib.sha3_256(b".onion checksum" + pubkey + version).digest()[:2]
+    return checksum == expected
+
+
+def pubkey_from_address(addr: str) -> bytes:
+    """Extract the raw Ed25519 public key embedded in a v3 onion address."""
+    addr = addr.strip().lower().removesuffix(".onion")
+    if not validate_address(addr):
+        raise ValueError("invalid v3 onion address")
+    return base64.b32decode(addr.upper())[:32]
+
+
+# ---------------------------------------------------------------------------
+# Challenge–response ownership proof
+# ---------------------------------------------------------------------------
+
+def create_challenge(ain: str, onion_addr: str) -> str:
+    """
+    Step 1: generate a challenge the user must publish on their onion
+    service at /.aida/proof. Returns the challenge string.
+    """
+    if not validate_address(onion_addr):
+        raise ValueError("invalid v3 onion address")
+    challenge = secrets.token_hex(32)
+    _CHALLENGE_DIR.mkdir(parents=True, exist_ok=True)
+    (_CHALLENGE_DIR / f"{ain.replace('-', '')}.json").write_text(json.dumps({
+        "ain": ain,
+        "onion": onion_addr.lower().removesuffix(".onion"),
+        "challenge": challenge,
+        "created": time.time(),
+    }), encoding="utf-8")
+    return challenge
+
+
+def verify_ownership(ain: str) -> bool:
+    """
+    Steps 3–4: fetch http://<onion>/.aida/proof over Tor and compare
+    with the stored challenge. Requires a local Tor daemon (SOCKS5 9050).
+
+    On success the anchor is recorded to the AIN's ledger and the
+    challenge file is consumed.
+    """
+    path = _CHALLENGE_DIR / f"{ain.replace('-', '')}.json"
+    if not path.exists():
+        raise ValueError("no pending challenge for this AIN")
+    data = json.loads(path.read_text(encoding="utf-8"))
+
+    if time.time() - data["created"] > _CHALLENGE_TTL:
+        path.unlink()
+        raise TimeoutError("challenge expired — request a new one")
+
+    served = _fetch_over_tor(data["onion"], "/.aida/proof")
+    ok = served is not None and served.strip() == data["challenge"]
+
+    if ok:
+        path.unlink()
+        from . import ledger
+        ledger.append(ain, "onion_verified", detail={"onion": data["onion"]})
+        log.info("Onion anchor verified for %s: %s.onion", ain, data["onion"])
+    return ok
+
+
+def _fetch_over_tor(onion_addr: str, url_path: str) -> str | None:
+    """Minimal GET over Tor SOCKS5. Returns body text or None."""
+    try:
+        import socks  # PySocks — declared in requirements
+        import socket as _socket
+
+        s = socks.socksocket()
+        s.set_proxy(socks.SOCKS5, *_TOR_SOCKS)
+        s.settimeout(30)
+        host = f"{onion_addr}.onion"
+        s.connect((host, 80))
+        req = (
+            f"GET {url_path} HTTP/1.1\r\n"
+            f"Host: {host}\r\nConnection: close\r\n\r\n"
+        )
+        s.sendall(req.encode())
+        chunks = []
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        s.close()
+        raw = b"".join(chunks)
+        header, _, body = raw.partition(b"\r\n\r\n")
+        if b" 200 " not in header.split(b"\r\n", 1)[0]:
+            return None
+        return body.decode(errors="replace")
+    except Exception as exc:
+        log.warning("Tor fetch failed for %s: %s", onion_addr, exc)
+        return None
+
+==============================================================================
+FILE: id/identity/enroll.py
+==============================================================================
+"""
+Enrollment flow — the funnel from guest to full network member.
+
+    FIND -> GUEST -> LOCAL -> VERIFIED -> REAL -> MEMBER(place)
+
+Stage rules (each stage requires everything before it):
+
+  guest     nothing. You found a place and can look around.
+  local     username + password on your node. AIN assigned. .id issued.
+  verified  at least one external channel proven (email, discord, ...).
+  real      Tor onion anchor challenge passed (identity/onion.py).
+            This is the highest *identity* grade — see IdentityFile.grade().
+  member    per-place: you presented your id to a community and signed
+            its required agreements. One user can be MEMBER of many
+            places; membership never changes your identity grade.
+
+Places declare their entry requirement:
+
+    place = PlaceRequirement(
+        place_id="discord:guild/1234",
+        min_stage="real",
+        required_agreements=["discord-conduct-v1"],
+        min_trust=3,
+    )
+    ok, missing = check_admission(id_file, place)
+
+Every stage transition and admission is written to the AIN's ledger,
+so "where did this identity come from" is always answerable.
+"""
+from __future__ import annotations
+
+import logging
+from pydantic import BaseModel, Field
+
+from .model import IdentityFile
+
+log = logging.getLogger(__name__)
+
+STAGES = ["guest", "local", "verified", "real"]
+
+
+def stage_of(id_file: IdentityFile | None) -> str:
+    """Compute the identity stage from what's actually proven in the .id."""
+    if id_file is None:
+        return "guest"
+    p = id_file.payload
+    if p.onion_address and p.onion_verified_at:
+        return "real"
+    if p.verified_channels:
+        return "verified"
+    return "local"
+
+
+def stage_at_least(id_file: IdentityFile | None, wanted: str) -> bool:
+    return STAGES.index(stage_of(id_file)) >= STAGES.index(wanted)
+
+
+class PlaceRequirement(BaseModel):
+    """What a community (Discord server, website, node) demands at the door."""
+    place_id: str                                   # e.g. "discord:guild/1234"
+    label: str = ""                                 # display name
+    min_stage: str = "local"                        # guest|local|verified|real
+    required_agreements: list[str] = Field(default_factory=list)
+    min_trust: int = 0                              # 0-10
+
+
+def check_admission(
+    id_file: IdentityFile | None,
+    place: PlaceRequirement,
+) -> tuple[bool, list[str]]:
+    """
+    Can this identity enter this place? Returns (ok, missing) where
+    missing is a human-readable list of what's still needed — exactly
+    what the UI shows the user as their to-do list.
+    """
+    missing: list[str] = []
+
+    if not stage_at_least(id_file, place.min_stage):
+        have = stage_of(id_file)
+        need_idx = STAGES.index(place.min_stage)
+        have_idx = STAGES.index(have)
+        steps = {
+            "local": "create an account (username + password)",
+            "verified": "verify an external channel (email or Discord)",
+            "real": "prove ownership of a Tor onion address",
+        }
+        for s in STAGES[have_idx + 1 : need_idx + 1]:
+            missing.append(steps[s])
+
+    if id_file is not None:
+        for agreement_id in place.required_agreements:
+            if not id_file.has_agreed(agreement_id):
+                missing.append(f"sign agreement '{agreement_id}'")
+        if id_file.payload.trust_score < place.min_trust:
+            missing.append(
+                f"raise trust score to {place.min_trust}"
+                f" (currently {id_file.payload.trust_score})"
+            )
+    elif place.required_agreements or place.min_trust:
+        missing.append("create an account first")
+
+    return (len(missing) == 0, missing)
+
+
+def admit(id_file: IdentityFile, place: PlaceRequirement) -> bool:
+    """
+    Final door check. On success, records membership to the ledger and
+    returns True. The place stores the AIN as the member key.
+    """
+    ok, missing = check_admission(id_file, place)
+    ain = id_file.payload.ain
+    from . import ledger
+    if ok:
+        ledger.append(ain, "member_joined", actor=place.place_id,
+                      detail={"place": place.label or place.place_id})
+        log.info("%s admitted to %s", ain, place.place_id)
+    else:
+        ledger.append(ain, "admission_denied", actor=place.place_id,
+                      detail={"missing": missing})
+    return ok
+
+==============================================================================
+FILE: id/identity/cli.py
+==============================================================================
+"""
+aida-id — command line for the .id identity system.
+
+Commands
+--------
+  aida-id new <username>          issue a dev .id (local grade)
+  aida-id show [session_id]       print the current card as text
+  aida-id card                    open the visual card in a browser
+  aida-id validate <ain>          offline AIN checksum check
+  aida-id lookup <ain>            query a node's public lookup endpoint
+  aida-id ledger <ain>            print + verify the local hash chain
+  aida-id prove <ain> <onion>     run the onion ownership challenge
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import webbrowser
+from pathlib import Path
+
+
+def _cmd_new(args) -> int:
+    from .issuer import issue
+    id_file = issue(
+        username=args.username,
+        display_name=args.display_name or args.username.title(),
+        session_dir=Path(args.session_dir),
+    )
+    print(f"Issued: {id_file.summary()}")
+    print(f"AIN:    {id_file.payload.ain}")
+    print(f"Grade:  {id_file.grade()}")
+    return 0
+
+
+def _cmd_show(args) -> int:
+    from .verify import load, load_all, IdentityError
+    try:
+        if args.session_id:
+            id_file = load(args.session_id, session_dir=Path(args.session_dir))
+            files = [id_file]
+        else:
+            files = load_all(session_dir=Path(args.session_dir))
+    except IdentityError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not files:
+        print("no active sessions")
+        return 1
+    for f in files:
+        p = f.payload
+        print(f"┌─ {p.display_name} ({p.username})  [{p.rank.upper()} · {f.grade().upper()}]")
+        print(f"│  AIN    {p.ain}")
+        print(f"│  trust  {p.trust_score}/10   stamps {len(p.stamps)}")
+        if p.onion_address:
+            print(f"│  onion  {p.onion_address}.onion")
+        print(f"│  agreements  {', '.join(a.id for a in p.agreements) or '—'}")
+        print(f"└─ expires {p.expires_at}")
+    return 0
+
+
+def _cmd_card(args) -> int:
+    html = Path(__file__).parent / "assets" / "card.html"
+    if not html.exists():
+        print("card assets not installed", file=sys.stderr)
+        return 1
+    webbrowser.open(html.as_uri())
+    print(f"opened {html}")
+    return 0
+
+
+def _cmd_validate(args) -> int:
+    from . import ain
+    ok = ain.validate(args.ain)
+    print("valid" if ok else "INVALID (format or checksum)")
+    return 0 if ok else 1
+
+
+def _cmd_lookup(args) -> int:
+    import urllib.request
+    url = f"{args.node.rstrip('/')}/identity/lookup/{args.ain}"
+    with urllib.request.urlopen(url, timeout=15) as r:
+        print(json.dumps(json.loads(r.read()), indent=2))
+    return 0
+
+
+def _cmd_ledger(args) -> int:
+    from . import ledger
+    ok, bad = ledger.verify_chain(args.ain)
+    print(f"chain: {'VALID' if ok else f'BROKEN at block {bad}'}")
+    print(f"tip:   {ledger.anchor(args.ain)}")
+    for b in ledger.read(args.ain):
+        print(f"  #{b['index']:>3}  {b['ts']}  {b['event']:<22} {b['actor']}")
+    return 0 if ok else 1
+
+
+def _cmd_prove(args) -> int:
+    from . import onion
+    challenge = onion.create_challenge(args.ain, args.onion)
+    print("challenge created. Publish this string at:")
+    print(f"  http://{args.onion.removesuffix('.onion')}.onion/.aida/proof")
+    print(f"\n  {challenge}\n")
+    input("press Enter when it is being served (10 min limit)... ")
+    ok = onion.verify_ownership(args.ain)
+    print("VERIFIED — id upgraded to REAL" if ok else "verification failed")
+    return 0 if ok else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="aida-id", description=__doc__)
+    ap.add_argument("--session-dir", default="/run/aida/sessions")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("new"); p.add_argument("username"); p.add_argument("--display-name", default=""); p.set_defaults(fn=_cmd_new)
+    p = sub.add_parser("show"); p.add_argument("session_id", nargs="?"); p.set_defaults(fn=_cmd_show)
+    p = sub.add_parser("card"); p.set_defaults(fn=_cmd_card)
+    p = sub.add_parser("validate"); p.add_argument("ain"); p.set_defaults(fn=_cmd_validate)
+    p = sub.add_parser("lookup"); p.add_argument("ain"); p.add_argument("--node", default="http://localhost:8421"); p.set_defaults(fn=_cmd_lookup)
+    p = sub.add_parser("ledger"); p.add_argument("ain"); p.set_defaults(fn=_cmd_ledger)
+    p = sub.add_parser("prove"); p.add_argument("ain"); p.add_argument("onion"); p.set_defaults(fn=_cmd_prove)
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+==============================================================================
+FILE: id/identity/example.id
+==============================================================================
+{
+  "version": 1,
+  "payload": {
+    "uid": "a1b2c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+    "ain": "AIDA-7K3M-XR9P-2QW4-J",
+    "username": "pirat",
+    "display_name": "Pirat",
+    "email": "",
+    "rank": "pathfinder",
+    "node": "ARCADIA-01",
+    "enrolled_year": 1,
+    "trust_score": 7,
+    "title": "System Architect",
+    "session_id": "f7e3b2a1-9c4d-4e5f-8a6b-1c2d3e4f5a6b",
+    "issued_at": "2026-06-24T12:00:00+00:00",
+    "expires_at": "2026-06-25T12:00:00+00:00",
+    "public_key": "ed25519:MCowBQYDK2VwAyEA2vJSI7nE5gkL+Q1pF8RzCmDhYBnpT4xVkWqO6bsMd3A=",
+    "public_key_fingerprint": "8F3A 7C21 9D4B E6F2 1A8C 3D5E",
+    "roles": ["user"],
+    "capabilities": {
+      "can": [
+        "read_files",
+        "send_notifications",
+        "read_system_metrics",
+        "read_logs"
+      ],
+      "cannot": [
+        "manage_secrets",
+        "execute_shell",
+        "delete_data"
+      ]
+    },
+    "stamps": [
+      {
+        "id": "first_node",
+        "label": "First Node",
+        "icon": "server",
+        "earned_at": "2026-06-24T12:00:00+00:00"
+      },
+      {
+        "id": "ai_builder",
+        "label": "AI Builder",
+        "icon": "cpu",
+        "earned_at": "2026-06-24T12:00:00+00:00"
+      }
+    ],
+    "agreements": [
+      {
+        "id": "tos-v2",
+        "label": "AIDA Network Terms v2",
+        "doc_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "signed_at": "2026-06-24T12:00:00+00:00",
+        "user_signature": "9f2c1a..."
+      },
+      {
+        "id": "discord-conduct-v1",
+        "label": "Discord Community Conduct v1",
+        "doc_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+        "signed_at": "2026-06-24T12:05:00+00:00",
+        "user_signature": "4b7d3e..."
+      }
+    ],
+    "verified_channels": [
+      { "kind": "discord", "handle": "pirat#0042", "verified_at": "2026-06-24T12:03:00+00:00" },
+      { "kind": "email", "handle": "p***@gmail.com", "verified_at": "2026-06-24T12:01:00+00:00" }
+    ],
+    "issuer": "aida-os/local",
+    "machine_id": "aida-box",
+    "schema_version": 1
+  },
+  "signature": "a3f2b1c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2"
+}
+
+==============================================================================
+FILE: id/docs/identity.md
+==============================================================================
+# Identity File Format (.id)
+
+An `.id` file is a signed JSON document that represents a logged-in user
+in AIDA OS. It is the in-system answer to "who are you?" — like a badge
+you show at the door, except every agent can verify it cryptographically.
+
+---
+
+## When it exists
+
+An `.id` file is created when a user logs in and destroyed when they log out
+or when the session expires. It lives in RAM:
+
+```
+/run/aida/sessions/<session_id>.id
+```
+
+`aidad` sets `AIDA_SESSION=<session_id>` in the environment of every agent
+process it spawns, so agents can find the file without extra configuration.
+
+---
+
+## File structure
+
+```json
+{
+  "version": 1,
+  "payload": {
+    "uid": "a1b2c3d4-...",
+    "username": "pirat",
+    "display_name": "Pirat",
+    "email": "",
+    "session_id": "f7e3b2a1-...",
+    "issued_at": "2026-06-24T12:00:00+00:00",
+    "expires_at": "2026-06-25T12:00:00+00:00",
+    "public_key": "ed25519:BASE64...",
+    "roles": ["user"],
+    "capabilities": {
+      "can": ["read_files", "send_notifications"],
+      "cannot": ["manage_secrets", "execute_shell"]
+    },
+    "issuer": "aida-os/local",
+    "machine_id": "my-aida-box",
+    "schema_version": 1
+  },
+  "signature": "HEX-ENCODED-ED25519-SIG"
+}
+```
+
+---
+
+## Fields
+
+### Identity
+
+| Field | Description |
+|---|---|
+| `uid` | Stable UUID4 per user account. Never changes, no PII. |
+| `ain` | **AIDA Identity Number** — permanent citizen number, format `AIDA-XXXX-XXXX-XXXX-C` (Crockford base-32 + checksum). Assigned once at enrollment (`identity/ain.py`), stored in `/var/lib/aida/ain_registry.json`, survives re-installs. This is what Discord bots and websites use to look up rank + privileges. |
+| `username` | Login name (e.g. `pirat`). |
+| `display_name` | Human-readable name shown in the UI. |
+| `email` | Optional. Only present if the user provided it. |
+
+### Session
+
+| Field | Description |
+|---|---|
+| `session_id` | UUID4 — unique per login. The filename is `<session_id>.id`. |
+| `issued_at` | ISO-8601 UTC — when this file was created (login time). |
+| `expires_at` | ISO-8601 UTC — when this file becomes invalid (default: 24 h). |
+
+### Cryptography
+
+| Field | Description |
+|---|---|
+| `public_key` | `"ed25519:<base64>"` — the user's public half. Private key never stored here. |
+| `signature` | Hex-encoded Ed25519 signature by the system key over the canonical JSON of `payload`. |
+
+The **system keypair** lives at `/etc/aida/identity/{private,public}.key`.  
+The **user keypair** lives at `~/.aida/identity/{private,public}.key`.  
+Both are generated at first boot / account creation by `aida-keygen`.
+
+### Roles & permissions
+
+| Field | Description |
+|---|---|
+| `roles` | List of role strings. Roles are checked by higher-level policy; they do not bypass `capabilities`. |
+| `capabilities.can` | Explicit allow list. An agent calls `id_file.can("capability")` to check. |
+| `capabilities.cannot` | Explicit deny list. Takes precedence over `can`. |
+
+Default is **deny** — a capability must appear in `can` to be granted, matching the agent capability model in `capabilities/model.py`.
+
+### Agreements & verified channels
+
+| Field | Description |
+|---|---|
+| `agreements` | Terms/contracts the user cryptographically signed. Each entry holds the SHA-256 of the exact document text plus the user's Ed25519 signature over it — provable acceptance, not a checkbox. Services gate on agreement ids (e.g. a Discord server requires `discord-conduct-v1`). |
+| `verified_channels` | External accounts proven at enrollment (Discord, email, GitHub...). Public handles only — raw emails are masked. |
+
+### Public lookup & ledger (external services)
+
+Discord bots and websites never read `.id` files directly. They use:
+
+- `GET /identity/lookup/{ain}` — returns the public subset only (`IdentityFile.public_record()`): rank, trust score, agreement ids, verified handles. Never email, capabilities, or session data. Every lookup is itself recorded to the ledger.
+- `GET /identity/ledger/{ain}` — the full tamper-evident audit trail.
+
+The **ledger** (`identity/ledger.py`) is a blockchain-style hash chain at `/var/lib/aida/ledger/<ain>.chain`. Every event (enrollment, login, rank change, agreement signed, Discord role sync, lookups) is a block containing the SHA-256 of the previous block — history cannot be edited or truncated without breaking the chain. `ledger.verify_chain(ain)` detects tampering; `ledger.anchor(ain)` returns the tip hash for free external timestamping (post it to a gist/Discord/on-chain).
+
+### Identity grades & the enrollment funnel
+
+```
+FIND → GUEST → LOCAL → VERIFIED → REAL → MEMBER(place)
+```
+
+| Stage | Requirement | What unlocks |
+|---|---|---|
+| `guest` | nothing | look around |
+| `local` | username + password | AIN assigned, `.id` issued, basic features |
+| `verified` | ≥1 external channel proven (email/Discord) | stamps, more features |
+| `real` | Tor onion anchor verified (`identity/onion.py`) | full network identity — other nodes trust it |
+| member | present id to a place + sign its agreements | that community's features |
+
+A v3 `.onion` address *is* an Ed25519 public key, so proving control of the onion service (challenge published at `http://<addr>.onion/.aida/proof`, fetched by the node over Tor) is a free, decentralized, unconfiscatable identity root. `IdentityFile.grade()` returns `"real"` or `"local"`.
+
+Places declare their door policy (`identity/enroll.py: PlaceRequirement`) — minimum stage, required signed agreements, minimum trust — and query `POST /identity/admission`, which answers `ok` or the exact to-do list the user is missing. Admissions and denials are ledger events.
+
+Onion verification endpoints: `POST /identity/onion/challenge` then `POST /identity/onion/verify`.
+
+### System context
+
+| Field | Description |
+|---|---|
+| `issuer` | Always `"aida-os/local"` for on-device logins. Future: federated issuer URL. |
+| `machine_id` | Hostname or system UUID. Agents can reject files issued on a different machine. |
+| `schema_version` | Format version for forward-compatibility parsing. Currently `1`. |
+
+---
+
+## Using it in an agent
+
+```python
+from identity import load, IdentityError
+
+try:
+    user = load()                          # reads AIDA_SESSION from env
+except IdentityError as exc:
+    # session missing, expired, or tampered
+    raise
+
+if not user.can("read_files"):
+    raise PermissionError("user cannot read_files")
+
+print(user.summary())
+# → Pirat (pirat) | session=f7e3b2a1 | roles=user | expires=2026-06-25T12:00:00+00:00
+```
+
+---
+
+## Issuing an .id file (login flow)
+
+```python
+from identity.issuer import issue
+from identity.model import CapabilityGrant
+
+id_file = issue(
+    username="pirat",
+    display_name="Pirat",
+    roles=["user", "admin"],
+    capabilities=CapabilityGrant(
+        can=["read_files", "send_notifications", "read_system_metrics"],
+        cannot=["manage_secrets"],
+    ),
+    ttl_hours=24,
+)
+print(id_file.summary())
+```
+
+---
+
+## Revoking a session (logout)
+
+```python
+from identity.issuer import revoke
+
+revoke(session_id)   # deletes /run/aida/sessions/<session_id>.id
+```
+
+---
+
+## Security properties
+
+- **Tamper-evident** — any edit to the payload invalidates the Ed25519 signature.
+- **Ephemeral** — files live in `/run` (RAM), not on disk. A reboot clears all sessions.
+- **No secrets in the file** — public keys only. Private keys stay with their owners.
+- **Default deny** — a capability absent from `can` is forbidden, matching the rest of AIDA OS.
+- **Expiry enforced** — `verify.load()` always checks `expires_at` before returning.
+
+---
+
+## File lifecycle
+
+```
+login
+  └─ issuer.issue() ──► /run/aida/sessions/<sid>.id   (signed, 24 h TTL)
+        │
+        ├─ aidad sets AIDA_SESSION=<sid> for child processes
+        │
+        ├─ agents call verify.load() any time they need user context
+        │
+        └─ logout / expiry
+              └─ issuer.revoke(<sid>) ──► file deleted
+```
+
+==============================================================================
+FILE: id/examples/discord_gate.py
+==============================================================================
+"""
+Example: Discord bot door-check using an AIN.
+
+The user types  /join AIDA-7K3M-XR9P-2QW4-J  in your server.
+The bot validates offline, then asks their home node whether they
+meet this server's requirements — and if not, tells them exactly
+what's missing.
+
+pip install aida-id httpx
+"""
+import httpx
+from identity import ain
+
+NODE = "http://localhost:8421"          # the user's home node
+PLACE = {
+    "place_id": "discord:guild/123456789",
+    "label": "AIDA Fleet HQ",
+    "min_stage": "real",                # onion anchor required
+    "required_agreements": ["discord-conduct-v1"],
+    "min_trust": 3,
+}
+
+
+async def on_join_command(user_ain: str) -> str:
+    # 1. free, offline — reject typos instantly
+    if not ain.validate(user_ain):
+        return "That AIN is not valid (checksum failed). Check for typos."
+
+    # 2. ask their node
+    async with httpx.AsyncClient(timeout=15) as http:
+        r = await http.post(f"{NODE}/identity/admission",
+                            json={"ain": ain.normalize(user_ain), **PLACE})
+        result = r.json()
+
+    if result.get("ok"):
+        # grant the Discord role that matches their rank
+        lookup = (await _lookup(ain.normalize(user_ain)))
+        return f"Welcome aboard, {lookup['display_name']}! Rank: {lookup['rank']}"
+
+    todo = "\n".join(f"  • {m}" for m in result.get("missing", []))
+    return f"Not yet — you still need to:\n{todo}"
+
+
+async def _lookup(user_ain: str) -> dict:
+    async with httpx.AsyncClient(timeout=15) as http:
+        r = await http.get(f"{NODE}/identity/lookup/{user_ain}")
+        return r.json()
+
+==============================================================================
+FILE: id/card/prompts.yaml
+==============================================================================
+# AIDA OS — Card Background Commission Specs
+#
+# One background image per rank tier.
+# These are used as full-bleed card backgrounds (portrait, 600x900px).
+# Dark edges are important — card text sits on top with semi-transparent overlays.
+# Style: atmospheric painted illustration, nautical/maritime sci-fi, dark and moody.
+# No text, no UI, no logos — pure environmental art.
+# Output: PNG, 600x900px, 16-bit, sRGB
+
+tiers:
+
+  crew:
+    file: card_art/crew-bg.png
+    accent_color: "#6aa0d0"
+    prompt: >
+      Dark night ocean scene, viewed from a wooden ship deck.
+      Deep navy and midnight blue sky packed with stars, a large full moon with
+      visible craters hanging low, soft pale moonlight reflecting as a shimmering
+      column across calm black water below. Faint horizon fog. A distant lighthouse
+      blinks on the far shore. Atmospheric, melancholy, beautiful.
+      Style: oil painting, dark palette, dramatic lighting, highly detailed.
+      No people, no text.
+    negative: bright colors, daytime, cartoon, anime, low quality, text, logos
+    use_when: payload.rank == "crew"
+
+  pathfinder:
+    file: card_art/pathfinder-bg.png
+    accent_color: "#3ec99a"
+    prompt: >
+      Aged antique nautical chart as background, deep teal and dark green tones.
+      Hand-drawn cartographic lines showing ocean depth contours and coastline
+      silhouettes. A large detailed compass rose in one corner with fine filigree
+      detail. Latitude and longitude grid in faded ink. Small decorative sea serpent
+      in the open ocean area. Worn edges, water stains, aged parchment feel but
+      dark — like the chart is lit by candlelight in a ship's cabin at night.
+      Style: detailed illustration, cartographic, historical, moody lighting.
+      No people, no text.
+    negative: bright, modern, digital, cartoon, text, logos
+    use_when: payload.rank == "pathfinder"
+
+  captain:
+    file: card_art/captain-bg.png
+    accent_color: "#c8a850"
+    prompt: >
+      Golden sunset over a dramatic open ocean. A tall ship silhouette on the
+      horizon sails into the glowing sun, sails full, masts and rigging as dark
+      outlines against an amber and deep orange sky. Storm clouds rolling on the
+      left, a clear burning sky on the right. Dark rolling waves with gold
+      reflections, white crests catching the light. Epic, commanding, cinematic.
+      Style: romantic oil painting style, Turner-esque, rich gold and deep brown
+      palette, high contrast, painterly.
+      No people, no text.
+    negative: cartoon, anime, modern, flat, text, logos, daytime blue sky
+    use_when: payload.rank == "captain"
+
+  admiral:
+    file: card_art/admiral-bg.png
+    accent_color: "#c8a0ff"
+    prompt: >
+      Deep space viewed through an ancient stone archway covered in glowing purple
+      runes. Beyond the arch: a sweeping purple and violet nebula with dense star
+      clusters, cosmic dust clouds, and a distant spiral galaxy arm. Sacred geometry
+      circles and a pentagon inscribed in faintly glowing lines float in the
+      foreground. The archway stones are dark granite etched with faint circuitry
+      patterns that pulse with soft violet light. Otherworldly, mysterious, vast.
+      Style: detailed digital painting, cosmic horror fantasy, dark purple and deep
+      blue palette, volumetric light, cinematic.
+      No people, no text.
+    negative: bright, cheerful, cartoon, anime, text, logos, daytime
+    use_when: payload.rank == "admiral"
+
+# Generation notes:
+# - Recommended models: Midjourney v6, SDXL, Flux.1-dev
+# - Aspect ratio: 2:3 (portrait) — 600x900px
+# - All images must be dark enough that white text is readable at 70% opacity overlay
+# - Test each image by placing the card content layer on top and checking readability
+# - Store final files in /usr/share/aida/card-art/ on the installed system
+
+==============================================================================
+FILE: id/card/generate.py
+==============================================================================
+"""
+card_art/generate.py — download AI-generated backgrounds for each tier.
+
+Uses Pollinations.ai (free, no API key).
+Run once: python card_art/generate.py
+
+Output: card_art/{crew,pathfinder,captain,admiral}-bg.png
+"""
+import asyncio
+import sys
+from pathlib import Path
+from urllib.parse import quote
+
+OUT = Path(__file__).parent
+
+TIERS = {
+    "crew": {
+        "prompt": "dark stormy night ocean moonlight reflecting on black waves tall lighthouse in distance atmospheric dramatic oil painting style dark navy indigo cinematic highly detailed no text no people",
+        "seed": 42,
+    },
+    "pathfinder": {
+        "prompt": "aged antique nautical sea chart parchment compass rose filigree sea serpent ocean depth contours dark teal green candlelit detailed cartographic illustration no text no people",
+        "seed": 137,
+    },
+    "captain": {
+        "prompt": "tall sailing ship silhouette golden sunset dramatic ocean waves amber gold sky Turner oil painting romantic era warm light cinematic epic highly detailed no text no people",
+        "seed": 291,
+    },
+    "admiral": {
+        "prompt": "deep space purple violet nebula swirling galaxy sacred geometry glowing runes ancient stone archway cosmic fantasy art dark mystical cinematic highly detailed no text no people",
+        "seed": 503,
+    },
+}
+
+
+async def fetch_one(tier: str, cfg: dict) -> None:
+    try:
+        import httpx
+    except ImportError:
+        print("Run: pip install httpx")
+        sys.exit(1)
+
+    out_path = OUT / f"{tier}-bg.png"
+    if out_path.exists():
+        print(f"  {tier}: already exists, skipping (delete to regenerate)")
+        return
+
+    url = (
+        f"https://image.pollinations.ai/prompt/{quote(cfg['prompt'])}"
+        f"?width=600&height=900&nologo=true&seed={cfg['seed']}&model=flux"
+    )
+    print(f"  {tier}: generating... ", end="", flush=True)
+    async with httpx.AsyncClient(timeout=120) as client:
+        r = await client.get(url)
+        r.raise_for_status()
+        out_path.write_bytes(r.content)
+    print(f"saved → {out_path.name}  ({len(r.content)//1024} KB)")
+
+
+async def main() -> None:
+    print("AIDA OS — card art generator")
+    print("=" * 40)
+    for tier, cfg in TIERS.items():
+        await fetch_one(tier, cfg)
+    print("\nDone. Drop these into /usr/share/aida/card-art/ on the installed system.")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
