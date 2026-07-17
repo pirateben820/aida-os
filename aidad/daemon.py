@@ -11,6 +11,7 @@ from aidad.hardware import detect_hardware
 from aidad.registry import ModelRegistry
 from aidad.scheduler import Scheduler
 from aidad.settings import Settings
+from aidad.trust_watcher import TrustWatcher
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +87,7 @@ class AidaDaemon:
 
         asyncio.create_task(self._start_seeding_installed_models())
         asyncio.create_task(self._start_agents())
+        asyncio.create_task(TrustWatcher().run())
 
         from aidad.selfimprove import improve_loop
         asyncio.create_task(improve_loop())
