@@ -103,6 +103,14 @@
     onboot: true
     state: present
 
+- name: Download Bazzite ISO
+  get_url:
+    url: "https://download.bazzite.gg/bazzite-stable-x86_64.iso"
+    dest: "/var/lib/vz/template/iso/bazzite.iso"
+    timeout: 3600
+  async: 3600
+  poll: 30
+
 - name: Create Windows Gaming VM (104)
   community.general.proxmox_kvm:
     api_host: localhost
@@ -122,14 +130,50 @@
     onboot: false
     state: present
 
-- name: Pass GPU 1 to AIDA OS (101)
-  command: >
-    qm set 101 --hostpci0 {{ gpu_pci_0 }},pcie=1,x-vga=1
+- name: Create Bazzite Gaming VM (105)
+  community.general.proxmox_kvm:
+    api_host: localhost
+    api_user: root@pam
+    api_password: "{{ proxmox_root_password }}"
+    node: "{{ ansible_hostname }}"
+    vmid: 105
+    name: bazzite-gaming
+    cores: 16
+    memory: 49152
+    scsi: { scsi0: "local-lvm:300" }
+    ide: { ide2: "local:iso/bazzite.iso,media=cdrom" }
+    net: { net0: "virtio,bridge=vmbr0" }
+    machine: q35
+    bios: ovmf
+    efidisk0: { storage: local-lvm, size: 1 }
+    boot: "order=ide2;scsi0"
+    ostype: l26
+    onboot: false
+    state: present
+
+# GPU passthrough — only one gaming VM runs at a time, they share both GPUs
+# AIDA OS gets both GPUs when no gaming VM is running
+- name: Pass both GPUs to AIDA OS (101) — default state
+  command: "qm set 101 --hostpci{{ item.i }} {{ item.gpu }},pcie=1,x-vga={{ item.vga }}"
+  loop:
+    - { i: 0, gpu: "{{ gpu_pci_0 }}", vga: 1 }
+    - { i: 1, gpu: "{{ gpu_pci_1 }}", vga: 0 }
   changed_when: true
 
-- name: Pass GPU 2 to Windows gaming (104)
-  command: >
-    qm set 104 --hostpci0 {{ gpu_pci_1 }},pcie=1,x-vga=1
+# Windows gets both GPUs when started (AIDA must be off)
+- name: Pass both GPUs to Windows gaming VM (104)
+  command: "qm set 104 --hostpci{{ item.i }} {{ item.gpu }},pcie=1,x-vga={{ item.vga }}"
+  loop:
+    - { i: 0, gpu: "{{ gpu_pci_0 }}", vga: 1 }
+    - { i: 1, gpu: "{{ gpu_pci_1 }}", vga: 0 }
+  changed_when: true
+
+# Bazzite gets both GPUs when started (AIDA must be off)
+- name: Pass both GPUs to Bazzite gaming VM (105)
+  command: "qm set 105 --hostpci{{ item.i }} {{ item.gpu }},pcie=1,x-vga={{ item.vga }}"
+  loop:
+    - { i: 0, gpu: "{{ gpu_pci_0 }}", vga: 1 }
+    - { i: 1, gpu: "{{ gpu_pci_1 }}", vga: 0 }
   changed_when: true
 
 - name: Start TrueNAS first
@@ -148,7 +192,8 @@
     timeout: 300
     delay: 30
 
-- name: Start remaining VMs
+# Start service VMs — gaming VMs (104, 105) stay off until you want to game
+- name: Start service VMs
   community.general.proxmox_kvm:
     api_host: localhost
     api_user: root@pam
@@ -157,3 +202,8 @@
     vmid: "{{ item }}"
     state: started
   loop: [101, 102, 103]
+
+# Gaming VMs — start manually from Proxmox UI when you want to game:
+#   Windows:  qm start 104  (for anti-cheat games)
+#   Bazzite:  qm start 105  (for everything else)
+# Remember to stop AIDA OS first: qm stop 101

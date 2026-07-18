@@ -1,0 +1,77 @@
+# AIDA OS — Card Background Commission Specs
+#
+# One background image per rank tier.
+# These are used as full-bleed card backgrounds (portrait, 600x900px).
+# Dark edges are important — card text sits on top with semi-transparent overlays.
+# Style: atmospheric painted illustration, nautical/maritime sci-fi, dark and moody.
+# No text, no UI, no logos — pure environmental art.
+# Output: PNG, 600x900px, 16-bit, sRGB
+
+tiers:
+
+  crew:
+    file: card_art/crew-bg.png
+    accent_color: "#6aa0d0"
+    prompt: >
+      Dark night ocean scene, viewed from a wooden ship deck.
+      Deep navy and midnight blue sky packed with stars, a large full moon with
+      visible craters hanging low, soft pale moonlight reflecting as a shimmering
+      column across calm black water below. Faint horizon fog. A distant lighthouse
+      blinks on the far shore. Atmospheric, melancholy, beautiful.
+      Style: oil painting, dark palette, dramatic lighting, highly detailed.
+      No people, no text.
+    negative: bright colors, daytime, cartoon, anime, low quality, text, logos
+    use_when: payload.rank == "crew"
+
+  pathfinder:
+    file: card_art/pathfinder-bg.png
+    accent_color: "#3ec99a"
+    prompt: >
+      Aged antique nautical chart as background, deep teal and dark green tones.
+      Hand-drawn cartographic lines showing ocean depth contours and coastline
+      silhouettes. A large detailed compass rose in one corner with fine filigree
+      detail. Latitude and longitude grid in faded ink. Small decorative sea serpent
+      in the open ocean area. Worn edges, water stains, aged parchment feel but
+      dark — like the chart is lit by candlelight in a ship's cabin at night.
+      Style: detailed illustration, cartographic, historical, moody lighting.
+      No people, no text.
+    negative: bright, modern, digital, cartoon, text, logos
+    use_when: payload.rank == "pathfinder"
+
+  captain:
+    file: card_art/captain-bg.png
+    accent_color: "#c8a850"
+    prompt: >
+      Golden sunset over a dramatic open ocean. A tall ship silhouette on the
+      horizon sails into the glowing sun, sails full, masts and rigging as dark
+      outlines against an amber and deep orange sky. Storm clouds rolling on the
+      left, a clear burning sky on the right. Dark rolling waves with gold
+      reflections, white crests catching the light. Epic, commanding, cinematic.
+      Style: romantic oil painting style, Turner-esque, rich gold and deep brown
+      palette, high contrast, painterly.
+      No people, no text.
+    negative: cartoon, anime, modern, flat, text, logos, daytime blue sky
+    use_when: payload.rank == "captain"
+
+  admiral:
+    file: card_art/admiral-bg.png
+    accent_color: "#c8a0ff"
+    prompt: >
+      Deep space viewed through an ancient stone archway covered in glowing purple
+      runes. Beyond the arch: a sweeping purple and violet nebula with dense star
+      clusters, cosmic dust clouds, and a distant spiral galaxy arm. Sacred geometry
+      circles and a pentagon inscribed in faintly glowing lines float in the
+      foreground. The archway stones are dark granite etched with faint circuitry
+      patterns that pulse with soft violet light. Otherworldly, mysterious, vast.
+      Style: detailed digital painting, cosmic horror fantasy, dark purple and deep
+      blue palette, volumetric light, cinematic.
+      No people, no text.
+    negative: bright, cheerful, cartoon, anime, text, logos, daytime
+    use_when: payload.rank == "admiral"
+
+# Generation notes:
+# - Recommended models: Midjourney v6, SDXL, Flux.1-dev
+# - Aspect ratio: 2:3 (portrait) — 600x900px
+# - All images must be dark enough that white text is readable at 70% opacity overlay
+# - Test each image by placing the card content layer on top and checking readability
+# - Store final files in /usr/share/aida/card-art/ on the installed system

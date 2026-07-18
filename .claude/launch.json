@@ -1,0 +1,23 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "card-preview",
+      "runtimeExecutable": "C:\\Users\\pirat\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Microsoft.PowerShell_Microsoft.Winget.Source_8wekyb3d8bbwe\\pwsh.exe",
+      "runtimeArgs": ["-NonInteractive", "-File", "card_art\\serve.ps1"],
+      "port": 8765
+    },
+    {
+      "name": "casaos",
+      "runtimeExecutable": "ssh",
+      "runtimeArgs": ["-N", "-L", "8090:localhost:80", "pi"],
+      "port": 8090
+    },
+    {
+      "name": "the-book",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "http.server", "8137", "--directory", "C:/Users/pirat/Desktop/the book"],
+      "port": 8137
+    }
+  ]
+}

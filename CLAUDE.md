@@ -15,6 +15,7 @@ AI watches, heals, and improves the system. No general assistant in alpha.
 | `aidad/selfimprove.py` | Learns usage patterns, reorders models | [docs/selfimprove.md](docs/selfimprove.md) |
 | `aidad/chat.py` | Terminal chat interface (`aida-chat`) | [docs/chat.md](docs/chat.md) |
 | `agents/` | Agent definitions (AIDA, Hermes, Archon, …) | [docs/agents.md](docs/agents.md) |
+| `id/` | Identity system — .id files, AIN, ledger, onion anchor, visual card. Own pip package `aida-id` (`pip install -e ./id[full]`). | [id/docs/identity.md](id/docs/identity.md) |
 | `mpi/` | Model Provider Interface — LiteLLM wrapper | [docs/mpi.md](docs/mpi.md) |
 | `bus/` | NATS pub/sub helpers | [docs/bus.md](docs/bus.md) |
 | `capabilities/` | Permission system — default deny | [docs/capabilities.md](docs/capabilities.md) |

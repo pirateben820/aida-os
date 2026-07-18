@@ -1,0 +1,998 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AIDA Boarding Action</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:#0a0a0f;min-height:100vh;color:#fff;font-family:'Segoe UI',system-ui,sans-serif;padding:20px;overflow-x:hidden}
+  h1{font-size:13px;letter-spacing:.15em;text-transform:uppercase;opacity:.4;text-align:center;margin-bottom:4px}
+  .subtitle{text-align:center;font-size:11px;color:rgba(255,255,255,.3);letter-spacing:.08em;margin-bottom:18px}
+  .topbar{display:flex;justify-content:center;gap:14px;align-items:center;margin-bottom:20px;flex-wrap:wrap}
+  .wallet{font-family:monospace;font-size:13px;color:#fbbf24;background:rgba(255,200,80,.08);border:1px solid rgba(255,200,80,.25);padding:6px 14px;border-radius:16px}
+  .btn{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.15);color:rgba(255,255,255,.75);padding:7px 18px;border-radius:20px;cursor:pointer;font-size:12px;letter-spacing:.06em;text-transform:uppercase;transition:all .2s;font-family:inherit}
+  .btn:hover{background:rgba(255,255,255,.15);color:#fff;border-color:rgba(255,255,255,.35)}
+  .btn.gold{border-color:rgba(255,200,80,.4);color:#fbbf24}
+  .btn.gold:hover{background:rgba(255,200,80,.15);color:#fde68a}
+  .btn.danger{border-color:rgba(248,113,113,.4);color:#f87171}
+  .btn.danger:hover{background:rgba(248,113,113,.12)}
+  .btn:disabled{opacity:.3;cursor:default}
+  .btn.primary{border-color:rgba(0,230,170,.45);color:#5eead4;font-weight:600}
+  .btn.primary:hover{background:rgba(0,230,170,.12)}
+
+  /* ---------- mini card ---------- */
+  .mcard-scene{perspective:800px;width:150px;height:225px}
+  .mcard{width:150px;height:225px;border-radius:10px;overflow:hidden;position:relative;cursor:pointer;transition:transform .12s ease-out,box-shadow .2s;transform-style:preserve-3d;background:#111}
+  .mcard .bg{position:absolute;inset:0;background-size:cover;background-position:center}
+  .mcard .ov{position:absolute;inset:0}
+  .mcard .inner{position:absolute;inset:0;display:flex;flex-direction:column;padding:9px;z-index:2}
+  .mcard .holo{height:2px;margin:5px -9px;background-size:110px 100%;background-repeat:no-repeat;animation:holoSweep 3.2s linear infinite}
+  @keyframes holoSweep{0%{background-position:-150px 0}100%{background-position:150px 0}}
+  .mcard .rk{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:9px;font-size:8px;letter-spacing:.12em;text-transform:uppercase;font-weight:600;width:fit-content}
+  .mcard .ava{width:44px;height:44px;border-radius:8px;border:1.5px solid rgba(255,255,255,.3);object-fit:cover;box-shadow:0 2px 8px rgba(0,0,0,.6);margin-top:7px}
+  .mcard .nm{font-size:13px;font-weight:700;line-height:1.15;margin-top:6px;text-shadow:0 1px 6px rgba(0,0,0,.7)}
+  .mcard .pw{font-size:9px;opacity:.7;letter-spacing:.06em;margin-top:1px}
+  .mcard .bot{margin-top:auto}
+  .mcard .tr{display:flex;align-items:center;gap:5px;margin-bottom:5px}
+  .mcard .tl{font-size:7px;letter-spacing:.1em;text-transform:uppercase;color:rgba(255,255,255,.45)}
+  .mcard .tb{flex:1;height:3px;background:rgba(255,255,255,.12);border-radius:2px;overflow:hidden}
+  .mcard .tf{height:100%;border-radius:2px;transition:width .5s}
+  .mcard .tv{font-size:8px;font-weight:600;color:rgba(255,255,255,.8)}
+  .mcard .st{display:flex;gap:3px}
+  .mcard .stamp{width:18px;height:18px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:9px;border:1px solid rgba(255,255,255,.25);background:rgba(0,0,0,.35)}
+  .mcard .rec{font-family:monospace;font-size:7px;color:rgba(255,255,255,.3);margin-top:4px;letter-spacing:.05em}
+  .mcard.sel{box-shadow:0 0 0 2px #5eead4,0 8px 30px rgba(0,230,170,.25)}
+  .mcard.dead{filter:grayscale(1) brightness(.5)}
+  .mcard.used{opacity:.28;pointer-events:none}
+  .mcard .glare{position:absolute;inset:0;z-index:3;pointer-events:none;opacity:0;transition:opacity .25s;background:radial-gradient(circle at 50% 50%,rgba(255,255,255,.16),transparent 55%)}
+  .mcard:hover .glare{opacity:1}
+
+  /* details side */
+  .mcard .inner.details{background:rgba(8,8,14,.35)}
+  .dt-h{font-size:8px;letter-spacing:.14em;text-transform:uppercase;color:rgba(255,255,255,.35);margin:6px 0 3px}
+  .dt-perm{display:flex;align-items:center;gap:5px;font-size:9px;color:rgba(255,255,255,.75);background:rgba(255,255,255,.05);padding:2px 6px;border-radius:5px;margin-bottom:2px}
+  .dt-perm.can::before{content:'✓';color:#4ade80;font-weight:700;font-size:9px}
+  .dt-perm.cannot::before{content:'✗';color:#f87171;font-weight:700;font-size:9px}
+  .dt-stamp{display:flex;gap:5px;font-size:8px;color:rgba(255,255,255,.65);margin-bottom:2px;align-items:center}
+  .dt-seal{margin-top:auto;align-self:flex-end;width:44px;height:44px;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;transform:rotate(12deg)}
+  .dt-seal.real{border:2px double rgba(74,222,128,.65);color:#4ade80}
+  .dt-seal.local{border:2px double rgba(255,255,255,.3);color:rgba(255,255,255,.45)}
+  .dt-seal span{font-size:7px;font-weight:800;letter-spacing:.16em}
+  .mcard .summ{font-size:8px;line-height:1.35;color:rgba(255,255,255,.65);margin-top:4px;font-style:italic}
+  .flip-tick{transition:transform .22s ease-in}
+  .side-hint{font-size:7px;color:rgba(255,255,255,.28);letter-spacing:.1em;text-transform:uppercase;text-align:center;margin-top:3px}
+
+  /* face-down card back */
+  .mcard.facedown .inner,.mcard.facedown .bg,.mcard.facedown .ov{display:none}
+  .mcard.facedown{background:repeating-linear-gradient(45deg,#101018 0 8px,#14141f 8px 16px);border:1px solid rgba(255,255,255,.1)}
+  .mcard.facedown::after{content:'⚓';position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:34px;opacity:.2}
+
+  /* flip animation */
+  .flipwrap{perspective:800px}
+  .flipper{transform-style:preserve-3d;transition:transform .7s cubic-bezier(.4,0,.2,1);position:relative;width:150px;height:225px}
+  .flipper .fface{position:absolute;inset:0;backface-visibility:hidden;-webkit-backface-visibility:hidden}
+  .flipper .fback{transform:rotateY(180deg)}
+  .flipper.revealed{transform:rotateY(180deg)}
+
+  /* ---------- screens ---------- */
+  .screen{display:none;max-width:1060px;margin:0 auto}
+  .screen.active{display:block}
+  .grid{display:flex;flex-wrap:wrap;gap:16px;justify-content:center}
+  .section-h{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:rgba(255,255,255,.35);margin:26px 0 12px;text-align:center}
+
+  /* ---------- match board ---------- */
+  .board{display:flex;gap:14px;justify-content:center;margin:14px 0}
+  .lane{flex:1;max-width:230px;border:1px solid rgba(255,255,255,.1);border-radius:14px;padding:10px;display:flex;flex-direction:column;gap:8px;background:rgba(255,255,255,.02);transition:all .3s;min-height:420px}
+  .lane.pickable{cursor:pointer;border-color:rgba(0,230,170,.5);box-shadow:0 0 18px rgba(0,230,170,.12)}
+  .lane.pickable:hover{background:rgba(0,230,170,.06)}
+  .lane.won{border-color:rgba(74,222,128,.6);background:rgba(74,222,128,.05)}
+  .lane.lost{border-color:rgba(248,113,113,.5);background:rgba(248,113,113,.04)}
+  .lane-h{text-align:center;font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:rgba(255,255,255,.5)}
+  .lane-pow{text-align:center;font-family:monospace;font-size:11px;color:rgba(255,255,255,.45);min-height:15px}
+  .slotrow{display:flex;gap:6px;justify-content:center;min-height:130px;flex-wrap:wrap}
+  .slotrow .mcard-scene,.slotrow .flipwrap,.slotrow .flipper,.slotrow .mcard{width:84px;height:126px}
+  .slotrow .mcard .inner{padding:5px}
+  .slotrow .mcard .nm{font-size:8px;margin-top:3px}
+  .slotrow .mcard .ava{width:26px;height:26px;margin-top:3px;border-radius:5px}
+  .slotrow .mcard .rk{font-size:6px;padding:1px 5px}
+  .slotrow .mcard .pw{font-size:7px}
+  .slotrow .mcard .tl,.slotrow .mcard .rec{display:none}
+  .slotrow .mcard .stamp{width:13px;height:13px;font-size:7px}
+  .slotrow .mcard .holo{margin:3px -5px}
+  .slotrow .mcard.facedown::after{font-size:22px}
+  .vs{ text-align:center;font-size:9px;letter-spacing:.2em;color:rgba(255,255,255,.25);text-transform:uppercase}
+  .hand{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:16px}
+  .hand .mcard-scene{width:110px;height:165px}
+  .hand .mcard{width:110px;height:165px}
+  .hand .mcard .inner{padding:7px}
+  .hand .mcard .nm{font-size:10px}
+  .hand .mcard .ava{width:32px;height:32px}
+  .hand .mcard .rec{display:none}
+  .status{text-align:center;font-size:13px;color:#5eead4;min-height:22px;margin:10px 0;letter-spacing:.04em}
+  .roundpips{display:flex;gap:6px;justify-content:center;margin-bottom:6px}
+  .pip{width:8px;height:8px;border-radius:50%;background:rgba(255,255,255,.12)}
+  .pip.done{background:#5eead4}
+  .pip.cur{background:#fbbf24}
+
+  /* ---------- board theatre ---------- */
+  #scr-match{position:relative;border-radius:18px;padding:18px 10px;overflow:hidden}
+  #scr-match{--map-bg:url('crew-bg.png')}
+  #scr-match::before{content:'';position:absolute;inset:0;background:var(--map-bg) center/cover;filter:blur(6px) brightness(.55) saturate(1.1);z-index:-2;border-radius:18px}
+  .map-name{text-align:center;font-size:12px;letter-spacing:.22em;text-transform:uppercase;color:rgba(255,255,255,.75);margin-bottom:8px;text-shadow:0 1px 8px rgba(0,0,0,.8)}
+  .lane-mod{text-align:center;font-size:8px;line-height:1.3;color:rgba(255,220,140,.75);min-height:12px;letter-spacing:.03em}
+  #scr-match::after{content:'';position:absolute;inset:0;background:linear-gradient(180deg,rgba(10,10,15,.55),rgba(10,10,15,.25) 40%,rgba(10,10,15,.7));z-index:-1;border-radius:18px}
+  .lane{background:rgba(10,10,18,.45);backdrop-filter:blur(2px)}
+  @keyframes dealIn{0%{opacity:0;transform:translateY(60px) rotateZ(-6deg) scale(.7)}70%{transform:translateY(-6px) rotateZ(1deg) scale(1.03)}100%{opacity:1;transform:none}}
+  .hand .mcard-scene.deal{animation:dealIn .55s cubic-bezier(.3,1.4,.5,1) both}
+  .flycard{position:fixed;z-index:80;pointer-events:none;transition:all .55s cubic-bezier(.5,.1,.3,1.1);border-radius:10px;overflow:hidden}
+  @keyframes popNum{0%{opacity:0;transform:translate(-50%,0) scale(.5)}25%{opacity:1;transform:translate(-50%,-18px) scale(1.25)}100%{opacity:0;transform:translate(-50%,-58px) scale(1)}}
+  .popnum{position:fixed;z-index:90;font-weight:800;font-size:20px;pointer-events:none;text-shadow:0 2px 8px rgba(0,0,0,.9);animation:popNum 1.2s ease-out both;left:0;top:0}
+  @keyframes clashShake{0%,100%{transform:none}20%{transform:translate(-4px,2px) rotateZ(-3deg)}40%{transform:translate(5px,-2px) rotateZ(3deg)}60%{transform:translate(-5px,0) rotateZ(-2deg)}80%{transform:translate(3px,1px) rotateZ(1deg)}}
+  .clash{animation:clashShake .5s ease both}
+  @keyframes laneFlashK{0%{box-shadow:0 0 0 rgba(255,255,255,0)}30%{box-shadow:0 0 42px rgba(255,220,120,.55)}100%{box-shadow:0 0 0 rgba(255,255,255,0)}}
+  .lane.flash{animation:laneFlashK .8s ease both}
+  @keyframes bannerK{0%{opacity:0;letter-spacing:1.2em;transform:translate(-50%,-50%) scale(.8)}20%{opacity:1;letter-spacing:.35em;transform:translate(-50%,-50%) scale(1)}80%{opacity:1}100%{opacity:0;transform:translate(-50%,-50%) scale(1.06)}}
+  .banner{position:fixed;left:50%;top:42%;transform:translate(-50%,-50%);z-index:85;font-size:34px;font-weight:800;letter-spacing:.35em;text-transform:uppercase;color:#fff;text-shadow:0 0 30px rgba(0,230,170,.7),0 2px 10px rgba(0,0,0,.9);animation:bannerK 1.4s ease both;pointer-events:none;white-space:nowrap}
+  .banner.gold{text-shadow:0 0 34px rgba(255,200,80,.8),0 2px 10px rgba(0,0,0,.9)}
+  .banner.red{text-shadow:0 0 34px rgba(248,113,113,.8),0 2px 10px rgba(0,0,0,.9)}
+  @keyframes sinkK{0%{transform:none;opacity:1;filter:none}100%{transform:translateY(26px) rotateZ(8deg);opacity:.25;filter:grayscale(1) brightness(.5)}}
+  .sunk{animation:sinkK .9s ease forwards}
+  @keyframes sprayK{0%{opacity:0;transform:translate(-50%,-50%) scale(.3)}30%{opacity:1}100%{opacity:0;transform:translate(-50%,-50%) scale(2.2)}}
+  .spray{position:fixed;z-index:88;font-size:30px;pointer-events:none;animation:sprayK .9s ease-out both;left:0;top:0;transform-origin:center}
+
+  /* ---------- showcase: the full-size hero cards ---------- */
+  .show-grid{display:flex;flex-wrap:wrap;gap:34px;justify-content:center}
+  .show-item{display:flex;flex-direction:column;align-items:center;gap:12px}
+  .bscene{perspective:1200px;width:320px;height:500px}
+  .bcard{width:320px;height:500px;position:relative;transform-style:preserve-3d;transition:transform .7s cubic-bezier(.4,0,.2,1);cursor:pointer}
+  .bcard.flipped{transform:rotateY(180deg)}
+  .btilt{width:100%;height:100%;transform-style:preserve-3d;transition:transform .15s ease-out}
+  .bface{position:absolute;inset:0;border-radius:16px;overflow:hidden;backface-visibility:hidden;-webkit-backface-visibility:hidden}
+  .bback{transform:rotateY(180deg)}
+  .bbg{position:absolute;inset:0;background-size:cover;background-position:center}
+  .bov{position:absolute;inset:0}
+  .bcontent{position:absolute;inset:0;display:flex;flex-direction:column;padding:20px}
+  .bheader{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:auto}
+  .bissuer{font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:rgba(255,255,255,.55);line-height:1.6}
+  .bissuer strong{display:block;font-size:12px;letter-spacing:.12em;color:rgba(255,255,255,.9)}
+  .bchip{width:36px;height:28px;border-radius:4px;background:linear-gradient(135deg,rgba(255,215,0,.6),rgba(255,215,0,.2));border:1px solid rgba(255,215,0,.4)}
+  .bholo{height:3px;margin:0 -20px;flex-shrink:0;background-size:200px 100%!important;background-repeat:no-repeat!important;animation:holoSweep2 3.2s linear infinite}
+  @keyframes holoSweep2{0%{background-position:-320px 0}100%{background-position:320px 0}}
+  .bmid{margin-top:16px;display:flex;flex-direction:column;gap:10px}
+  .bphoto-row{display:flex;align-items:flex-end;gap:12px}
+  .bphoto{width:72px;height:72px;border-radius:12px;border:2px solid rgba(255,255,255,.3);object-fit:cover;box-shadow:0 2px 12px rgba(0,0,0,.6);background:#111}
+  .brank{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:12px;font-size:10px;letter-spacing:.14em;text-transform:uppercase;font-weight:600;width:fit-content}
+  .bname{font-size:26px;font-weight:700;letter-spacing:-.01em;line-height:1.1;color:#fff;text-shadow:0 1px 8px rgba(0,0,0,.6)}
+  .btitle{font-size:12px;opacity:.7;color:rgba(255,255,255,.8);letter-spacing:.04em}
+  .bain{font-family:monospace;font-size:13px;letter-spacing:.14em;color:rgba(255,255,255,.85);text-shadow:0 1px 6px rgba(0,0,0,.7)}
+  .bbottom{margin-top:auto;display:flex;flex-direction:column;gap:10px}
+  .btrust-row{display:flex;align-items:center;gap:8px}
+  .btrust-label{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:rgba(255,255,255,.45)}
+  .btrust-bar{flex:1;height:4px;background:rgba(255,255,255,.1);border-radius:2px;overflow:hidden}
+  .btrust-fill{height:100%;border-radius:2px}
+  .btrust-val{font-size:11px;font-weight:600;color:rgba(255,255,255,.8)}
+  .bstamps{display:flex;gap:6px}
+  .bstamp{width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:14px;border:1.5px solid rgba(255,255,255,.25);background:rgba(0,0,0,.3)}
+  .bbarcode{height:26px;margin-top:8px;background:repeating-linear-gradient(90deg,rgba(255,255,255,.5) 0 1px,transparent 1px 3px,rgba(255,255,255,.5) 3px 5px,transparent 5px 6px,rgba(255,255,255,.5) 6px 8px,transparent 8px 12px);border-radius:2px;opacity:.35}
+  .bseal{position:absolute;top:86px;right:20px;width:64px;height:64px;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;transform:rotate(12deg);pointer-events:none}
+  .bseal.real{border:2px double rgba(74,222,128,.65);color:#4ade80;background:rgba(74,222,128,.07)}
+  .bseal.local{border:2px double rgba(255,255,255,.3);color:rgba(255,255,255,.45);background:rgba(255,255,255,.04)}
+  .bseal .w{font-size:11px;font-weight:800;letter-spacing:.22em;text-transform:uppercase}
+  .bseal .s{font-size:6px;letter-spacing:.14em;text-transform:uppercase;opacity:.8;margin-top:2px}
+  .bglare{position:absolute;inset:0;border-radius:16px;pointer-events:none;z-index:5;background:radial-gradient(circle at 50% 50%,rgba(255,255,255,.13),transparent 55%);opacity:0;transition:opacity .3s}
+  .bscene:hover .bglare{opacity:1}
+  .bmag{height:40px;background:rgba(0,0,0,.6);border-radius:4px;margin-bottom:16px;display:flex;align-items:center;padding:0 12px;gap:3px}
+  .bmag i{width:3px;height:22px;background:rgba(255,255,255,.15);border-radius:1px;flex-shrink:0}
+  .bsec{font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:rgba(255,255,255,.3);margin:10px 0 6px}
+  .bperm{display:flex;align-items:center;gap:6px;font-size:10px;color:rgba(255,255,255,.75);background:rgba(255,255,255,.04);padding:3px 8px;border-radius:6px;margin-bottom:3px}
+  .bperm.can::before{content:'✓';color:#4ade80;font-weight:700}
+  .bperm.cannot::before{content:'✗';color:#f87171;font-weight:700}
+  .show-price{font-size:12px;letter-spacing:.08em;color:rgba(255,255,255,.5)}
+  .show-price b{color:#fbbf24}
+  .show-blurb{max-width:640px;margin:0 auto 26px;text-align:center;font-size:13px;line-height:1.6;color:rgba(255,255,255,.55)}
+
+  /* ---------- modal ---------- */
+  .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.75);display:none;align-items:center;justify-content:center;z-index:50;backdrop-filter:blur(4px)}
+  .modal-bg.show{display:flex}
+  .modal{background:#101018;border:1px solid rgba(255,255,255,.14);border-radius:16px;padding:26px 30px;max-width:520px;width:92%;max-height:86vh;overflow-y:auto}
+  .modal h2{font-size:14px;letter-spacing:.14em;text-transform:uppercase;margin-bottom:14px;color:rgba(255,255,255,.85)}
+  .rline{display:flex;justify-content:space-between;font-size:12px;padding:7px 0;border-bottom:1px solid rgba(255,255,255,.06);gap:12px}
+  .rline .good{color:#4ade80}.rline .bad{color:#f87171}.rline .gold{color:#fbbf24}
+  .modal .btnrow{display:flex;gap:10px;justify-content:center;margin-top:20px}
+  .bignum{font-size:30px;text-align:center;font-weight:700;margin:8px 0}
+  .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:rgba(16,16,24,.95);border:1px solid rgba(0,230,170,.4);color:#5eead4;padding:10px 22px;border-radius:22px;font-size:12px;letter-spacing:.05em;opacity:0;transition:opacity .3s;pointer-events:none;z-index:60}
+  .toast.show{opacity:1}
+  .empty-note{text-align:center;color:rgba(255,255,255,.3);font-size:12px;padding:30px}
+  .hint{text-align:center;font-size:10px;color:rgba(255,255,255,.25);margin-top:14px;letter-spacing:.05em}
+</style>
+</head>
+<body>
+
+<h1>AIDA OS — Boarding Action</h1>
+<div class="subtitle">Your crew are your pieces. They rank up, break down, and can die. Choose who you risk.</div>
+
+<div class="topbar">
+  <span class="wallet" id="wallet">⬡ 0</span>
+  <button class="btn gold" id="mint-btn" onclick="mintCard()">Mint crew — ⬡25</button>
+  <button class="btn" id="nav-collection" onclick="showScreen('collection')">Collection</button>
+  <button class="btn primary" id="nav-battle" onclick="startCrewSelect()">⚔ Boarding Action</button>
+  <button class="btn" id="nav-profile" onclick="openProfile()">🪪 ID / Verify</button>
+  <button class="btn gold" id="nav-showcase" onclick="showShowcase()">✨ Showcase</button>
+</div>
+
+<!-- COLLECTION -->
+<div class="screen active" id="scr-collection">
+  <div class="section-h">Your crew · click a card to inspect</div>
+  <div class="grid" id="collection-grid"></div>
+  <div class="section-h" id="wrecks-h" style="display:none">Wrecks · recycle into a new card — ⬡10, keeps one stamp</div>
+  <div class="grid" id="wrecks-grid"></div>
+</div>
+
+<!-- SHOWCASE -->
+<div class="screen" id="scr-showcase">
+  <div class="section-h">The six marks of the AIDA fleet</div>
+  <div class="show-blurb">Every card is a one-of-a-kind identity. Same mint price for everyone — <b style="color:#fbbf24">⬡25</b> — no rarity pricing, no packs. What a card becomes is earned in play: trust raises its rank, stamps record its deeds, and the free market decides what that history is worth. Hover to tilt · click to flip.</div>
+  <div class="show-grid" id="show-grid"></div>
+  <div style="text-align:center;margin-top:26px">
+    <button class="btn gold" onclick="mintCard();showScreen('collection')">Mint your own — ⬡25</button>
+    <button class="btn" onclick="showScreen('collection')">Back to collection</button>
+  </div>
+</div>
+
+<!-- CREW SELECT -->
+<div class="screen" id="scr-select">
+  <div class="section-h">Pick 5 crew for the boarding party — trust damage is permanent</div>
+  <div class="grid" id="select-grid"></div>
+  <div style="text-align:center;margin-top:20px">
+    <button class="btn primary" id="confirm-crew" onclick="startMatch()" disabled>Board! (0/5)</button>
+    <button class="btn" onclick="showScreen('collection')">Back</button>
+  </div>
+</div>
+
+<!-- MATCH -->
+<div class="screen" id="scr-match">
+  <div class="map-name" id="map-name"></div>
+  <div class="roundpips" id="roundpips"></div>
+  <div class="status" id="status"></div>
+  <div class="board" id="board"></div>
+  <div class="section-h">Your hand — pick a card, then a lane</div>
+  <div class="hand" id="hand"></div>
+  <div class="hint">Stamps: ⚓ +1 in Bow · 🌊 +1 in Stern · 🗝️ +1 anywhere · 🤍 ignores first trust loss · 🛠️ heals +1 after a won match · 🌟 +2 power, double trust loss</div>
+</div>
+
+<div class="modal-bg" id="modal-bg"><div class="modal" id="modal"></div></div>
+<div class="toast" id="toast"></div>
+
+<script>
+/* ================= data ================= */
+const TIERS = {
+  crew:      {rank:"Crew", icon:"⚓", color:"#93c5fd", min:1,
+    overlay:"linear-gradient(160deg,rgba(5,10,30,.55),rgba(5,10,30,.85))",
+    holo:"linear-gradient(90deg,transparent,rgba(100,150,255,.5),transparent)",
+    badge:"background:rgba(100,150,255,.2);color:#93c5fd;border:1px solid rgba(100,150,255,.3)"},
+  pathfinder:{rank:"Pathfinder", icon:"🧭", color:"#5eead4", min:3,
+    overlay:"linear-gradient(160deg,rgba(0,30,25,.5),rgba(0,30,25,.88))",
+    holo:"linear-gradient(90deg,transparent,rgba(0,230,170,.45),transparent)",
+    badge:"background:rgba(0,230,170,.15);color:#5eead4;border:1px solid rgba(0,230,170,.25)"},
+  captain:   {rank:"Captain", icon:"⚜️", color:"#fcd34d", min:6,
+    overlay:"linear-gradient(160deg,rgba(40,20,0,.5),rgba(40,20,0,.85))",
+    holo:"linear-gradient(90deg,transparent,rgba(255,180,0,.5),transparent)",
+    badge:"background:rgba(255,180,0,.15);color:#fcd34d;border:1px solid rgba(255,180,0,.25)"},
+  admiral:   {rank:"Admiral", icon:"🌌", color:"#d8b4fe", min:9,
+    overlay:"linear-gradient(160deg,rgba(20,0,40,.45),rgba(10,0,30,.9))",
+    holo:"linear-gradient(90deg,transparent,rgba(180,120,255,.55),transparent)",
+    badge:"background:rgba(180,100,255,.2);color:#d8b4fe;border:1px solid rgba(180,100,255,.3)"},
+  agent:     {rank:"Agent", icon:"🤖", color:"#67e8f9", min:1,
+    overlay:"linear-gradient(160deg,rgba(0,10,20,.45),rgba(0,10,20,.88))",
+    holo:"linear-gradient(90deg,transparent,rgba(0,220,255,.6),transparent)",
+    badge:"background:rgba(0,220,255,.12);color:#67e8f9;border:1px solid rgba(0,220,255,.3)"},
+  founder:   {rank:"Founder", icon:"👑", color:"#fbbf24", min:1,
+    overlay:"linear-gradient(160deg,rgba(0,0,0,.35),rgba(0,0,0,.82))",
+    holo:"linear-gradient(90deg,transparent,rgba(255,200,80,.7),transparent)",
+    badge:"background:rgba(255,200,80,.14);color:#fbbf24;border:1px solid rgba(255,200,80,.35)"},
+};
+function tierFor(trust){
+  if (trust>=9) return "admiral";
+  if (trust>=6) return "captain";
+  if (trust>=3) return "pathfinder";
+  return "crew";
+}
+const STAMPS = {
+  anchor:    {icon:"⚓", label:"Anchor",      desc:"+1 power in Bow"},
+  deepwater: {icon:"🌊", label:"Deep Water",  desc:"+1 power in Stern"},
+  keymaster: {icon:"🗝️", label:"Keymaster",   desc:"+1 power anywhere"},
+  healer:    {icon:"🛠️", label:"Healer",      desc:"Heals +1 trust after a won match"},
+  cleanhands:{icon:"🤍", label:"Clean Hands", desc:"Ignores first trust loss each match"},
+  sovereign: {icon:"🌟", label:"Sovereign",   desc:"+2 power but double trust loss"},
+};
+const STAMP_KEYS = Object.keys(STAMPS);
+/* ---- maps: the board changes per match ---- */
+const LANE_MODS = {
+  none:  {desc:""},
+  storm: {desc:"⛈ Storm — stamp bonuses are washed out here"},
+  surge: {desc:"⚡ Surge — stamp bonuses count double"},
+  under: {desc:"🕯 Lantern light — crew with trust ≤3 fight +2 harder"},
+  gold:  {desc:"🪙 Gold veins — winning this lane pays +⬡3"},
+  gate:  {desc:"🌀 The Gate — trust losses here are doubled, wins always gain trust"},
+  fog:   {desc:"🌫 Fog bank — the enemy card here stays hidden until resolve"},
+};
+const MAPS = [
+  {key:"night-ocean", name:"Night Ocean", bg:"crew-bg.png",
+   lanes:[{n:"Bow",mod:"none"},{n:"Deck",mod:"none"},{n:"Stern",mod:"none"}]},
+  {key:"compass-rose", name:"The Compass Rose", bg:"pathfinder-bg.png",
+   lanes:[{n:"North",mod:"none"},{n:"East",mod:"surge"},{n:"South",mod:"none"},{n:"West",mod:"storm"}]},
+  {key:"golden-strait", name:"Golden Strait", bg:"captain-bg.png",
+   lanes:[{n:"Windward",mod:"gold"},{n:"The Strait",mod:"none"},{n:"Leeward",mod:"under"}]},
+  {key:"nebula-gate", name:"The Nebula Gate", bg:"admiral-bg.png",
+   lanes:[{n:"Left Pillar",mod:"gate"},{n:"Right Pillar",mod:"gate"}]},
+  {key:"obsidian-depths", name:"Obsidian Depths", bg:"founder-bg.png",
+   lanes:[{n:"Gold Vein",mod:"gold"},{n:"The Dark",mod:"fog"},{n:"Glass Reef",mod:"storm"}]},
+  {key:"circuit-currents", name:"Circuit Currents", bg:"agent-bg.png",
+   lanes:[{n:"Uplink",mod:"surge"},{n:"The Core",mod:"none"},{n:"Downlink",mod:"surge"},{n:"Static",mod:"fog"}]},
+];
+const ROUNDS = 5;
+const TIER_LORE = {
+  crew:      {summ:"A green deckhand. Cheap to risk, slow to trust.",
+              can:["fight in any lane","earn trust from wins","be recycled after death"],
+              cannot:["carry lane bonuses beyond stamps","withstand heavy losses"]},
+  pathfinder:{summ:"Knows the charts. Steady hands in open water.",
+              can:["fight in any lane","earn trust from wins","hold a lane alone"],
+              cannot:["command a boarding party","ignore trust damage"]},
+  captain:   {summ:"A fleet commander. Wins follow the gold sunset.",
+              can:["fight in any lane","anchor a contested lane","earn trust from wins"],
+              cannot:["be replaced cheaply — protect them"]},
+  admiral:   {summ:"Sovereign of the nebula. Every loss is a tragedy.",
+              can:["dominate any lane","turn a match alone"],
+              cannot:["die quietly — demotion is a long fall"]},
+  agent:     {summ:"An autonomous citizen of the AIDA network.",
+              can:["fight in any lane","read the board"],
+              cannot:["be minted — network-issued only"]},
+  founder:   {summ:"Present at genesis. Root of trust.",
+              can:["all capabilities — root of trust"],
+              cannot:[]},
+};
+const NAMES1 = ["Salt","Iron","Gale","Ash","Mist","Tide","Storm","Ember","Frost","Dusk","Coral","Drift","Wren","Kite","Reef","Sable"];
+const NAMES2 = ["Marrow","Voss","Kane","Harrow","Quill","Bracken","Locke","Rook","Vale","Thorne","Merrick","Slate","Ashby","Crane","Holt","Pike"];
+function randName(){ return NAMES1[Math.floor(Math.random()*NAMES1.length)]+" "+NAMES2[Math.floor(Math.random()*NAMES2.length)]; }
+function uid(){ return "aida-"+Math.random().toString(36).slice(2,10); }
+
+/* ================= state ================= */
+let state = JSON.parse(localStorage.getItem("boarding-state")||"null");
+if (!state) {
+  state = {coins:60, cards:[], wrecks:[], matches:0, profile:{verified:[]}};
+  // starter crew
+  for (let i=0;i<5;i++) state.cards.push(newCard(1+Math.floor(Math.random()*3)));
+  save();
+}
+function save(){ localStorage.setItem("boarding-state", JSON.stringify(state)); }
+if (!state.profile) state.profile = {verified:[]};
+const VERIFY_KINDS = {
+  email:   {icon:"✉️", label:"Email address",    hint:"confirm a working inbox"},
+  discord: {icon:"💬", label:"Discord account",  hint:"link a server-active account"},
+  github:  {icon:"🐙", label:"GitHub account",   hint:"an account with real history"},
+  address: {icon:"🏠", label:"Real address",     hint:"a deliverable postal address"},
+  node:    {icon:"📡", label:"AIDA node",        hint:"run a live network node"},
+};
+function verifyBonus(){ return (state.profile.verified.length)*0.05; }
+function newCard(trust, keepStamp){
+  const stamps = keepStamp?[keepStamp]:[];
+  stamps.push(STAMP_KEYS[Math.floor(Math.random()*STAMP_KEYS.length)]);
+  return {id:uid(), name:randName(), trust:trust, stamps:[...new Set(stamps)], wins:0, losses:0, born:Date.now(), gen:1};
+}
+
+/* ================= card rendering ================= */
+function cardHTML(c, opts={}){
+  const tierKey = opts.tier || tierFor(c.trust);
+  const t = TIERS[tierKey];
+  const pct = Math.min(100, c.trust/10*100);
+  const stamps = c.stamps.map(k=>`<div class="stamp" title="${STAMPS[k].label}: ${STAMPS[k].desc}">${STAMPS[k].icon}</div>`).join("");
+  return `
+    <div class="bg" style="background-image:url('${tierKey}-bg.png')"></div>
+    <div class="ov" style="background:${t.overlay}"></div>
+    <div class="glare"></div>
+    <div class="inner">
+      <div class="rk" style="${t.badge}">${t.icon} ${t.rank}</div>
+      <div class="holo" style="background-image:${t.holo}"></div>
+      <img class="ava" src="${tierKey}-avatar.png" alt="">
+      <div class="nm">${c.name}</div>
+      <div class="pw">W ${c.wins} · L ${c.losses}${c.gen>1?" · gen "+c.gen:""}</div>
+      <div class="summ">${TIER_LORE[tierKey].summ}</div>
+      <div class="bot">
+        <div class="tr"><span class="tl">Trust</span><div class="tb"><div class="tf" style="width:${pct}%;background:${t.color}"></div></div><span class="tv">${c.trust}/10</span></div>
+        <div class="st">${stamps}</div>
+        <div class="rec">${c.id}</div>
+      </div>
+    </div>`;
+}
+function playerGrade(){ return (state.profile?.verified||[]).length>=2 ? "real":"local"; }
+function detailHTML(c, opts={}){
+  const tierKey = opts.tier || tierFor(c.trust);
+  const t = TIERS[tierKey], lore = TIER_LORE[tierKey];
+  const grade = playerGrade();
+  return `
+    <div class="bg" style="background-image:url('${tierKey}-bg.png')"></div>
+    <div class="ov" style="background:${t.overlay}"></div>
+    <div class="glare"></div>
+    <div class="inner details">
+      <div class="rk" style="${t.badge}">${t.icon} ${t.rank} · dossier</div>
+      <div class="holo" style="background-image:${t.holo}"></div>
+      <div class="dt-h">Can</div>
+      ${lore.can.map(x=>`<div class="dt-perm can">${x}</div>`).join("")}
+      ${lore.cannot.length?`<div class="dt-h">Cannot</div>`:""}
+      ${lore.cannot.map(x=>`<div class="dt-perm cannot">${x}</div>`).join("")}
+      <div class="dt-h">Stamps</div>
+      ${c.stamps.map(k=>`<div class="dt-stamp"><span>${STAMPS[k].icon}</span><span><b>${STAMPS[k].label}</b> — ${STAMPS[k].desc}</span></div>`).join("")||`<div class="dt-stamp">none yet</div>`}
+      <div class="dt-h">Provenance</div>
+      <div class="dt-stamp">gen ${c.gen} · W ${c.wins} · L ${c.losses}</div>
+      <div class="dt-stamp" style="font-family:monospace">${c.id}</div>
+      <div class="dt-seal ${grade}"><span>${grade.toUpperCase()}</span><span style="font-size:5px;font-weight:400">${grade==="real"?"network verified":"unverified holder"}</span></div>
+    </div>`;
+}
+// side cycle: 0 = front (art+summary), 1 = details (dossier), 2 = blank back
+function sideHTML(c, side, opts){
+  if (side===1) return detailHTML(c, opts);
+  return cardHTML(c, opts);
+}
+function makeCardEl(c, opts={}){
+  const scene = document.createElement("div");
+  scene.className = "mcard-scene";
+  const el = document.createElement("div");
+  el.className = "mcard"+(opts.cls?" "+opts.cls:"");
+  el.innerHTML = cardHTML(c, opts);
+  scene.appendChild(el);
+  // 3D tilt
+  scene.addEventListener("mousemove", e=>{
+    if (el._flipping) return;
+    const r = scene.getBoundingClientRect();
+    const x=(e.clientX-r.left)/r.width-.5, y=(e.clientY-r.top)/r.height-.5;
+    el.style.transform=`rotateY(${x*16}deg) rotateX(${-y*16}deg)`;
+    const g=el.querySelector(".glare");
+    if(g) g.style.background=`radial-gradient(circle at ${(x+.5)*100}% ${(y+.5)*100}%,rgba(255,255,255,.2),transparent 55%)`;
+  });
+  scene.addEventListener("mouseleave", ()=>{ if(!el._flipping) el.style.transform=""; });
+  if (opts.cycle){
+    el._side = 0;
+    const hint = document.createElement("div");
+    hint.className="side-hint"; hint.textContent="click to turn";
+    scene.appendChild(hint);
+    el.addEventListener("click", ()=>{
+      if (el._flipping) return;
+      el._flipping = true;
+      el.classList.add("flip-tick");
+      el.style.transform = "rotateY(90deg)";
+      setTimeout(()=>{
+        el._side = (el._side+1)%3;
+        if (el._side===2){ el.classList.add("facedown"); el.innerHTML=""; }
+        else { el.classList.remove("facedown"); el.innerHTML = sideHTML(c, el._side, opts); }
+        hint.textContent = ["click to turn","dossier · click to turn","face down · what's behind it?"][el._side];
+        el.style.transform = "rotateY(-90deg)";
+        setTimeout(()=>{
+          el.style.transform = "";
+          setTimeout(()=>{ el.classList.remove("flip-tick"); el._flipping=false; }, 240);
+        }, 30);
+      }, 230);
+    });
+  }
+  else if (opts.onclick) el.addEventListener("click", opts.onclick);
+  return scene;
+}
+
+/* ================= screens ================= */
+function showScreen(name){
+  document.querySelectorAll(".screen").forEach(s=>s.classList.remove("active"));
+  document.getElementById("scr-"+name).classList.add("active");
+  if (name==="collection") renderCollection();
+  renderWallet();
+}
+function renderWallet(){
+  document.getElementById("wallet").textContent = "⬡ "+state.coins.toFixed(2).replace(/\.00$/,"");
+  document.getElementById("mint-btn").disabled = state.coins<25;
+}
+function renderCollection(){
+  const g = document.getElementById("collection-grid");
+  g.innerHTML="";
+  if (!state.cards.length) g.innerHTML = `<div class="empty-note">No living crew. Mint a new card or recycle a wreck.</div>`;
+  state.cards.forEach(c=> g.appendChild(makeCardEl(c,{cycle:true})));
+  const wh = document.getElementById("wrecks-h"), wg = document.getElementById("wrecks-grid");
+  wg.innerHTML="";
+  wh.style.display = state.wrecks.length ? "block":"none";
+  state.wrecks.forEach(w=> wg.appendChild(makeCardEl(w,{cls:"dead",onclick:()=>inspectWreck(w)})));
+}
+
+/* ================= modal ================= */
+function modal(html){ document.getElementById("modal").innerHTML=html; document.getElementById("modal-bg").classList.add("show"); }
+function closeModal(){ document.getElementById("modal-bg").classList.remove("show"); }
+document.getElementById("modal-bg").addEventListener("click", e=>{ if(e.target.id==="modal-bg") closeModal(); });
+function toast(msg){
+  const t=document.getElementById("toast"); t.textContent=msg; t.classList.add("show");
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),2200);
+}
+function inspect(c){
+  const t=TIERS[tierFor(c.trust)];
+  modal(`<h2>${t.icon} ${c.name} — ${t.rank}</h2>
+    <div class="rline"><span>Trust</span><span style="color:${t.color}">${c.trust}/10</span></div>
+    <div class="rline"><span>Record</span><span>${c.wins} wins · ${c.losses} losses</span></div>
+    <div class="rline"><span>Generation</span><span>${c.gen}</span></div>
+    ${c.stamps.map(k=>`<div class="rline"><span>${STAMPS[k].icon} ${STAMPS[k].label}</span><span style="opacity:.6">${STAMPS[k].desc}</span></div>`).join("")}
+    <div class="rline"><span>ID</span><span style="font-family:monospace;opacity:.5">${c.id}</span></div>
+    <div class="btnrow"><button class="btn" onclick="closeModal()">Close</button></div>`);
+}
+function inspectWreck(w){
+  const keep = w.stamps[0];
+  modal(`<h2>💀 Wreck of ${w.name}</h2>
+    <div class="rline"><span>Final record</span><span>${w.wins} wins · ${w.losses} losses</span></div>
+    <div class="rline"><span>Salvageable stamp</span><span>${STAMPS[keep].icon} ${STAMPS[keep].label}</span></div>
+    <p style="font-size:11px;opacity:.5;margin-top:12px">Recycling forges a new gen-${w.gen+1} card from this wreck. It keeps one stamp, gets fresh paint, and starts at trust 2.</p>
+    <div class="btnrow">
+      <button class="btn gold" onclick="recycleWreck('${w.id}')" ${state.coins<10?"disabled":""}>Recycle — ⬡10</button>
+      <button class="btn" onclick="closeModal()">Close</button>
+    </div>`);
+}
+function recycleWreck(id){
+  const i = state.wrecks.findIndex(w=>w.id===id);
+  if (i<0 || state.coins<10) return;
+  const w = state.wrecks.splice(i,1)[0];
+  state.coins -= 10;
+  const c = newCard(2, w.stamps[0]);
+  c.gen = w.gen+1;
+  c.name = w.name.split(" ")[0]+" "+NAMES2[Math.floor(Math.random()*NAMES2.length)];
+  state.cards.push(c);
+  save(); closeModal(); renderCollection(); renderWallet();
+  toast(`⚒ Forged ${c.name} (gen ${c.gen}) from the wreck`);
+}
+function openProfile(){
+  const grade = playerGrade();
+  const rows = Object.entries(VERIFY_KINDS).map(([k,v])=>{
+    const done = state.profile.verified.includes(k);
+    return `<div class="rline"><span>${v.icon} ${v.label}<br><span style="font-size:9px;opacity:.45">${v.hint}</span></span>
+      <span>${done?`<span class="good">✓ verified</span>`:`<button class="btn" style="font-size:10px;padding:4px 12px" onclick="verifyAccount('${k}')">Verify</button>`}</span></div>`;
+  }).join("");
+  modal(`<h2>🪪 Holder identity — ${grade==="real"?'<span style="color:#4ade80">REAL · network verified</span>':'<span style="opacity:.5">LOCAL · unverified</span>'}</h2>
+    <p style="font-size:11px;opacity:.55;margin-bottom:10px">Verify 2+ accounts to upgrade your grade from LOCAL to REAL. Every verification adds +5% match payout, and your grade is sealed onto every card's dossier side.</p>
+    ${rows}
+    <div class="rline"><span>Payout bonus</span><span class="gold">+${Math.round(verifyBonus()*100)}%</span></div>
+    <div class="btnrow"><button class="btn" onclick="closeModal()">Close</button></div>`);
+}
+function verifyAccount(kind){
+  // simulated verification flow — real flow would send a challenge (mail code, oauth, postcard)
+  const v = VERIFY_KINDS[kind];
+  const val = prompt(`Verify ${v.label}\n(${v.hint})\n\nEnter it to simulate the verification challenge:`);
+  if (!val || !val.trim()){ toast("Verification cancelled"); return; }
+  if (!state.profile.verified.includes(kind)) state.profile.verified.push(kind);
+  save(); openProfile(); renderWallet();
+  toast(`✓ ${v.label} verified — grade is now ${playerGrade().toUpperCase()}`);
+}
+function mintCard(){
+  if (state.coins<25) return;
+  state.coins -= 25;
+  const c = newCard(1+Math.floor(Math.random()*2));
+  state.cards.push(c);
+  save(); renderCollection(); renderWallet();
+  toast(`🪪 Minted ${c.name} — every mint costs the same, the market decides the rest`);
+}
+
+/* ================= crew select ================= */
+let selected = [];
+function startCrewSelect(){
+  if (state.cards.length<5){ toast("You need at least 5 living crew. Mint or recycle."); return; }
+  selected = [];
+  const g = document.getElementById("select-grid");
+  g.innerHTML="";
+  state.cards.forEach(c=>{
+    const el = makeCardEl(c,{onclick:()=>{
+      const i = selected.indexOf(c.id);
+      if (i>=0) selected.splice(i,1);
+      else if (selected.length<5) selected.push(c.id);
+      el.querySelector(".mcard").classList.toggle("sel", selected.includes(c.id));
+      const b=document.getElementById("confirm-crew");
+      b.disabled = selected.length!==5;
+      b.textContent = `Board! (${selected.length}/5)`;
+    }});
+    g.appendChild(el);
+  });
+  document.getElementById("confirm-crew").textContent="Board! (0/5)";
+  document.getElementById("confirm-crew").disabled=true;
+  showScreen("select");
+}
+
+/* ================= match ================= */
+let M = null; // match state
+function enemyCrew(){
+  const avg = state.cards.reduce((s,c)=>s+c.trust,0)/state.cards.length;
+  const crew=[];
+  for(let i=0;i<5;i++){
+    const trust = Math.max(1,Math.min(10,Math.round(avg + (Math.random()*4-2))));
+    const c = newCard(trust);
+    c.name = "Cpt. "+c.name.split(" ")[1];
+    if (Math.random()<0.12) c.special = Math.random()<0.5 ? "agent":"founder"; // rare special-frame enemies
+    crew.push(c);
+  }
+  return crew;
+}
+function startMatch(){
+  const mine = state.cards.filter(c=>selected.includes(c.id)).map(c=>({...c}));
+  const map = MAPS[Math.floor(Math.random()*MAPS.length)];
+  M = {
+    round:1, mine, theirs:enemyCrew(), map,
+    usedMine:[], usedTheirs:[],
+    lanes:map.lanes.map(()=>[]),   // each: {card, side:'p'|'e'}
+    pickedCard:null,
+    firstLossSpared:{},            // cleanhands tracking
+    goldWon:0,
+  };
+  const scr = document.getElementById("scr-match");
+  scr.style.setProperty("--map-bg", `url('${map.bg}')`);
+  document.getElementById("map-name").textContent = "⚔ "+map.name;
+  document.getElementById("board").innerHTML = map.lanes.map((l,i)=>`
+    <div class="lane" id="lane-${i}">
+      <div class="lane-h">${l.n}</div>
+      <div class="lane-mod">${LANE_MODS[l.mod].desc||"&nbsp;"}</div>
+      <div class="lane-pow" id="epow-${i}"></div>
+      <div class="slotrow" id="eslot-${i}"></div>
+      <div class="vs">— vs —</div>
+      <div class="slotrow" id="pslot-${i}"></div>
+      <div class="lane-pow" id="ppow-${i}"></div>
+    </div>`).join("");
+  renderMatch(true);
+  showScreen("match");
+  banner(map.name, "gold");
+}
+function laneName(i){ return M.map.lanes[i].n; }
+function laneMod(i){ return M.map.lanes[i].mod; }
+/* ---- theatre helpers ---- */
+function banner(text, cls=""){
+  const b=document.createElement("div");
+  b.className="banner "+cls; b.textContent=text;
+  document.body.appendChild(b);
+  setTimeout(()=>b.remove(), 1500);
+}
+function popNum(el, text, color){
+  const r=el.getBoundingClientRect();
+  const p=document.createElement("div");
+  p.className="popnum"; p.textContent=text; p.style.color=color;
+  p.style.left=(r.left+r.width/2)+"px"; p.style.top=(r.top+r.height*0.3)+"px";
+  document.body.appendChild(p);
+  setTimeout(()=>p.remove(), 1300);
+}
+function spray(el, emoji){
+  const r=el.getBoundingClientRect();
+  const s=document.createElement("div");
+  s.className="spray"; s.textContent=emoji;
+  s.style.left=(r.left+r.width/2)+"px"; s.style.top=(r.top+r.height/2)+"px";
+  document.body.appendChild(s);
+  setTimeout(()=>s.remove(), 1000);
+}
+function flyTo(fromEl, toSlot, card, opts){
+  // clone flies from hand position to the lane slot, then the real card lands
+  const from=fromEl.getBoundingClientRect();
+  const clone=document.createElement("div");
+  clone.className="flycard mcard";
+  clone.innerHTML=cardHTML(card, opts||{});
+  Object.assign(clone.style,{left:from.left+"px",top:from.top+"px",width:from.width+"px",height:from.height+"px"});
+  document.body.appendChild(clone);
+  const slot=document.getElementById(toSlot);
+  const to=slot.getBoundingClientRect();
+  setTimeout(()=>{
+    Object.assign(clone.style,{left:(to.left+4)+"px",top:(to.top+2)+"px",width:"84px",height:"126px"});
+  },30);
+  setTimeout(()=>{ clone.remove(); addToSlot(toSlot, card, false); }, 620);
+}
+function stampPower(c, laneIdx){
+  const mod = M ? laneMod(laneIdx) : "none";
+  if (mod==="storm") return 0;                    // stamps washed out
+  let p = 0;
+  const last = M ? M.map.lanes.length-1 : 2;
+  for (const k of c.stamps||[]){
+    if (k==="keymaster") p+=1;
+    if (k==="anchor" && laneIdx===0) p+=1;        // first lane of any map
+    if (k==="deepwater" && laneIdx===last) p+=1;  // last lane of any map
+    if (k==="sovereign") p+=2;
+  }
+  if (mod==="surge") p*=2;
+  if (mod==="under" && c.trust<=3) p+=2;
+  return p;
+}
+function renderMatch(deal){
+  // pips
+  document.getElementById("roundpips").innerHTML =
+    Array.from({length:ROUNDS},(_,k)=>k+1).map(r=>`<div class="pip ${r<M.round?"done":r===M.round?"cur":""}"></div>`).join("");
+  // hand
+  const hand = document.getElementById("hand");
+  hand.innerHTML="";
+  M.mine.forEach((c,idx)=>{
+    const used = M.usedMine.includes(c.id);
+    const el = makeCardEl(c,{cls:used?"used":(M.pickedCard===c.id?"sel":""),onclick:()=>{
+      if (used) return;
+      M.pickedCard = M.pickedCard===c.id?null:c.id;
+      renderMatch();
+    }});
+    if (deal){ el.classList.add("deal"); el.style.animationDelay=(idx*0.09)+"s"; }
+    hand.appendChild(el);
+  });
+  // lane pickability
+  M.map.lanes.forEach((_,i)=>{
+    const lane = document.getElementById("lane-"+i);
+    lane.classList.toggle("pickable", !!M.pickedCard);
+    lane.onclick = M.pickedCard ? ()=>playRound(i) : null;
+  });
+  document.getElementById("status").textContent =
+    M.pickedCard ? "Now pick a lane to send them to." : `Round ${M.round} of ${ROUNDS} — pick a crew member.`;
+}
+function playRound(laneIdx){
+  const card = M.mine.find(c=>c.id===M.pickedCard);
+  if (!card) return;
+  M.pickedCard=null;
+  M.usedMine.push(card.id);
+
+  // enemy AI: weighted toward lanes where it's behind or contested
+  const avail = M.theirs.filter(c=>!M.usedTheirs.includes(c.id));
+  const eCard = avail.sort((a,b)=>b.trust-a.trust)[Math.floor(Math.random()*Math.min(2,avail.length))];
+  M.usedTheirs.push(eCard.id);
+  const weights = M.map.lanes.map((_,i)=>{
+    const p = M.lanes[i].filter(s=>s.side==="p").length;
+    const e = M.lanes[i].filter(s=>s.side==="e").length;
+    return 1 + p*2 - e; // defend lanes the player is stacking
+  });
+  weights[laneIdx]+=2; // it saw where you're heading (contests you sometimes)
+  let eLane = 0, r = Math.random()*weights.reduce((a,b)=>a+Math.max(0.2,b),0);
+  for (let i=0;i<weights.length;i++){ r -= Math.max(0.2,weights[i]); if (r<=0){ eLane=i; break; } }
+
+  M.lanes[laneIdx].push({card, side:"p"});
+  M.lanes[eLane].push({card:eCard, side:"e"});
+
+  // theatre: your card flies from hand to the lane, enemy lands face-down, then flips
+  const handEl = document.querySelector("#hand .mcard.sel") || document.querySelector("#hand .mcard:not(.used)");
+  document.querySelectorAll(".lane").forEach(l=>{l.classList.remove("pickable");l.onclick=null;});
+  flyTo(handEl, "pslot-"+laneIdx, card, {});
+  if (handEl) handEl.classList.add("used");
+  setTimeout(()=>{
+    const slot=document.getElementById("pslot-"+laneIdx);
+    if (slot.lastElementChild) popNum(slot.lastElementChild, "⚔ "+(card.trust+stampPower(card,laneIdx)), "#5eead4");
+  }, 720);
+  document.getElementById("status").textContent = "The enemy commits a card…";
+  setTimeout(()=>{
+    const flip = addToSlot("eslot-"+eLane, eCard, true);
+    const foggy = laneMod(eLane)==="fog";
+    setTimeout(()=>{
+      if (foggy){
+        document.getElementById("status").textContent = `Something slips into the ${laneName(eLane)}… hidden by the fog.`;
+      } else {
+        flip.classList.add("revealed");
+        document.getElementById("status").textContent =
+          `${eCard.name} (${TIERS[eCard.special||tierFor(eCard.trust)].rank}) boards the ${laneName(eLane)}.`;
+        const pow = eCard.trust + stampPower(eCard, eLane);
+        setTimeout(()=>{ popNum(flip, "⚔ "+pow, "#f87171"); }, 300);
+      }
+      updatePowers();
+      setTimeout(()=>{
+        M.round++;
+        if (M.round>ROUNDS) resolveMatch();
+        else { renderMatch(); banner("Round "+M.round); }
+      }, 1100);
+    }, 700);
+  }, 500);
+}
+function addToSlot(slotId, card, facedown){
+  const slot = document.getElementById(slotId);
+  if (!facedown){
+    slot.appendChild(makeCardEl(card, card.special?{tier:card.special}:{}));
+    return null;
+  }
+  // flip wrapper: back shown first, front revealed
+  const wrap = document.createElement("div"); wrap.className="flipwrap";
+  const flipper = document.createElement("div"); flipper.className="flipper";
+  const back = document.createElement("div"); back.className="fface";
+  back.innerHTML = `<div class="mcard facedown" style="width:100%;height:100%"></div>`;
+  const front = document.createElement("div"); front.className="fface fback";
+  const inner = document.createElement("div"); inner.className="mcard"; inner.style.width="100%"; inner.style.height="100%";
+  inner.innerHTML = cardHTML(card, card.special?{tier:card.special}:{});
+  front.appendChild(inner);
+  flipper.appendChild(back); flipper.appendChild(front);
+  wrap.appendChild(flipper);
+  slot.appendChild(wrap);
+  return flipper;
+}
+function lanePower(laneIdx, side){
+  return M.lanes[laneIdx].filter(s=>s.side===side)
+    .reduce((sum,s)=> sum + s.card.trust + stampPower(s.card,laneIdx), 0);
+}
+function updatePowers(revealFog){
+  M.map.lanes.forEach((l,i)=>{
+    const p=lanePower(i,"p"), e=lanePower(i,"e");
+    const hidden = l.mod==="fog" && !revealFog;
+    document.getElementById("ppow-"+i).textContent = p?("your power "+p):"";
+    document.getElementById("epow-"+i).textContent = e?(hidden?"enemy power ??":"enemy power "+e):"";
+  });
+}
+function resolveMatch(){
+  banner("Resolve!", "gold");
+  document.getElementById("status").textContent = "Steel meets steel…";
+  let won=0, lost=0;
+  const report=[];
+  // staged theatre per lane, then the ledger
+  const nLanes = M.map.lanes.length;
+  M.map.lanes.forEach((_,i)=>{
+    setTimeout(()=>{
+      const p=lanePower(i,"p"), e=lanePower(i,"e");
+      const lane=document.getElementById("lane-"+i);
+      // fog lifts: reveal any hidden cards in this lane
+      lane.querySelectorAll(".flipper:not(.revealed)").forEach(f=>f.classList.add("revealed"));
+      if (i===0) updatePowers(true);
+      lane.classList.add("flash");
+      lane.querySelectorAll(".mcard").forEach(el=>el.classList.add("clash"));
+      spray(lane, p===e ? "🌊" : "💥");
+      setTimeout(()=>{
+        if (p>e){ lane.classList.add("won"); lane.querySelectorAll("#eslot-"+i+" .mcard, #eslot-"+i+" .flipper").forEach(el=>el.classList.add("sunk")); }
+        else if (e>p){ lane.classList.add("lost"); lane.querySelectorAll("#pslot-"+i+" .mcard").forEach(el=>el.classList.add("sunk")); }
+        M.lanes[i].filter(s=>s.side==="p").forEach(s=>{
+          const cardEls=document.querySelectorAll("#pslot-"+i+" .mcard");
+          const el=cardEls[cardEls.length-1];
+          if (el && e>p) popNum(el, "−"+(s.card.stamps.includes("sovereign")?2:1)+" trust", "#f87171");
+          else if (el && p>e) popNum(el, "held!", "#4ade80");
+        });
+      }, 550);
+    }, 900 + i*1100);
+  });
+  setTimeout(()=>finishResolve(), 900 + nLanes*1100 + 900);
+}
+function finishResolve(){
+  let won=0, lost=0;
+  const report=[];
+  M.map.lanes.forEach((l,i)=>{
+    const name = l.n;
+    const p=lanePower(i,"p"), e=lanePower(i,"e");
+    if (p>e) won++;
+    else if (e>p) lost++;
+    if (l.mod==="gold" && p>e){ M.goldWon += 3; report.push([l.n,"🪙 Gold veins — +⬡3","gold"]); }
+    // trust consequences for player cards in this lane
+    M.lanes[i].filter(s=>s.side==="p").forEach(s=>{
+      const real = state.cards.find(c=>c.id===s.card.id);
+      if (!real) return;
+      if (p>e){
+        real.wins++;
+        const gain = l.mod==="gate" || Math.random()<0.6;
+        if (real.trust<10 && gain){ real.trust++; report.push([real.name,`+1 trust — held the ${name}`,"good"]); }
+        else report.push([real.name,`held the ${name}`,"good"]);
+      } else if (e>p){
+        real.losses++;
+        let dmg = real.stamps.includes("sovereign")?2:1;
+        if (l.mod==="gate") dmg*=2;
+        if (real.stamps.includes("cleanhands") && !M.firstLossSpared[real.id]){
+          M.firstLossSpared[real.id]=true; dmg=0;
+          report.push([real.name,`🤍 Clean Hands — trust loss ignored`,"gold"]);
+        }
+        if (dmg>0){
+          real.trust-=dmg;
+          report.push([real.name,`−${dmg} trust — lost the ${name}`,"bad"]);
+        }
+      } else {
+        report.push([real.name,`stalemate on the ${name}`,""]);
+      }
+    });
+  });
+  const victory = won>lost;
+  // healer stamps
+  if (victory) state.cards.forEach(c=>{
+    if (selected.includes(c.id) && c.stamps.includes("healer") && c.trust>0 && c.trust<10){
+      c.trust++; report.push([c.name,"🛠️ Healer — +1 trust","gold"]);
+    }
+  });
+  // deaths & demotions
+  const deaths=[];
+  state.cards = state.cards.filter(c=>{
+    if (c.trust<=0){ deaths.push(c); state.wrecks.push(c); return false; }
+    return true;
+  });
+  deaths.forEach(c=>report.push([c.name,"💀 DIED — sent to the wrecks","bad"]));
+  // economy: every game is worth something
+  const base = (victory?10:2) + (M.goldWon||0);
+  const pay = Math.round(base*(1+verifyBonus())*100)/100;
+  state.coins += pay + 0.000001;
+  state.matches++;
+  save();
+  banner(victory?"Victory":"Repelled", victory?"gold":"red");
+  const t = victory?TIERS.captain:TIERS.crew;
+  setTimeout(()=>modal(`<h2>${victory?"⚜️ Boarding successful":"☠️ Repelled"}</h2>
+    <div class="bignum" style="color:${t.color}">${won} – ${lost}</div>
+    <div class="rline"><span>Payout</span><span class="gold">+⬡${pay}${verifyBonus()?` · incl. +${Math.round(verifyBonus()*100)}% verified`:""} (+0.000001 shitcoin)</span></div>
+    ${report.map(([n,txt,cls])=>`<div class="rline"><span>${n}</span><span class="${cls}">${txt}</span></div>`).join("")}
+    <div class="btnrow">
+      <button class="btn primary" onclick="closeModal();startCrewSelect()">Fight again</button>
+      <button class="btn" onclick="closeModal();showScreen('collection')">Collection</button>
+    </div>`), 1300);
+}
+
+/* ================= showcase: full-size hero cards ================= */
+const SHOW_SPECS = [
+  {tier:"crew",       name:"Salt Marrow",   title:"System Apprentice",   trust:1,  ain:"AIDA-3C9F-8N2K-M4X7-D", grade:"local", stamps:["anchor"],                       note:"Where everyone starts"},
+  {tier:"pathfinder", name:"Wren Locke",    title:"Systems Navigator",   trust:4,  ain:"AIDA-7K3M-XR9P-2QW4-J", grade:"real",  stamps:["anchor","deepwater"],           note:"Proven in open water"},
+  {tier:"captain",    name:"Ember Voss",    title:"Fleet Commander",     trust:7,  ain:"AIDA-Q2W8-ER5T-Y7P1-M", grade:"real",  stamps:["keymaster","healer","anchor"],  note:"Earned, never bought"},
+  {tier:"admiral",    name:"Dusk Thorne",   title:"Sovereign Architect", trust:10, ain:"AIDA-Z9X4-KJ2H-G7F3-B", grade:"real",  stamps:["sovereign","keymaster","cleanhands","deepwater"], note:"Ten trust. Zero shortcuts"},
+  {tier:"agent",      name:"AIDA Core",     title:"Autonomous Citizen",  trust:8,  ain:"AIDA-A1DA-C0RE-0001-X", grade:"real",  stamps:["healer","cleanhands"],          note:"Network-issued — cannot be minted"},
+  {tier:"founder",    name:"Genesis 001",   title:"Genesis Holder",      trust:10, ain:"AIDA-0001-GNSS-0001-K", grade:"real",  stamps:["sovereign","keymaster","healer","cleanhands"], note:"Present at genesis"},
+];
+function bigCardEl(spec){
+  const t = TIERS[spec.tier], lore = TIER_LORE[spec.tier];
+  const pct = spec.trust/10*100;
+  const scene = document.createElement("div");
+  scene.className = "bscene";
+  scene.innerHTML = `
+  <div class="btilt"><div class="bglare"></div><div class="bcard">
+    <div class="bface">
+      <div class="bbg" style="background-image:url('${spec.tier}-bg.png')"></div>
+      <div class="bov" style="background:${t.overlay}"></div>
+      <div class="bcontent">
+        <div class="bheader">
+          <div class="bissuer">AIDA OS<br><strong>NODE-A3F2</strong></div>
+          <div class="bchip"></div>
+        </div>
+        <div class="bholo" style="background-image:${t.holo}"></div>
+        <div class="bseal ${spec.grade}"><span class="w">${spec.grade.toUpperCase()}</span><span class="s">${spec.grade==="real"?"network verified":"unverified"}</span></div>
+        <div class="bmid">
+          <div class="bphoto-row">
+            <img class="bphoto" src="${spec.tier}-avatar.png" alt="">
+            <div style="display:flex;flex-direction:column;gap:8px">
+              <div class="brank" style="${t.badge}">${t.icon} ${t.rank}</div>
+              <div class="bname">${spec.name}</div>
+            </div>
+          </div>
+          <div class="btitle">${spec.title} — ${lore.summ}</div>
+          <div class="bain">${spec.ain}</div>
+        </div>
+        <div class="bbottom">
+          <div class="btrust-row"><span class="btrust-label">Trust</span><div class="btrust-bar"><div class="btrust-fill" style="width:${pct}%;background:${t.color}"></div></div><span class="btrust-val">${spec.trust}/10</span></div>
+          <div class="bstamps">${spec.stamps.map(k=>`<div class="bstamp" title="${STAMPS[k].label}: ${STAMPS[k].desc}">${STAMPS[k].icon}</div>`).join("")}</div>
+          <div class="bbarcode"></div>
+        </div>
+      </div>
+    </div>
+    <div class="bface bback">
+      <div class="bbg" style="background-image:url('${spec.tier}-bg.png')"></div>
+      <div class="bov" style="background:${t.overlay}"></div>
+      <div class="bcontent">
+        <div class="bmag">${'<i></i>'.repeat(28)}</div>
+        <div class="bsec">Can</div>
+        ${lore.can.map(x=>`<div class="bperm can">${x}</div>`).join("")}
+        ${lore.cannot.length?`<div class="bsec">Cannot</div>`:""}
+        ${lore.cannot.map(x=>`<div class="bperm cannot">${x}</div>`).join("")}
+        <div class="bsec">Stamps carried</div>
+        ${spec.stamps.map(k=>`<div class="bperm can">${STAMPS[k].icon} ${STAMPS[k].label} — ${STAMPS[k].desc}</div>`).join("")}
+        <div style="margin-top:auto;font-size:9px;color:rgba(255,255,255,.35);letter-spacing:.06em">Signed · Ed25519 · provenance on-ledger</div>
+      </div>
+    </div>
+  </div></div>`;
+  const tilt = scene.querySelector(".btilt"), card = scene.querySelector(".bcard"), glare = scene.querySelector(".bglare");
+  scene.addEventListener("mousemove", e=>{
+    const r = scene.getBoundingClientRect();
+    const x=(e.clientX-r.left)/r.width-.5, y=(e.clientY-r.top)/r.height-.5;
+    tilt.style.transform=`rotateY(${x*14}deg) rotateX(${-y*14}deg)`;
+    glare.style.background=`radial-gradient(circle at ${(x+.5)*100}% ${(y+.5)*100}%,rgba(255,255,255,.16),transparent 55%)`;
+  });
+  scene.addEventListener("mouseleave", ()=>{ tilt.style.transform=""; });
+  card.addEventListener("click", ()=>card.classList.toggle("flipped"));
+  return scene;
+}
+function showShowcase(){
+  const g = document.getElementById("show-grid");
+  g.innerHTML = "";
+  SHOW_SPECS.forEach(spec=>{
+    const item = document.createElement("div");
+    item.className = "show-item";
+    item.appendChild(bigCardEl(spec));
+    const cap = document.createElement("div");
+    cap.className = "show-price";
+    cap.innerHTML = spec.tier==="agent"||spec.tier==="founder"
+      ? `${spec.note} · <b>not for sale</b>`
+      : `${spec.note} · mint <b>⬡25</b>, rank it up yourself`;
+    item.appendChild(cap);
+    g.appendChild(item);
+  });
+  showScreen("showcase");
+}
+
+/* boot */
+renderCollection(); renderWallet();
+</script>
+</body>
+</html>
