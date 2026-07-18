@@ -3,6 +3,10 @@
     "gitea": {
       "type": "http",
       "url": "http://192.168.88.9:8181/mcp"
+    },
+    "cloudflare": {
+      "type": "http",
+      "url": "https://mcp.cloudflare.com/mcp"
     }
   }
 }

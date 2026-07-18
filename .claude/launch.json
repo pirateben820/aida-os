@@ -8,6 +8,12 @@
       "port": 8765
     },
     {
+      "name": "casaos",
+      "runtimeExecutable": "ssh",
+      "runtimeArgs": ["-N", "-L", "8090:localhost:80", "pi"],
+      "port": 8090
+    },
+    {
       "name": "the-book",
       "runtimeExecutable": "python",
       "runtimeArgs": ["-m", "http.server", "8137", "--directory", "C:/Users/pirat/Desktop/the book"],
