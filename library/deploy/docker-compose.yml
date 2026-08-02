@@ -1,0 +1,88 @@
+# Alex — the library database.
+#
+# Deliberately small: one Postgres with pgvector, nothing else. The Pi is already
+# carrying 25 containers with about 3 GB of RAM free, so this is the minimum that
+# runs the schema in library/sql/. PostgREST is added later, once the schema is
+# proven; see library/deploy/README.md.
+#
+# Postgres is published on 127.0.0.1 only. Nothing reaches it except from the Pi
+# itself or through an SSH tunnel. It is not on the Cloudflare tunnel.
+
+services:
+  alex-db:
+    image: pgvector/pgvector:pg16
+    container_name: alex-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${ALEX_DB_PASSWORD:?set ALEX_DB_PASSWORD in .env}
+      POSTGRES_DB: postgres
+      # UTF-8 ctype matters: the question-normalisation rule uses POSIX
+      # [:alnum:], which resolves through LC_CTYPE. Under LC_CTYPE=C every
+      # accented letter would be treated as punctuation and the phrasing cache
+      # would stop matching non-English wording.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
+    command:
+      # Modest footprint. The Pi's pressure is total container memory, not
+      # Postgres throughput.
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - max_connections=60
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - ./data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  # The REST API in front of Alex. This is the SAME component Supabase
+  # uses for its API layer -- adopting it is what "make Alex Supabase"
+  # actually means, minus the nine other containers a Pi running Immich
+  # and Jellyfin does not have room for.
+  #
+  # It changes nothing about the schema. PostgREST logs in as
+  # `authenticator` (NOINHERIT) and SET ROLEs per request, so the row
+  # level security already tested in selftest.sql is what decides what a
+  # caller sees -- not this service, and not any client calling it.
+  alex-api:
+    image: postgrest/postgrest:v12.2.3
+    container_name: alex-api
+    restart: unless-stopped
+    depends_on:
+      alex-db:
+        condition: service_healthy
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${ALEX_AUTHENTICATOR_PASSWORD:?set ALEX_AUTHENTICATOR_PASSWORD in .env}@alex-db:5432/alex
+      PGRST_DB_SCHEMAS: public
+      # Unauthenticated callers land here. `anon` holds only what the
+      # grants in 001_schema.sql gave it -- default deny, same as every
+      # other role.
+      PGRST_DB_ANON_ROLE: anon
+      # Sets request.jwt.claims, which is what current_space() reads to
+      # decide the caller identity. Until now that claim had to be set by
+      # hand in every transaction (DECISIONS.md "where it actually runs").
+      PGRST_JWT_SECRET: ${ALEX_JWT_SECRET:?set ALEX_JWT_SECRET in .env}
+      PGRST_DB_POOL: "10"
+      PGRST_SERVER_PORT: "3000"
+      PGRST_OPENAPI_MODE: follow-privileges
+    ports:
+      # Loopback only, like alex-db. Deliberately NOT on the Cloudflare
+      # tunnel -- this is the whole library behind one JWT secret.
+      - "127.0.0.1:3010:3000"
+    deploy:
+      resources:
+        limits:
+          memory: 256m
