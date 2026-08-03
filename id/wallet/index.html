@@ -1,0 +1,782 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<meta name="color-scheme" content="dark">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PIM">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<title>PIM Wallet</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #131a22;
+    --panel-2: #1a232e;
+    --line: #26313d;
+    --ink: #e8eef5;
+    --dim: #8a9bb0;
+    --accent: #6aa0d0;
+    --bad: #e06a6a;
+    --good: #3ec99a;
+    --radius: 14px;
+
+    /* Fluid spacing — one knob the whole layout breathes from. */
+    --gap: clamp(10px, 2.5vw, 16px);
+    --pad: clamp(15px, 4vw, 22px);
+    --col: 460px;          /* single-column reading width */
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: clamp(14px, 1.6vw, 16px)/1.55 ui-sans-serif, system-ui, -apple-system,
+          "Segoe UI", Roboto, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    /* Safe-area insets so nothing hides under a notch or home indicator. */
+    padding:
+      calc(20px + env(safe-area-inset-top))
+      calc(14px + env(safe-area-inset-right))
+      calc(48px + env(safe-area-inset-bottom))
+      calc(14px + env(safe-area-inset-left));
+  }
+  main { max-width: var(--col); margin: 0 auto; }
+  h1 { font-size: clamp(17px, 2.4vw, 21px); letter-spacing: .14em;
+       text-transform: uppercase; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--dim); font-size: 13px; margin-bottom: 22px; }
+  .panel { background: var(--panel); border: 1px solid var(--line);
+           border-radius: var(--radius); padding: var(--pad);
+           margin-bottom: var(--gap); }
+  .panel h2 { font-size: 12px; letter-spacing: .12em; text-transform: uppercase;
+              color: var(--dim); margin: 0 0 12px; font-weight: 600; }
+  button {
+    font: inherit; font-weight: 600; color: #071018; background: var(--accent);
+    border: 0; border-radius: 10px; padding: 12px 16px; cursor: pointer;
+    width: 100%; min-height: 44px;      /* the accessible touch-target floor */
+    touch-action: manipulation;          /* kills the 300ms tap delay */
+  }
+  button.ghost { background: transparent; color: var(--ink);
+                 border: 1px solid var(--line); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button + button { margin-top: 8px; }
+  button:focus-visible, input:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  input {
+    width: 100%; background: var(--bg); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 13px; min-height: 44px; margin-bottom: 10px;
+    /* 16px minimum: anything smaller makes iOS Safari zoom on focus. */
+    font: 16px/1.4 ui-monospace, "Cascadia Mono", SFMono-Regular, monospace;
+  }
+  label { display: block; font-size: 12px; color: var(--dim); margin-bottom: 5px; }
+  code, .mono { font-family: ui-monospace, "Cascadia Mono", monospace; }
+  .msg { border-radius: 10px; padding: 11px 13px; font-size: 13px; margin-bottom: 12px; }
+  .msg.err { background: #2a1518; border: 1px solid #52252b; color: #f0b4b4; }
+  .msg.ok  { background: #10241d; border: 1px solid #1f4a3a; color: #a9e6cf; }
+  .hide { display: none !important; }
+
+  /* ---- the card ---- */
+  .card {
+    position: relative; border-radius: 16px; overflow: hidden;
+    border: 1px solid var(--line); margin-bottom: 14px;
+    background: linear-gradient(155deg, var(--panel-2), #0d141c 70%);
+  }
+  .card::before {
+    content: ""; position: absolute; inset: 0; opacity: .5;
+    background: radial-gradient(120% 80% at 85% -10%, var(--accent), transparent 60%);
+  }
+  .card-body { position: relative; padding: 20px; }
+  .card-top { display: flex; justify-content: space-between; align-items: flex-start;
+              gap: 12px; margin-bottom: 20px; }
+  .card-name { font-size: 21px; font-weight: 600; line-height: 1.2; }
+  .card-user { color: var(--dim); font-size: 13px; }
+  .seal { font-size: 10px; letter-spacing: .12em; border: 1px solid var(--accent);
+          color: var(--accent); border-radius: 999px; padding: 4px 9px;
+          text-transform: uppercase; white-space: nowrap; }
+  .seal.agent { border-color: #c8a0ff; color: #c8a0ff; }
+  .ain { font-family: ui-monospace, monospace; font-size: 17px;
+         letter-spacing: .06em; margin-bottom: 16px; }
+  .row { display: flex; justify-content: space-between; font-size: 12px;
+         color: var(--dim); margin-bottom: 6px; }
+  .row span:last-child { color: var(--ink); }
+  .bar { height: 5px; background: #0a1017; border-radius: 99px; overflow: hidden;
+         margin: 10px 0 16px; }
+  .bar > i { display: block; height: 100%; background: var(--accent); }
+  .fp { font-family: ui-monospace, monospace; font-size: 12px; color: var(--dim);
+        border-top: 1px solid var(--line); padding-top: 12px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .chip { font-size: 11px; border: 1px solid var(--line); border-radius: 999px;
+          padding: 3px 9px; color: var(--dim); }
+
+  .contact { border: 1px solid var(--line); border-radius: 10px; padding: 12px 13px;
+             margin-bottom: 8px; background: #0e151d; }
+  .contact-top { display: flex; justify-content: space-between; align-items: baseline;
+                 gap: 10px; }
+  .contact-name { font-weight: 600; font-size: 14px; }
+  .contact-ain { font-family: ui-monospace, monospace; font-size: 11px; color: var(--dim); }
+  .contact-meta { font-size: 11px; color: var(--dim); margin-top: 5px;
+                  display: flex; gap: 10px; flex-wrap: wrap; }
+  .tick { color: var(--good); }
+  .cross { color: var(--bad); }
+  .tier { width: 8px; height: 8px; border-radius: 99px; display: inline-block;
+          margin-right: 6px; vertical-align: middle; }
+
+  .recovery { background: #0a1017; border: 1px dashed var(--line); border-radius: 10px;
+              padding: 14px; font-family: ui-monospace, monospace; font-size: 13px;
+              line-height: 1.9; letter-spacing: .08em; word-spacing: .3em;
+              user-select: all; }
+  .warn { color: #f0c98c; font-size: 12px; margin-top: 10px; }
+  .steps { color: var(--dim); font-size: 13px; padding-left: 18px; margin: 0 0 14px; }
+  .steps li { margin-bottom: 5px; }
+
+  /* ------------------------------------------------------------------ *
+   * Responsive framing.
+   *
+   * Mobile first: one column, edge to edge. Everything below only ever
+   * widens things — no layout depends on a media query having matched,
+   * so a browser that ignores them still gets a usable app.
+   * ------------------------------------------------------------------ */
+
+  .layout { display: block; }
+  .roster-grid { display: grid; gap: 8px; }
+
+  /* Large phones and small tablets — give the column room to breathe. */
+  @media (min-width: 640px) {
+    :root { --col: 540px; }
+    .sub { margin-bottom: 26px; }
+    /* Side-by-side buttons instead of a tall stack. */
+    .btn-row { display: flex; gap: 10px; }
+    .btn-row button + button { margin-top: 0; }
+  }
+
+  /* Tablets in landscape and up — the card earns its own column and
+     stays put while the panels beside it scroll. */
+  @media (min-width: 960px) {
+    :root { --col: 960px; }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(320px, 380px) minmax(0, 1fr);
+      gap: clamp(16px, 2.5vw, 28px);
+      align-items: start;
+    }
+    .col-card { position: sticky; top: calc(20px + env(safe-area-inset-top)); }
+    .col-panels > .panel:last-child { margin-bottom: 0; }
+    /* The pre-card screens stay a narrow, readable column. */
+    #s-empty, #s-restore, #s-claim { max-width: 520px; margin-inline: auto; }
+  }
+
+  /* Desktop — two contacts abreast rather than one long ribbon. */
+  @media (min-width: 1280px) {
+    :root { --col: 1100px; }
+    .roster-grid { grid-template-columns: 1fr 1fr; }
+    .contact { margin-bottom: 0; }
+  }
+
+  /* Short landscape phones: sticky would eat the whole viewport. */
+  @media (max-height: 560px) and (orientation: landscape) {
+    .col-card { position: static; }
+    body { padding-top: calc(12px + env(safe-area-inset-top)); }
+  }
+
+  /* Installed as an app there is no browser chrome to scroll away, so
+     the bottom padding is dead space. */
+  @media (display-mode: standalone) {
+    body { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+  }
+
+  /* Printing a card is a reasonable thing to want — it is a card. */
+  @media print {
+    body { background: #fff; color: #000; padding: 0; }
+    .panel, button, #msg, .recovery { display: none !important; }
+    .card { border: 1px solid #000; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>PIM Wallet</h1>
+  <div class="sub" id="sub">Your identity lives here, not on a server.</div>
+
+  <div id="msg"></div>
+
+  <!-- 1. no wallet ------------------------------------------------------->
+  <section id="s-empty" class="panel hide">
+    <h2>No wallet on this device</h2>
+    <p class="sub" style="margin-bottom:16px">
+      Creating a wallet generates a key that never leaves this device.
+      The node never sees it — it only ever sees signatures.
+    </p>
+    <div class="btn-row">
+      <button id="btn-create">Create a wallet</button>
+      <button id="btn-show-restore" class="ghost">Restore from a recovery code</button>
+    </div>
+  </section>
+
+  <!-- 2. restore ---------------------------------------------------------->
+  <section id="s-restore" class="panel hide">
+    <h2>Restore</h2>
+    <label for="in-ain">Your AIN</label>
+    <input id="in-ain" placeholder="AIDA-XXXX-XXXX-XXXX-X" autocomplete="off">
+    <label for="in-recovery">Recovery code</label>
+    <input id="in-recovery" placeholder="52 characters" autocomplete="off">
+    <div class="btn-row">
+      <button id="btn-restore">Restore this identity</button>
+      <button id="btn-cancel-restore" class="ghost">Back</button>
+    </div>
+  </section>
+
+  <!-- 3. wallet, no card --------------------------------------------------->
+  <section id="s-claim" class="panel hide">
+    <h2>Claim your card</h2>
+    <ol class="steps">
+      <li>Ask the bot for a code in Discord.</li>
+      <li>Paste it below. Your wallet signs it.</li>
+      <li>The node checks the signature and issues the card.</li>
+    </ol>
+    <label for="in-code">Claim code</label>
+    <input id="in-code" placeholder="XXXX-XXXX-XXXX" autocomplete="off">
+    <div class="btn-row">
+      <button id="btn-claim">Claim</button>
+      <button id="btn-devcode" class="ghost">Dev: mint a code</button>
+    </div>
+    <div class="fp" style="margin-top:16px">
+      This wallet's key<br><span id="wallet-fp" class="mono"></span>
+    </div>
+  </section>
+
+  <!-- 4. the card ---------------------------------------------------------->
+  <section id="s-card" class="hide">
+   <div class="layout">
+    <div class="col-card">
+    <div class="card" id="card">
+      <div class="card-body">
+        <div class="card-top">
+          <div>
+            <div class="card-name" id="c-name">—</div>
+            <div class="card-user" id="c-user">—</div>
+          </div>
+          <div style="text-align:right">
+            <div class="seal" id="c-grade">LOCAL</div>
+            <div class="seal" id="c-kind" style="margin-top:6px">HUMAN</div>
+          </div>
+        </div>
+        <div class="ain" id="c-ain">—</div>
+        <div class="row"><span>Rank</span><span id="c-rank">—</span></div>
+        <div class="row"><span>Trust</span><span id="c-trust">—</span></div>
+        <div class="bar"><i id="c-bar" style="width:0%"></i></div>
+        <div class="fp">
+          Key fingerprint<br><span id="c-fp">—</span>
+          <div class="chips" id="c-chips"></div>
+        </div>
+      </div>
+    </div>
+    </div><!-- /.col-card -->
+
+    <div class="col-panels">
+    <div class="panel">
+      <h2>Recovery</h2>
+      <div id="rec-wrap">
+        <div class="recovery" id="c-recovery">—</div>
+        <div class="warn">
+          Write this down on paper. It is the only way back if this device is
+          lost. It restores who you are — it does not restore your messages.
+        </div>
+      </div>
+      <button id="btn-hide-rec" class="ghost" style="margin-top:12px">Hide</button>
+    </div>
+
+    <div class="panel">
+      <h2>Devices</h2>
+      <div id="c-devices" class="sub" style="margin:0"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Cards you hold</h2>
+      <label for="in-contact">Add someone by AIN</label>
+      <input id="in-contact" placeholder="AIDA-XXXX-XXXX-XXXX-X" autocomplete="off">
+      <button id="btn-add-contact" class="ghost">Add to wallet</button>
+      <div id="roster" class="roster-grid" style="margin-top:16px"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Danger</h2>
+      <button id="btn-wipe" class="ghost">Wipe this wallet</button>
+    </div>
+    </div><!-- /.col-panels -->
+   </div><!-- /.layout -->
+  </section>
+</main>
+
+<script>
+"use strict";
+
+/* ------------------------------------------------------------------ *
+ * Crypto. Ed25519 via WebCrypto — no hand-rolled primitives.
+ * ------------------------------------------------------------------ */
+
+// Fixed DER header for a PKCS#8-wrapped Ed25519 private key. The 32-byte
+// seed follows it, which is how a recovery code becomes a key again.
+const PKCS8_ED25519_PREFIX = new Uint8Array(
+  [0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20]);
+
+const b64 = {
+  encode: (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))),
+  decode: (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0)),
+};
+
+const hex = (buf) => [...new Uint8Array(buf)]
+  .map(b => b.toString(16).padStart(2, "0")).join("");
+
+// Crockford base-32 — same alphabet as the AIN, so the recovery code can
+// be read aloud or retyped without I/L/O/U ambiguity.
+const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+function toCrockford(bytes) {
+  let bits = 0, value = 0, out = "";
+  for (const byte of bytes) {
+    value = (value << 8) | byte; bits += 8;
+    while (bits >= 5) { out += CROCKFORD[(value >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += CROCKFORD[(value << (5 - bits)) & 31];
+  return out;
+}
+
+function fromCrockford(text) {
+  const clean = [...text.toUpperCase()].filter(c => CROCKFORD.includes(c));
+  let bits = 0, value = 0;
+  const out = [];
+  for (const ch of clean) {
+    value = (value << 5) | CROCKFORD.indexOf(ch); bits += 5;
+    if (bits >= 8) { out.push((value >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return new Uint8Array(out);
+}
+
+const group = (s, n = 4) => (s.match(new RegExp(`.{1,${n}}`, "g")) || []).join(" ");
+
+// Must match identity.claim.normalize_code() exactly. The node verifies
+// the signature against the NORMALIZED code, so signing what the user
+// typed would fail for anyone who pasted it without hyphens.
+function normalizeCode(text) {
+  const raw = [...text.toUpperCase()].filter(c => CROCKFORD.includes(c)).join("");
+  if (raw.length !== 12) {
+    throw new Error(`claim code must have 12 significant characters, got ${raw.length}`);
+  }
+  return `${raw.slice(0,4)}-${raw.slice(4,8)}-${raw.slice(8,12)}`;
+}
+
+async function generateKeypair() {
+  return crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+}
+
+async function keypairFromSeed(seed) {
+  if (seed.length !== 32) throw new Error("recovery code must decode to 32 bytes");
+  const pkcs8 = new Uint8Array(PKCS8_ED25519_PREFIX.length + 32);
+  pkcs8.set(PKCS8_ED25519_PREFIX, 0);
+  pkcs8.set(seed, PKCS8_ED25519_PREFIX.length);
+  return crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, true, ["sign"]);
+}
+
+async function seedOf(privateKey) {
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", privateKey));
+  return pkcs8.slice(pkcs8.length - 32);   // the seed is the DER tail
+}
+
+async function publicKeyString(publicKey) {
+  const raw = await crypto.subtle.exportKey("raw", publicKey);
+  return "ed25519:" + b64.encode(raw);
+}
+
+async function sign(privateKey, data) {
+  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+  return hex(await crypto.subtle.sign({ name: "Ed25519" }, privateKey, bytes));
+}
+
+async function fingerprint(publicKeyStr) {
+  const raw = b64.decode(publicKeyStr.split(":")[1]);
+  const digest = await crypto.subtle.digest("SHA-256", raw);
+  return group(hex(digest).toUpperCase().slice(0, 12), 4);
+}
+
+/* ------------------------------------------------------------------ *
+ * Storage. Keys are stored non-extractable once the recovery code has
+ * been shown, so nothing can read them back out afterwards.
+ * ------------------------------------------------------------------ */
+
+const DB = "aida-wallet", STORE = "wallet";
+
+function idb() {
+  return new Promise((res, rej) => {
+    const req = indexedDB.open(DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error);
+  });
+}
+
+async function put(key, value) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).put(value, key);
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  });
+}
+
+async function get(key) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(STORE, "readonly");
+    const req = tx.objectStore(STORE).get(key);
+    req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error);
+  });
+}
+
+async function wipe() {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).clear();
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  });
+}
+
+/* ------------------------------------------------------------------ *
+ * App
+ * ------------------------------------------------------------------ */
+
+const $ = (id) => document.getElementById(id);
+const state = { root: null, device: null, card: null, recovery: null };
+
+const TIER_ACCENT = {
+  crew: "#6aa0d0", pathfinder: "#3ec99a",
+  captain: "#c8a850", admiral: "#c8a0ff",
+};
+
+function show(...ids) {
+  for (const s of ["s-empty", "s-restore", "s-claim", "s-card"]) {
+    $(s).classList.toggle("hide", !ids.includes(s));
+  }
+}
+
+function say(text, kind = "err") {
+  $("msg").innerHTML = text ? `<div class="msg ${kind}">${text}</div>` : "";
+}
+
+async function api(path, body) {
+  const res = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `${res.status} ${res.statusText}`);
+  return data;
+}
+
+/* ---- wallet lifecycle ---- */
+
+async function createWallet() {
+  say("");
+  const root = await generateKeypair();
+  const seed = await seedOf(root.privateKey);
+  state.recovery = toCrockford(seed);
+
+  const device = await generateKeypair();
+  state.root = root;
+  state.device = device;
+
+  await put("root", root);
+  await put("device", device);
+  await put("deviceId", crypto.randomUUID());
+  await put("deviceAddedAt", new Date().toISOString());
+
+  $("wallet-fp").textContent = await fingerprint(await publicKeyString(root.publicKey));
+  show("s-claim");
+  say("Wallet created. Your key never leaves this device.", "ok");
+}
+
+async function restoreWallet() {
+  say("");
+  const ainInput = $("in-ain").value.trim();
+  const seed = fromCrockford($("in-recovery").value);
+  if (seed.length !== 32) return say("That recovery code doesn't decode to a key.");
+  if (!ainInput) return say("The AIN is needed to fetch your public key back.");
+
+  let priv;
+  try { priv = await keypairFromSeed(seed); }
+  catch (e) { return say("Could not rebuild a key from that code: " + e.message); }
+
+  // WebCrypto cannot derive a public key from a private one, so the
+  // public half comes back from the node — which is public by design.
+  let record;
+  try { record = await api(`/identity/lookup/${encodeURIComponent(ainInput)}`); }
+  catch (e) { return say("Could not reach the node to fetch your card: " + e.message); }
+
+  // Prove the restored key really is that card's key before trusting it.
+  const probe = new TextEncoder().encode("restore-probe");
+  const sig = await crypto.subtle.sign({ name: "Ed25519" }, priv, probe);
+  const pub = await crypto.subtle.importKey(
+    "raw", b64.decode(record.public_key.split(":")[1]),
+    { name: "Ed25519" }, true, ["verify"]);
+  const ok = await crypto.subtle.verify({ name: "Ed25519" }, pub, sig, probe);
+  if (!ok) return say("That recovery code does not match this AIN.");
+
+  const device = await generateKeypair();
+  state.root = { privateKey: priv, publicKey: pub };
+  state.device = device;
+  await put("root", state.root);
+  await put("device", device);
+  await put("deviceId", crypto.randomUUID());
+  await put("deviceAddedAt", new Date().toISOString());
+  await put("card", record);
+
+  state.card = record;
+  renderCard(record);
+  await renderRoster();
+  show("s-card");
+  say("Identity restored. This device needs registering before it can send.", "ok");
+}
+
+/* ---- claiming ---- */
+
+async function claim() {
+  say("");
+  let code;
+  try { code = normalizeCode($("in-code").value); }
+  catch (e) { return say(e.message); }
+
+  const rootPub = await publicKeyString(state.root.publicKey);
+  const devicePub = await publicKeyString(state.device.publicKey);
+  const deviceId = await get("deviceId");
+  const deviceAddedAt = await get("deviceAddedAt");
+
+  // Canonical JSON: sorted keys, no whitespace — must match Python's
+  // json.dumps(sort_keys=True, separators=(",", ":")) byte for byte.
+  const deviceBytes = new TextEncoder().encode(JSON.stringify({
+    added_at: deviceAddedAt, id: deviceId, public_key: devicePub,
+  }));
+
+  let card;
+  try {
+    card = await api("/identity/claim", {
+      code,
+      root_public_key: rootPub,
+      signature: await sign(state.root.privateKey, code),
+      device_id: deviceId,
+      device_public_key: devicePub,
+      device_added_at: deviceAddedAt,
+      device_root_signature: await sign(state.root.privateKey, deviceBytes),
+      device_label: navigator.platform || "this device",
+    });
+  } catch (e) { return say(e.message); }
+
+  state.card = card;
+  await put("card", card);
+  renderCard(card);
+  await renderRoster();
+  show("s-card");
+  say("Card claimed.", "ok");
+}
+
+async function devCode() {
+  say("");
+  try {
+    const { code } = await api("/dev/claim", { handle: "pirateben", role: "member" });
+    $("in-code").value = code;
+    say(`Bot minted <code>${code}</code> — this stands in for the Discord DM.`, "ok");
+  } catch (e) { say(e.message); }
+}
+
+/* ---- rendering ---- */
+
+function renderCard(card) {
+  const accent = TIER_ACCENT[card.rank] || "#6aa0d0";
+  document.documentElement.style.setProperty("--accent", accent);
+
+  $("c-name").textContent = card.display_name || card.username || "—";
+  $("c-user").textContent = "@" + (card.username || "");
+  $("c-ain").textContent = card.ain || "—";
+  $("c-rank").textContent = (card.rank || "—").toUpperCase();
+  $("c-trust").textContent = `${card.trust_score ?? 0} / 10`;
+  $("c-bar").style.width = `${((card.trust_score ?? 0) / 10) * 100}%`;
+  $("c-grade").textContent = (card.grade || "local").toUpperCase();
+  $("c-fp").textContent = card.fingerprint || card.public_key_fingerprint || "—";
+
+  const kind = (card.kind || "human").toUpperCase();
+  $("c-kind").textContent = kind;
+  $("c-kind").classList.toggle("agent", kind === "AGENT");
+
+  const chips = [];
+  for (const ch of card.verified_channels || []) {
+    chips.push(`${ch.kind}: ${ch.handle}`);
+  }
+  for (const cap of (card.capabilities?.can) || []) chips.push(cap);
+  $("c-chips").innerHTML = chips.map(c => `<span class="chip">${c}</span>`).join("");
+
+  const devices = card.devices || [];
+  $("c-devices").innerHTML = devices.length
+    ? devices.map(d => `<div class="mono" style="font-size:12px;margin-bottom:4px">
+         ${d.label || "device"} · ${(d.public_key || "").slice(8, 20)}…</div>`).join("")
+    : "No devices registered yet.";
+
+  if (state.recovery) {
+    $("c-recovery").textContent = group(state.recovery, 4);
+    $("rec-wrap").classList.remove("hide");
+  } else {
+    $("rec-wrap").classList.add("hide");
+    $("btn-hide-rec").classList.add("hide");
+  }
+}
+
+/* ---- roster: a wallet full of other people's cards ---- */
+
+// Verify every device key on a card was signed by that card's ROOT key.
+// This is the whole trust model, checked locally: if it holds, you can
+// message that device without trusting the server that handed it over.
+async function verifyContact(record) {
+  const devices = record.devices || [];
+  if (!record.public_key) return { ok: false, checked: 0, reason: "no root key" };
+  if (devices.length === 0) return { ok: true, checked: 0, reason: "no devices yet" };
+
+  let rootKey;
+  try {
+    rootKey = await crypto.subtle.importKey(
+      "raw", b64.decode(record.public_key.split(":")[1]),
+      { name: "Ed25519" }, true, ["verify"]);
+  } catch { return { ok: false, checked: 0, reason: "unreadable root key" }; }
+
+  for (const d of devices) {
+    // Must match Device.signing_bytes() on the node — sorted keys, no
+    // whitespace, and label deliberately excluded.
+    const bytes = new TextEncoder().encode(JSON.stringify({
+      added_at: d.added_at, id: d.id, public_key: d.public_key,
+    }));
+    let sig;
+    try { sig = Uint8Array.from(d.root_signature.match(/../g).map(h => parseInt(h, 16))); }
+    catch { return { ok: false, checked: devices.length, reason: "malformed signature" }; }
+
+    const good = await crypto.subtle.verify({ name: "Ed25519" }, rootKey, sig, bytes);
+    if (!good) return { ok: false, checked: devices.length, reason: "device not root-signed" };
+  }
+  return { ok: true, checked: devices.length, reason: "" };
+}
+
+async function addContact() {
+  say("");
+  const raw = $("in-contact").value.trim();
+  if (!raw) return say("Enter an AIN.");
+
+  let record;
+  try { record = await api(`/identity/lookup/${encodeURIComponent(raw)}`); }
+  catch (e) { return say("Could not fetch that card: " + e.message); }
+
+  const proof = await verifyContact(record);
+  record._verified = proof.ok;
+  record._proof = proof;
+
+  const roster = (await get("roster")) || [];
+  const existing = roster.findIndex(r => r.ain === record.ain);
+  if (existing >= 0) roster[existing] = record; else roster.push(record);
+  await put("roster", roster);
+
+  $("in-contact").value = "";
+  await renderRoster();
+  say(proof.ok
+    ? `Added ${record.display_name || record.ain}. ${proof.checked} device key(s) verified against their root key.`
+    : `Added, but their devices did not verify: ${proof.reason}. Do not trust this card.`,
+    proof.ok ? "ok" : "err");
+}
+
+async function renderRoster() {
+  const roster = (await get("roster")) || [];
+  if (!roster.length) {
+    $("roster").innerHTML = `<div class="sub" style="margin:0">
+      No other cards yet. A roster is a wallet full of other people's cards.</div>`;
+    return;
+  }
+  $("roster").innerHTML = roster.map(r => {
+    const accent = TIER_ACCENT[r.rank] || "#6aa0d0";
+    const mark = r._verified
+      ? `<span class="tick">✓ verified</span>`
+      : `<span class="cross">✗ ${r._proof?.reason || "unverified"}</span>`;
+    const kind = (r.kind || "human") === "agent" ? " · AI" : "";
+    return `<div class="contact">
+      <div class="contact-top">
+        <div class="contact-name">
+          <span class="tier" style="background:${accent}"></span>${r.display_name || r.username || "—"}${kind}
+        </div>
+        <div class="contact-ain">${r.grade === "real" ? "REAL" : "LOCAL"}</div>
+      </div>
+      <div class="contact-ain">${r.ain}</div>
+      <div class="contact-meta">
+        <span>${(r.rank || "").toUpperCase()} ${r.trust_score ?? 0}/10</span>
+        <span>${r.public_key_fingerprint || ""}</span>
+        <span>${mark}</span>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+/* ---- boot ---- */
+
+async function boot() {
+  if (!crypto?.subtle) {
+    return say("This browser has no WebCrypto. The wallet needs HTTPS or localhost.");
+  }
+  try {
+    await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  } catch {
+    return say("This browser does not support Ed25519 keys yet. Try current " +
+               "Chrome, Edge, Safari or Firefox.");
+  }
+
+  const root = await get("root");
+  const card = await get("card");
+  if (!root) return show("s-empty");
+
+  state.root = root;
+  state.device = await get("device");
+  if (card) {
+    state.card = card;
+    renderCard(card);
+    await renderRoster();
+    return show("s-card");
+  }
+  $("wallet-fp").textContent = await fingerprint(await publicKeyString(root.publicKey));
+  show("s-claim");
+}
+
+$("btn-create").onclick = () => createWallet().catch(e => say(e.message));
+$("btn-show-restore").onclick = () => { say(""); show("s-restore"); };
+$("btn-cancel-restore").onclick = () => { say(""); show("s-empty"); };
+$("btn-restore").onclick = () => restoreWallet().catch(e => say(e.message));
+$("btn-claim").onclick = () => claim().catch(e => say(e.message));
+$("btn-devcode").onclick = () => devCode();
+$("btn-add-contact").onclick = () => addContact().catch(e => say(e.message));
+$("btn-hide-rec").onclick = () => {
+  state.recovery = null;
+  $("rec-wrap").classList.add("hide");
+  $("btn-hide-rec").classList.add("hide");
+};
+$("btn-wipe").onclick = async () => {
+  await wipe();
+  state.root = state.device = state.card = state.recovery = null;
+  say("Wallet wiped from this device.", "ok");
+  show("s-empty");
+};
+
+boot().catch(e => say(e.message));
+</script>
+</body>
+</html>

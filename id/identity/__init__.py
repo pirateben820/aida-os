@@ -4,6 +4,7 @@ from .model import (
     AchievementStamp,
     SignedAgreement,
     VerifiedChannel,
+    Device,
     IdPayload,
     IdentityFile,
 )
@@ -13,12 +14,15 @@ from . import ain
 from . import ledger
 from . import onion
 from . import enroll
+from . import keys
+from . import claim
 
 __all__ = [
     "CapabilityGrant",
     "AchievementStamp",
     "SignedAgreement",
     "VerifiedChannel",
+    "Device",
     "IdPayload",
     "IdentityFile",
     "IdentityError",
@@ -31,4 +35,6 @@ __all__ = [
     "ledger",
     "onion",
     "enroll",
+    "keys",
+    "claim",
 ]

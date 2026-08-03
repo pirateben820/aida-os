@@ -57,6 +57,7 @@ def apply_event(
     event: str,
     session_dir: Path = Path("/run/aida/sessions"),
     private_key_path: Path = _SYSTEM_PRIVATE_KEY_PATH,
+    ledger_dir: Path | None = None,
 ) -> IdentityFile:
     """
     Apply a trust event to an IdentityFile, re-sign it, and write it back.
@@ -91,17 +92,18 @@ def apply_event(
     # own block so Discord bridges can react to them in real time.
     if id_file.payload.ain:
         from . import ledger
+        led = {"ledger_dir": ledger_dir} if ledger_dir is not None else {}
         try:
             ledger.append(
                 id_file.payload.ain, "trust_event",
-                detail={"event": event, "old": old, "new": new},
+                detail={"event": event, "old": old, "new": new}, **led,
             )
             old_rank, new_rank = rank_for_score(old), rank_for_score(new)
             if old_rank != new_rank:
                 id_file.payload.rank = new_rank
                 ledger.append(
                     id_file.payload.ain, "rank_changed",
-                    detail={"from": old_rank, "to": new_rank},
+                    detail={"from": old_rank, "to": new_rank}, **led,
                 )
         except Exception as exc:
             log.warning("Ledger append failed: %s", exc)

@@ -69,6 +69,51 @@ class VerifiedChannel(BaseModel):
     verified_at: str        # ISO-8601 UTC
 
 
+class Device(BaseModel):
+    """
+    One device holding a copy of this identity.
+
+    The ROOT key (payload.public_key, held only in the user's wallet)
+    signs each device's public key. So "is this really Ben's laptop?"
+    is answerable by anyone holding Ben's card, with no server involved.
+
+    Devices are never deleted — revoking sets revoked_at, so the history
+    of which keys were ever live stays readable.
+    """
+    id: str                 # stable device id (uuid4)
+    label: str              # "Ben's phone" — shown in the wallet UI
+    public_key: str         # "ed25519:<base64>" — this device's signing key
+    added_at: str           # ISO-8601 UTC
+    root_signature: str = ""  # hex Ed25519 sig by the ROOT key over signing_bytes()
+    revoked_at: str = ""    # set on removal; never deleted
+
+    def signing_bytes(self) -> bytes:
+        """
+        The exact bytes the root key signs to vouch for this device.
+
+        Excludes `label`, which is local UI text and nobody else's
+        business — keeping it unsigned means it stays out of the public
+        record without breaking anyone's ability to verify the device.
+
+        Excludes `revoked_at`: revocation is the node's and the ledger's
+        business, and re-signing on revoke would need the wallet present
+        at exactly the moment it may have been lost.
+        """
+        return json.dumps(
+            {
+                "id": self.id,
+                "public_key": self.public_key,
+                "added_at": self.added_at,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode()
+
+    def is_active(self) -> bool:
+        return not self.revoked_at
+
+
 class IdPayload(BaseModel):
     """All verifiable claims inside an .id file."""
 
@@ -83,6 +128,9 @@ class IdPayload(BaseModel):
     username: str                   # login name
     display_name: str               # human-readable name shown in UI
     email: str = ""                 # optional — only set if user provided it
+    kind: str = "human"             # "human" | "agent". Cards must show which:
+                                    # nobody should have to work out whether a
+                                    # roster entry is a person or an AI.
 
     # Card display fields
     rank: str = "user"              # e.g. "pathfinder", "captain" — cosmetic tier label
@@ -97,8 +145,13 @@ class IdPayload(BaseModel):
     expires_at: str                 # ISO-8601 UTC
 
     # Cryptography
-    public_key: str                 # "ed25519:<base64>" — private key never stored here
+    public_key: str                 # "ed25519:<base64>" — the ROOT key. Private half
+                                    # lives only in the owner's wallet, never here.
     public_key_fingerprint: str = ""  # short hex shown on card back, e.g. "8F3A 7C21 9D4B"
+
+    # Devices holding this identity. Each device key is signed by the root
+    # key above, so a device can be trusted without trusting the server.
+    devices: list["Device"] = Field(default_factory=list)
 
     # Onion anchor — what upgrades a LOCAL id to a REAL (network) id.
     # A v3 .onion address IS an Ed25519 public key; ownership is proven
@@ -193,6 +246,14 @@ class IdentityFile(BaseModel):
         """True if the user has signed the given terms/contract document."""
         return any(a.id == agreement_id for a in self.payload.agreements)
 
+    def active_devices(self) -> list["Device"]:
+        """Devices that have not been revoked."""
+        return [d for d in self.payload.devices if d.is_active()]
+
+    def device(self, device_id: str) -> "Device | None":
+        """Look up one device by id, revoked or not."""
+        return next((d for d in self.payload.devices if d.id == device_id), None)
+
     def public_record(self) -> dict:
         """
         The PUBLIC subset served at /identity/lookup/{ain}.
@@ -207,6 +268,7 @@ class IdentityFile(BaseModel):
             "ain": p.ain,
             "username": p.username,
             "display_name": p.display_name,
+            "kind": p.kind,
             "rank": p.rank,
             "trust_score": p.trust_score,
             "title": p.title,
@@ -216,7 +278,18 @@ class IdentityFile(BaseModel):
                 {"kind": c.kind, "handle": c.handle} for c in p.verified_channels
             ],
             "issuer": p.issuer,
+            "public_key": p.public_key,        # root key — public by definition, and
+                                               # what others need to verify devices
             "public_key_fingerprint": p.public_key_fingerprint,
+            "devices": [                        # what others encrypt to. Labels are
+                {                               # deliberately omitted — local UI only.
+                    "id": d.id,
+                    "public_key": d.public_key,
+                    "added_at": d.added_at,
+                    "root_signature": d.root_signature,
+                }
+                for d in self.active_devices()
+            ],
             "grade": self.grade(),
             "onion_address": p.onion_address,  # public by design — it's the contact point
         }

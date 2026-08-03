@@ -65,8 +65,18 @@ def validate(ain: str) -> bool:
 
 
 def normalize(ain: str) -> str:
-    """Uppercase and re-hyphenate a loosely-typed AIN."""
-    raw = "".join(c for c in ain.upper() if c in _ALPHABET)
+    """
+    Uppercase and re-hyphenate a loosely-typed AIN.
+
+    The "AIDA" prefix is stripped before filtering: A and D are valid
+    Crockford characters, so leaving it in smuggles three extra chars
+    into the body. It is unambiguous to strip, because I is NOT in the
+    alphabet and so a body can never itself begin with "AIDA".
+    """
+    txt = ain.strip().upper()
+    if txt.startswith("AIDA"):
+        txt = txt[4:]
+    raw = "".join(c for c in txt if c in _ALPHABET)
     if len(raw) != 13:
         raise ValueError(f"AIN must have 13 significant chars, got {len(raw)}")
     return f"AIDA-{raw[0:4]}-{raw[4:8]}-{raw[8:12]}-{raw[12]}"

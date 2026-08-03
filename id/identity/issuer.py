@@ -67,7 +67,11 @@ def _dev_secret() -> bytes:
     return hashlib.sha256(seed.encode()).digest()
 
 
-def _ain_for_uid(uid: str, registry_path: Path = _AIN_REGISTRY) -> str:
+def _ain_for_uid(
+    uid: str,
+    registry_path: Path = _AIN_REGISTRY,
+    ledger_dir: Path | None = None,
+) -> str:
     """
     Return the user's permanent AIN, creating one on first enrollment.
 
@@ -90,7 +94,8 @@ def _ain_for_uid(uid: str, registry_path: Path = _AIN_REGISTRY) -> str:
         registry_path.parent.mkdir(parents=True, exist_ok=True)
         registry_path.write_text(json.dumps(registry, indent=2), encoding="utf-8")
         from . import ledger
-        ledger.append(new_ain, "enrolled", detail={"uid": uid})
+        led = {"ledger_dir": ledger_dir} if ledger_dir is not None else {}
+        ledger.append(new_ain, "enrolled", detail={"uid": uid}, **led)
     except Exception:
         pass  # dev environments without /var/lib/aida
     return new_ain
@@ -106,14 +111,21 @@ def issue(
     capabilities: CapabilityGrant | None = None,
     ttl_hours: int = 24,
     public_key_b64: str = "",
+    kind: str = "human",
     private_key_path: Path = _SYSTEM_PRIVATE_KEY_PATH,
     session_dir: Path = _SESSION_DIR,
+    ain_registry_path: Path = _AIN_REGISTRY,
+    ledger_dir: Path | None = None,
 ) -> IdentityFile:
     """
     Create, sign, and write an .id file for a user session.
 
     Returns the IdentityFile object. The file is written to
     session_dir/<session_id>.id automatically.
+
+    `public_key_b64` is the owner's ROOT key. Note that nothing here
+    proves the caller holds the matching private half — see claim.py,
+    which verifies a signature before calling this.
     """
     now = datetime.now(timezone.utc)
     expires = now + timedelta(hours=ttl_hours)
@@ -122,10 +134,11 @@ def issue(
 
     payload = IdPayload(
         uid=user_uid,
-        ain=_ain_for_uid(user_uid),
+        ain=_ain_for_uid(user_uid, ain_registry_path, ledger_dir),
         username=username,
         display_name=display_name,
         email=email,
+        kind=kind,
         session_id=session_id,
         issued_at=now.isoformat(),
         expires_at=expires.isoformat(),
@@ -146,6 +159,29 @@ def issue(
     out_path = session_dir / f"{session_id}.id"
     id_file.to_file(out_path)
 
+    return id_file
+
+
+def resign(
+    id_file: IdentityFile,
+    private_key_path: Path | None = None,
+    session_dir: Path | None = None,
+) -> IdentityFile:
+    """
+    Re-sign an .id file after its payload was modified, and write it back.
+
+    Any change to the payload invalidates the signature, so every path
+    that edits a card must end here. `trust.apply_event` does the same
+    thing inline; this is the general version for everyone else.
+    """
+    key_path = private_key_path if private_key_path is not None else _SYSTEM_PRIVATE_KEY_PATH
+    out_dir = session_dir if session_dir is not None else _SESSION_DIR
+
+    id_file.signature = _sign(key_path, id_file.canonical_bytes())
+
+    path = out_dir / f"{id_file.payload.session_id}.id"
+    if path.exists():
+        id_file.to_file(path)
     return id_file
 
 

@@ -13,3 +13,4 @@ build/
 # Secrets — never commit
 ansible/vars.yml
 proxmox/answer.toml
+.devstate/
