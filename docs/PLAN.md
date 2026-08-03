@@ -42,53 +42,46 @@ notices, device revoke **and** add (root-key signed, 16 attack tests), QR
 device pairing (server + wallet, 13 tests), 7 wallet JS structure tests, a
 throwaway test card, and Alex's capacity reporting.
 
-## On the branch, not yet deployed (2026-08-03)
+## Deployed 2026-08-03, overnight
 
-Pushed to `feat/identity-device-revoke`, awaiting review + deploy:
+Issues #1–#6, #8, #9 are ALL BUILT and **live on the Pi, deployed from
+`main`** (`a6e8507`; the Pi's `deployed` branch now tracks `origin/main`
+— issue #4 done, the feature-branch era is over). Each issue has a
+comment saying exactly what shipped. New since the last plan update:
 
-- **AIN prefix configurable** (`AIN_PREFIX`) — the "uncommitted" change
-  from last session, committed after all.
-- **#2 wallet half** — the devices panel lists every device on the card
-  and revokes one with the root key, inline two-step confirm, hard
-  warning on the last device.
-- **#5 agreements, BUILT** (Ben decided: build signing). Documents in
-  `config/agreements/` (one file per version, filename is the slug,
-  hash over LF-normalized text — raw bytes would hash differently on
-  Windows vs the Pi). Root key signs the SHA-256 of the exact text;
-  server refuses a hash that isn't its own copy's. Wallet has a
-  read-and-sign screen. **`pim-terms-v1.md` is DRAFT text Ben has not
-  reviewed** — review before deploy; the hash freezes the moment a real
-  member signs it.
-- **#9 payload-shape half, BUILT** (Ben decided: shared subsets must
-  verify). SD-JWT-style: issuer signs a presentation core of salted
-  claim hashes; `GET /identity/presentation/{ain}` serves core +
-  signature + disclosures; any subset verifies offline. Salts carried
-  across rebuilds, never published. NOT built: the wallet share UI
-  (field picker, QR) and roster presentation storage — follow-up, no
-  migration attached.
-- Coder briefs split into `docs/coders/` (plain slugs, not god names).
+- **#2 wallet half** — devices panel: list, revoke with the root key,
+  hard warning on the last device.
+- **#5 agreements, BUILT and LIVE** — root key signs the SHA-256 of the
+  exact text; docs in `config/agreements/`, hash over LF-normalized
+  text. **`pim-terms-v1.md` is DRAFT text Ben has not reviewed, and it
+  is signable in production right now.** The hash freezes the moment a
+  real member signs. REVIEW IT FIRST.
+- **#9, both halves** — SD-JWT-style presentation shape
+  (`GET /identity/presentation/{ain}`) plus the wallet share screen
+  (checkbox per claim → `OLYMPUS-CARD.v1.` code) and verify screen
+  (all-local verification; canonical-JSON port pinned against Python).
+- **#6 passphrase backup** — PBKDF2-SHA256 800k + AES-GCM in the
+  browser, ciphertext stored by AIN, root-signed over its hash,
+  verify-before-store, restore = AIN + passphrase. Recovery code still
+  works beside it.
+- **The +x trap is dead** — executable bits are committed; a plain
+  checkout produces runnable backup scripts (verified on the Pi).
 
-**1,163 tests pass.** Full suite takes ~7 minutes.
-
----
+**1,175 tests pass** (~8 min). Live smoke on production: 14/14 checks
+(claim → agreements → presentation subset-verify → backup → revoke).
 
 ## Next, in order
 
-Issues are at http://192.168.88.9:3002/pantheon/community/issues (#1–#9),
-each with a full brief.
-
-1. **Review + deploy the branch above**, then **#4 merge to main** — the
-   Pi runs a feature branch; `main` does not describe what is serving.
-   Ben must review the draft `pim-terms-v1` text first.
-2. **#9 share UI** — the wallet half of selective disclosure: pick
-   fields, produce a presentation, maybe QR. The crypto shape is done.
-3. **#6 passphrase-encrypted key backup** — "keys behind a login, still
-   local".
-4. **#7 card art** — Ben's job, not a coder's. Eight images against
+1. **Ben reviews `config/agreements/pim-terms-v1.md`** — before anyone
+   real signs it.
+2. **A human clicks through the wallet once** — devices, agreements,
+   backup, share/verify are all structurally tested but nobody has used
+   them in a real browser. Test card: `scripts/test_identity.py`.
+3. **#7 card art** — Ben's job, not a coder's. Eight images against
    `OLYMPUS-ART-BRIEF.md`, then four lines of config. Half the ladder
-   currently looks identical.
-5. **Federation** — see below.
-6. **Alex intake** (Storage for `scan`/`pending`) and **MCP tools** onto
+   currently looks identical. Now the only open issue with no code.
+4. **Federation** — see below.
+5. **Alex intake** (Storage for `scan`/`pending`) and **MCP tools** onto
    the Alex API, so agents can use it instead of curl.
 
 ## Federation — decided, not built
