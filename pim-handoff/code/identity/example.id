@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "payload": {
+    "uid": "a1b2c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+    "ain": "AIDA-7K3M-XR9P-2QW4-J",
+    "username": "pirat",
+    "display_name": "Pirat",
+    "email": "",
+    "rank": "pathfinder",
+    "node": "ARCADIA-01",
+    "enrolled_year": 1,
+    "trust_score": 7,
+    "title": "System Architect",
+    "session_id": "f7e3b2a1-9c4d-4e5f-8a6b-1c2d3e4f5a6b",
+    "issued_at": "2026-06-24T12:00:00+00:00",
+    "expires_at": "2026-06-25T12:00:00+00:00",
+    "public_key": "ed25519:MCowBQYDK2VwAyEA2vJSI7nE5gkL+Q1pF8RzCmDhYBnpT4xVkWqO6bsMd3A=",
+    "public_key_fingerprint": "8F3A 7C21 9D4B E6F2 1A8C 3D5E",
+    "roles": ["user"],
+    "capabilities": {
+      "can": [
+        "read_files",
+        "send_notifications",
+        "read_system_metrics",
+        "read_logs"
+      ],
+      "cannot": [
+        "manage_secrets",
+        "execute_shell",
+        "delete_data"
+      ]
+    },
+    "stamps": [
+      {
+        "id": "first_node",
+        "label": "First Node",
+        "icon": "server",
+        "earned_at": "2026-06-24T12:00:00+00:00"
+      },
+      {
+        "id": "ai_builder",
+        "label": "AI Builder",
+        "icon": "cpu",
+        "earned_at": "2026-06-24T12:00:00+00:00"
+      }
+    ],
+    "agreements": [
+      {
+        "id": "tos-v2",
+        "label": "AIDA Network Terms v2",
+        "doc_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "signed_at": "2026-06-24T12:00:00+00:00",
+        "user_signature": "9f2c1a..."
+      },
+      {
+        "id": "discord-conduct-v1",
+        "label": "Discord Community Conduct v1",
+        "doc_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+        "signed_at": "2026-06-24T12:05:00+00:00",
+        "user_signature": "4b7d3e..."
+      }
+    ],
+    "verified_channels": [
+      { "kind": "discord", "handle": "pirat#0042", "verified_at": "2026-06-24T12:03:00+00:00" },
+      { "kind": "email", "handle": "p***@gmail.com", "verified_at": "2026-06-24T12:01:00+00:00" }
+    ],
+    "issuer": "aida-os/local",
+    "machine_id": "aida-box",
+    "schema_version": 1
+  },
+  "signature": "a3f2b1c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2"
+}

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aida-id"
+version = "0.1.0"
+description = ".id — signed identity files, AIN citizen numbers, trust ledger, and the visual card for AIDA OS"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+# Real Ed25519 signing + Tor onion anchor verification.
+# Without this extra: HMAC dev-fallback signing, no onion proofs —
+# AIN validation, ledger, and enrollment logic still work everywhere.
+full = [
+    "cryptography>=42",
+    "pysocks>=1.7",
+]
+
+[project.scripts]
+aida-id = "identity.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["identity*"]
+
+[tool.setuptools.package-data]
+identity = ["assets/*.html", "assets/*.png", "example.id"]
