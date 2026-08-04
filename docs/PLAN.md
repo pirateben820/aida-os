@@ -70,6 +70,20 @@ comment saying exactly what shipped. New since the last plan update:
 **1,175 tests pass** (~8 min). Live smoke on production: 14/14 checks
 (claim → agreements → presentation subset-verify → backup → revoke).
 
+## Also live (2026-08-04, after the browser test pass)
+
+- **Mc Testy, the specimen card** — `AIDA-FPNX-0BWB-3BM3-N`, rank dj
+  ("Muse"), kind `specimen`. The fake card in the ad: minted once, keys
+  destroyed at mint, permanently viewable/shareable/verifiable, can
+  never act. `scripts/specimen.py`, idempotent.
+- **Sharing is a link now** — `/v#<code>` opens a public verify page
+  that checks everything in-browser (no wallet needed, zero server
+  knowledge). Share screen has a live preview. One shared verify-lib.js
+  for both pages. Issues #13 and #16 fixed; #11, #12, #14, #15 still
+  open (filed from the test pass).
+- **The walkthrough** (docs/tutorial/wallet-walkthrough.html, also a
+  claude.ai artifact) stars Mc Testy with his real permanent link.
+
 ## Next, in order
 
 1. **Ben reviews `config/agreements/pim-terms-v1.md`** — before anyone
