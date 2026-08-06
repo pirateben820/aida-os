@@ -10,6 +10,8 @@ import pytest
 from aida_id.errors import MemberSetError, PolicyError
 from aida_id.jcs import canonicalize
 from aida_id.tags import (
+    require_keyed,
+    require_unkeyed,
     DOMAIN_LABELS,
     LABEL_ACTOR,
     LABEL_CLAIM_CODE,
@@ -367,3 +369,70 @@ def test_the_device_revoke_purpose_no_longer_advertises_a_guardian_signer():
     purpose = REGISTRY[TAG_DEVICE_REVOKE].purpose
     assert "guardian" not in purpose.lower()
     assert "root" in purpose.lower() and "device" in purpose.lower()
+
+
+# --------------------------------------------------------------------------
+# D-7, swept: a keyed/unkeyed distinction no construction consults
+# --------------------------------------------------------------------------
+
+
+def test_the_keyed_and_unkeyed_guards_refuse_each_others_labels():
+    """`require_unkeyed` and `require_keyed` are the readers of `LabelRow.keyed`.
+
+    Charter v1.6 §3.2 adds two **keyed** labels beside three unkeyed ones, and
+    a plain digest under a keyed label is a lookup table rather than a
+    pseudonym -- the defect the keyed construction exists to close, arriving by
+    the other door. The pair also refuses the reverse: keying `aida-id.v1.fpr`
+    would move every `issuer_key_id`, `device_id` and `revoked_by` the
+    specification publishes.
+    """
+    assert require_unkeyed(LABEL_FPR).keyed is False
+    assert require_unkeyed(LABEL_CLAIM_CODE).keyed is False
+    assert require_keyed(LABEL_GFPR).key_name == "gfpr_key"
+    assert require_keyed(LABEL_ACTOR).key_name == "actor_key"
+
+    for keyed_label in (LABEL_GFPR, LABEL_ACTOR):
+        with pytest.raises(PolicyError):
+            require_unkeyed(keyed_label)
+    for unkeyed_label in (LABEL_FPR, LABEL_CLAIM_CODE, LABEL_SESSION):
+        with pytest.raises(PolicyError):
+            require_keyed(unkeyed_label)
+
+
+def test_every_label_construction_in_the_package_consults_its_row(monkeypatch):
+    """The column is read at the construction, or it is decoration.
+
+    This is `TagRow.signers` again, in this round's own new code: `keyed` and
+    `key_name` were added to `LabelRow`, `require_unkeyed` and `require_keyed`
+    were written and exported, `keys.py` imported both -- and **nothing in the
+    package called either**, so a construction reaching for the wrong kind of
+    label would have produced a digest that looked right. A guard nobody calls
+    is a comment.
+
+    Each construction is checked by making its own guard raise and asserting
+    the refusal reaches the caller. Patching the name *in the consuming
+    module* is the point: each imports the guard directly, so a construction
+    that stopped calling it would keep passing a test that patched `tags`.
+    """
+    from aida_id import claim as claim_mod
+    from aida_id import keys as keys_mod
+
+    def boom(_label):
+        raise PolicyError("the guard was consulted", rule="keyed vs unkeyed")
+
+    key = keys_mod.SigningKey.generate()
+    code = claim_mod.generate_code()
+
+    monkeypatch.setattr(keys_mod, "require_unkeyed", boom)
+    with pytest.raises(PolicyError):
+        keys_mod.fingerprint(key.public_key)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(keys_mod, "require_keyed", boom)
+    with pytest.raises(PolicyError):
+        keys_mod.guardian_fingerprint(b"\x11" * 32, key.public_key)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(claim_mod, "require_unkeyed", boom)
+    with pytest.raises(PolicyError):
+        claim_mod.code_id(code)

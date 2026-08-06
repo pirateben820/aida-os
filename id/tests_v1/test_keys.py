@@ -608,3 +608,126 @@ def test_published_x25519_keys_parse_and_are_not_low_order():
         assert keys.format_x25519(raw) == value, row
 
     assert checked > 0
+
+
+# -- the keyed guardian fingerprint (charter v1.6 section 4.11) --------------
+
+
+def _published_guardian_key(published, number: int = 1) -> str:
+    """Guardian `number`'s published root key, by role, never by literal."""
+    wanted = f"guardian {number} root key"
+    for row in published.key_material:
+        if wanted in (row.get("label") or "").lower():
+            return row["public_key"]
+    pytest.skip(f"{published.path} publishes no {wanted}")
+
+
+def _published_gfpr_key(published) -> bytes:
+    secret = published.keyed_secrets.get("gfpr_key")
+    if not secret:
+        pytest.skip(f"{published.path} publishes no gfpr_key in its section 0.4 table")
+    return secret
+
+
+def test_a_guardian_fingerprint_renders_like_a_fingerprint():
+    """Charter v1.6 [A17]: 29 characters, five groups of five, Crockford.
+
+    A keyed construction that rendered differently would move every consumer of
+    a fingerprint downstream. It does not: only the preimage and the primitive
+    change, and the rendering is `fingerprint`'s own.
+    """
+    key = _key()
+    value = keys.guardian_fingerprint(b"\x11" * 32, key.public_key)
+
+    assert len(value) == keys.FINGERPRINT_LENGTH == 29
+    groups = value.split("-")
+    assert len(groups) == 5
+    assert all(len(group) == 5 for group in groups)
+    assert set(value.replace("-", "")) <= set(crockford.ALPHABET)
+    assert keys.normalize_fingerprint(value) == value
+    assert keys.GFPR_BITS == keys.FINGERPRINT_BITS
+
+
+def test_a_guardian_fingerprint_changes_with_its_key():
+    """Fresh `gfpr_key` per `policy_seq` means the same guardian reads differently.
+
+    That is the property charter §4.11 buys with freshness: a reader cannot
+    correlate a roster across a policy change, because the same public key
+    fingerprints to two unrelated values under two policies.
+    """
+    key = _key().public_key
+    first = keys.guardian_fingerprint(b"\x01" * 32, key)
+    second = keys.guardian_fingerprint(b"\x02" * 32, key)
+
+    assert first != second
+    assert first == keys.guardian_fingerprint(b"\x01" * 32, key)
+    # And it is not the unkeyed value under either key.
+    assert keys.fingerprint(key) not in {first, second}
+
+
+def test_a_guardian_fingerprint_refuses_a_missing_or_short_key():
+    """Standing rule 1: an omitted or malformed argument weakens no check."""
+    key = _key().public_key
+    for bad in (None, "", b"", b"\x00" * 31, 32, b"  "):
+        with pytest.raises((SignatureError, EncodingError)):
+            keys.guardian_fingerprint(bad, key)
+
+
+def test_the_unkeyed_fingerprint_is_unchanged():
+    """Over the published key material, no unkeyed value moves.
+
+    This is the test that stops an over-broad edit. Exactly two members in the
+    specification move to `GFPR`; `issuer_key_id`, every `device_id`,
+    `revoked_by`, `old_root_fpr` and a device-class `actor_fpr` all keep
+    `aida-id.v1.fpr`, and §0.1's key table still publishes the unkeyed value
+    for every key including the three guardians'.
+    """
+    published = vectors.skip_if_missing()
+    if not published.key_material:
+        pytest.skip(f"{published.path} publishes no key-material table")
+
+    checked = 0
+    for row in published.key_material:
+        value, expected = row.get("public_key"), row.get("fingerprint")
+        if not value or not expected:
+            continue
+        checked += 1
+        assert keys.fingerprint(value) == expected, row
+    assert checked > 0
+
+    # And the two constructions are genuinely different functions over one key.
+    guardian = _published_guardian_key(published)
+    assert keys.guardian_fingerprint(_published_gfpr_key(published), guardian) != (
+        keys.fingerprint(guardian)
+    )
+
+
+def test_the_published_guardian_fingerprint_is_the_keyed_one():
+    """[A17], on the published set: V15 block 11's `fpr` is `GFPR(gfpr_key, K)`.
+
+    Both inputs come out of `VECTORS.md` -- the secret from §0.4's keyed-secret
+    table, the guardian key from §0.1's key table, the expected value from the
+    published block -- so nothing here is a literal, and the assertion is the
+    one the two red ledger tests are waiting on.
+    """
+    published = vectors.skip_if_missing("V15")
+    whole = vectors.load_vectors()
+    gfpr_key = _published_gfpr_key(whole)
+    guardian = _published_guardian_key(whole)
+
+    entries = [
+        signature
+        for part in published.parts
+        for block in part.objects
+        if isinstance(block, dict) and block.get("event") == "rebind"
+        for signature in block.get("detail", {}).get("guardian_sigs", [])
+        if isinstance(signature, dict)
+    ]
+    if not entries:
+        pytest.skip(f"{whole.path} publishes no rebind guardian_sigs")
+
+    published_fprs = {entry.get("fpr") for entry in entries}
+    assert keys.guardian_fingerprint(gfpr_key, guardian) in published_fprs
+    # The unkeyed value is the one the dictionary attack resolved, and it is
+    # gone from the chain.
+    assert keys.fingerprint(guardian) not in published_fprs

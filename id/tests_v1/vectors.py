@@ -27,6 +27,8 @@ from __future__ import annotations
 import functools
 import json
 import os
+import base64
+import binascii
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -463,6 +465,33 @@ class VectorSet(dict):
     def signed(self) -> list[Vector]:
         """Vectors that publish a signature at the top level."""
         return [v for v in self.values() if v.signature]
+
+    @property
+    def keyed_secrets(self) -> dict[str, bytes]:
+        """The MAC keys of §0.4's keyed-secret table, decoded, by member name.
+
+        Charter v1.6 §3.2 adds two **keyed** domain labels, and the secret each
+        is keyed under is published in `VECTORS.md` §0.4 and nowhere else --
+        never in the manuscript, and never as a literal in this package. A row
+        whose value is prose rather than a base64url secret (`actor_key`, which
+        produces no literal in this set) is absent from the mapping rather than
+        present and wrong.
+        """
+        table = self.named_tables.get("keyed_secret_table")
+        if table is None:
+            return {}
+        out: dict[str, bytes] = {}
+        for row in table.rows:
+            name = _clean_cell(row.get("Secret", "") or "")
+            value = _clean_cell(row.get("Value", "") or "")
+            if not name or not value or not re.fullmatch(r"[A-Za-z0-9_-]{16,}", value):
+                continue
+            padded = value + "=" * (-len(value) % 4)
+            try:
+                out[name] = base64.urlsafe_b64decode(padded)
+            except (ValueError, binascii.Error):
+                continue
+        return out
 
     @property
     def key_by_fingerprint(self) -> dict[str, dict[str, str]]:

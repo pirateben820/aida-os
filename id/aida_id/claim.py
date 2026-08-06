@@ -42,12 +42,12 @@ invertible, which is the whole reason the code is not 60 bits.
 """
 from __future__ import annotations
 
-import bisect
 import hashlib
 import hmac
 import json
 import os
 import secrets
+from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -70,6 +70,7 @@ from .store import (
     StoreLayout,
     create_exclusive,
     digest_name,
+    require_count,
     unique_temp_name,
 )
 from .tags import (
@@ -81,6 +82,7 @@ from .tags import (
     check_members,
     check_signer,
     label_preimage,
+    require_unkeyed,
 )
 
 CLAIM_SIGNER = Signer.ROOT_KEY
@@ -96,6 +98,7 @@ from .timefmt import (
     format_ts,
     now_ts,
     parse_ts,
+    require_bounded,
     require_canonical_ts,
 )
 
@@ -365,7 +368,15 @@ def code_id(value: str) -> str:
 
     The preimage is the 45-character canonical form. A conforming store holds
     this and never the code.
+
+    `require_unkeyed` is not decoration here. Two of the five domain labels of
+    charter §3.2 are **keyed**, and a plain digest under one of those is a
+    lookup table rather than a pseudonym; this is the construction saying, at
+    the one place it builds a preimage, which kind of label it is entitled to.
+    A registry column that is written and never read is how the wrong one gets
+    used at the call site nobody re-checked.
     """
+    require_unkeyed(LABEL_CLAIM_CODE)
     preimage = label_preimage(LABEL_CLAIM_CODE, normalize_code(value))
     return keys.b64u_encode(hashlib.sha256(preimage).digest())
 
@@ -926,13 +937,24 @@ class ClaimStore:
     * `ains/` every AIN this issuer has reserved, bound or retired.
     """
 
-    __slots__ = ("root", "_secret", "_sweep_cursor")
+    __slots__ = ("root", "_secret", "_sweep_queue")
 
     def __init__(self, root: str | os.PathLike[str] | None = None) -> None:
         self.root = StoreLayout.at(root).claims
         self._secret: bytes | None = None
-        self._sweep_cursor = ""
-        """Where the last budgeted account sweep stopped, so the next resumes."""
+        self._sweep_queue: deque[str] = deque()
+        """Account names a budgeted sweep has harvested and not yet examined.
+
+        The resume *cursor* it replaces was correct about coverage and wrong
+        about cost: it re-listed and re-sorted the whole `accounts` directory
+        on every budgeted call and then threw all but `budget` names away, so
+        the work one caller paid grew with how many other enrolments were
+        outstanding -- S-03's mechanism, at the third of the three automatic
+        sweeps in this package. A harvest is taken once and drained over the
+        `ceil(entries / budget)` calls that consume it, so the amortized
+        enumeration per call is the budget and the whole directory is still
+        covered. `Issuer.sweep()` passes no budget and still walks all of it.
+        """
 
     def __repr__(self) -> str:
         return f"ClaimStore({os.fspath(self.root)!r})"
@@ -1207,30 +1229,10 @@ class ClaimStore:
         directory = self.root / "accounts"
         if not directory.is_dir():
             return
-        names = sorted(path.name for path in directory.glob("*.json"))
-        if budget is not None and names:
-            # `first` is the caller's own account slot, and it is examined
-            # whatever the cursor says. The budget is a *housekeeping* bound:
-            # it may make another caller's cleanup arrive a request later, and
-            # it must never make the caller's own expired reservation invisible
-            # to the request that is waiting on it. Everything after it is the
-            # amortized pass.
-            required = [] if first is None else [one for one in names if one == first]
-            # The same amortized rule `store.sweep_expiring_directory` uses,
-            # and for the same reason. `sweep` runs inside
-            # `_refuse_if_slot_taken`, which runs inside `mint_code` -- an
-            # entry point B-2 names -- and it read *every* account record:
-            # measured at 82 reads for one `mint_code` retry with 40
-            # outstanding enrolments. A budget with a resume cursor keeps the
-            # whole directory covered and makes the marginal cost of one
-            # request a constant. The operator's own `Issuer.sweep()` passes
-            # no budget and still walks all of it.
-            start = bisect.bisect_right(names, self._sweep_cursor)
-            if start >= len(names):
-                start = 0
-            window = names[start : start + max(budget, 1)]
-            self._sweep_cursor = window[-1] if window else self._sweep_cursor
-            names = required + [one for one in window if one not in required]
+        if budget is None:
+            names = sorted(path.name for path in directory.glob("*.json"))
+        else:
+            names = self._budgeted_names(directory, budget, first)
         for name in names:
             try:
                 record = _read(directory / name)
@@ -1238,6 +1240,62 @@ class ClaimStore:
                 continue
             if record is not None:
                 yield record
+
+    def _budgeted_names(
+        self, directory: Path, budget: int, first: str | None
+    ) -> list[str]:
+        """At most `budget` account names, plus the caller's own, without
+        re-listing the directory.
+
+        **Why the account store does not get Ruling 10(a)'s bucket layout, and
+        this is a reasoned refusal rather than an omission.** The two
+        expiry-keyed stores -- the nonce store and the deny list -- may live
+        under `root/<expiry bucket>/<digest>.json` because a record's bucket is
+        a function of the record's *own key*: a token has exactly one
+        `expires_at`, and it is a signed member of the token. An account slot
+        is not like that. Its path is `accounts/<account_ref>.json` and the
+        exclusive create on that one path **is** the one-outstanding-enrolment
+        guarantee. `expires_at` here is a function of *when* a slot was minted,
+        not of *which* account it names, so under a bucketed layout two mints
+        for one account at two instants would address two different files and
+        both exclusive creates would win. The layout would trade a bounded
+        sweep for a lost uniqueness guarantee, and that is not a trade this
+        store may make.
+
+        What is fixed instead is the measured defect: `sorted(glob("*.json"))`
+        ran on **every** budgeted call and then discarded all but `budget`
+        names, so the enumeration -- not the budget -- was what a caller paid,
+        and it grew with the number of outstanding enrolments. A harvest is now
+        taken once and drained across the calls that consume it.
+
+        **The residual, stated rather than hidden.** This is amortized, not
+        constant: one call in every `ceil(entries / budget)` pays for the
+        harvest, where the two expiry-keyed stores pay `O(buckets + budget)`
+        every time. An entry created after a harvest waits at most one full
+        drain to be seen, which is the same bound the resume cursor gave.
+
+        `first` is the caller's own account slot and is examined whatever the
+        queue holds. The budget is a *housekeeping* bound: it may make another
+        caller's cleanup arrive a request later, and it must never make the
+        caller's own lapsed reservation invisible to the request waiting on it.
+        A name that no longer exists reads as `None` and is skipped, so a
+        harvested name that another caller has since swept costs one `stat`.
+        """
+        window: list[str] = []
+        harvested = False
+        while len(window) < budget:
+            if not self._sweep_queue:
+                if harvested:
+                    break
+                harvested = True
+                self._sweep_queue.extend(
+                    sorted(path.name for path in directory.glob("*.json"))
+                )
+                if not self._sweep_queue:
+                    break
+            window.append(self._sweep_queue.popleft())
+        required = [] if first is None else [first]
+        return required + [one for one in window if one not in required]
 
     def sweep(
         self,
@@ -1256,7 +1314,23 @@ class ClaimStore:
 
         A record this cannot read or cannot date is skipped, never removed, and
         never allowed to end the pass: see `_sweepable_accounts`.
+
+        **`budget` is refused, never repaired.** `None` means the operator's
+        full walk and is a configured answer; anything else is a count of at
+        least one, checked by the same `store.require_count` that guards
+        `SweepPolicy`. It used to reach `max(budget, 1)`, so `0` and `-3` were
+        silently corrected and `True` was accepted as a budget of one -- S-08's
+        defect exactly, at the third of this package's three automatic sweeps,
+        which A-10's sweep did not reach because that order was scoped to
+        `store.py`. A string budget was worse than silent: it reached
+        `max("64", 1)` and raised a bare `TypeError` out of `mint_code`, which
+        is not an `AidaIdError` and so walked through every `except AidaIdError`
+        a caller wrote -- breaking the one requirement stated as un-tradeable,
+        that a sweep can never turn a write that would have succeeded into a
+        failure.
         """
+        if budget is not None:
+            require_count(budget, "budget", minimum=1)
         retired: list[str] = []
         first = None if account_ref is None else self.account_path(account_ref).name
         for record in self._sweepable_accounts(budget, first):
@@ -1362,6 +1436,38 @@ class Issuer:
         self.ledger = ledger if isinstance(ledger, LedgerStore) else LedgerStore(ledger)
         self.channel = channel
         self._clock = clock or now_ts
+        # Both enrollment clocks have ceilings, and the second one used to
+        # *clamp*. `_offer_expiry`'s own docstring reasons that an offer "can
+        # never exceed 600 s from now because the code was minted earlier" --
+        # which was true only if `code_ttl_seconds` is bounded, and it was not:
+        # 10**9 was accepted and produced an enrollment code good for thirty
+        # years. The offer knob was bounded by `min(...)`, a silent repair of a
+        # configured value, which is the handling this project has ruled
+        # against twice (`SweepPolicy`, `stale_after`). Refused now, at the
+        # constructor, so the invariant the expiry helper reasons from is one
+        # the object actually has.
+        require_bounded(
+            code_ttl_seconds,
+            "code_ttl_seconds",
+            CODE_TTL_SECONDS,
+            why=(
+                "an enrollment code is a bearer secret delivered over a channel"
+                " the issuer does not control; widened, it never expires and"
+                " `_offer_expiry` inherits the same unbounded deadline"
+            ),
+        )
+        if offer_ttl_seconds is not None:
+            require_bounded(
+                offer_ttl_seconds,
+                "offer_ttl_seconds",
+                MAX_OFFER_TTL_SECONDS,
+                why=(
+                    "it is how long a reserved AIN is held against a wallet"
+                    " that may never return; it was clamped rather than"
+                    " refused, and a silently repaired configuration value is"
+                    " a deployment running a rule nobody chose"
+                ),
+            )
         self.code_ttl_seconds = code_ttl_seconds
         self.offer_ttl_seconds = offer_ttl_seconds
         self.card_lifetime_days = card_lifetime_days
@@ -1602,14 +1708,20 @@ class Issuer:
         """When the reservation lapses and its AIN is retired.
 
         By default the offer inherits the code's own deadline, which can never
-        exceed 600 s from now because the code was minted earlier. An issuer
-        that would rather give every wallet the full window sets
-        `offer_ttl_seconds`; the ceiling holds either way.
+        exceed 600 s from now because the code was minted earlier and
+        `code_ttl_seconds` is bounded at the constructor. An issuer that would
+        rather give every wallet the full window sets `offer_ttl_seconds`,
+        which is bounded there too; the ceiling holds either way.
+
+        It used to hold by `min(...)` here, on an unbounded constructor
+        argument -- a clamp, and a clamp is a configured value silently
+        replaced by a different one. Both numbers are refused at the boundary
+        now, so this function does arithmetic on values that are already in
+        range rather than repairing them.
         """
         if self.offer_ttl_seconds is None:
             return code_expiry
-        ttl = min(self.offer_ttl_seconds, MAX_OFFER_TTL_SECONDS)
-        return _plus(now, ttl)
+        return _plus(now, self.offer_ttl_seconds)
 
     def _offer(
         self, *, ain: str, root_key: str, bound_at: str, expires_at: str, identifier: str

@@ -67,8 +67,50 @@ not a gate**, and A-9's regression test is therefore ordered to assert the *mech
 this project applied to `TagRow.signers`: a check that can be satisfied by accident is
 decoration.
 
-**(3) v0 is untouched and stays untouched.** `id/identity/` is not in any cluster, must report
-**56 passed**, and `git status --porcelain id/identity` must be empty at the gate.
+**(3) v0 is untouched and stays untouched.** `id/identity/` is not in any cluster, and
+`git status --porcelain id/identity` must be empty at the gate.
+
+**The v0 gate command was wrong in every prior orders file and it fails open.** `py -m pytest
+id/identity -q` reports `no tests ran in 0.02s` and **exits 0** — v0's suite lives in
+`id/tests/`, not beside its package. A gate that runs nothing and reports success is the
+`TagRow.signers` defect wearing a test runner. The command is:
+
+```
+py -m pytest id/tests -q      ->  56 passed        [measured, 2026-08-06, 9.5 s]
+```
+
+and the gate asserts the **count**, not the exit code. If it prints `no tests ran`, the gate has
+not run.
+
+### Part 0b — the mid-round count, measured after the first orders landed
+
+Re-run by me on this tree after `tags.py` (D-7), part of `keys.py` (D-8), `ledger.py`'s B-7,
+B-10 and B-11, and `demo.py`'s one line had landed, and after the C-6 and D-8 regression tests
+were written:
+
+```
+py -m pytest id/tests_v1 -q
+  -> 18 failed, 932 passed, 8 xfailed, 29 errors   in 143.1 s
+```
+
+**That is the real count and it is worse than the baseline. It is also the expected shape of a
+half-landed round, and the distinction is the whole reason this section exists.** Sorted:
+
+| Red | Count | Reading |
+|---|---|---|
+| `test_door.py` C-6 regression tests | 8 | **Correct.** Written first, watched failing, `door.py` not yet edited |
+| `test_keys.py` D-8 regression tests | 5 | **Correct.** `AttributeError: module 'aida_id.keys' has no attribute 'guardian_fingerprint'` — written first, primitive not yet written |
+| `test_ledger.py` V27/GFPR vector gate | 2 | **Expected until B-9 lands.** These are the two Part 0 named as B-9's acceptance |
+| `test_ledger.py:2295` `assert len(REGISTRY) == 17` | 1 | **A miss in D-7's own site table**, now added to it |
+| `test_a_device_revoked_block_names_no_guardian_preimage` | 1 | **B-10 working**, against a Ruling-5 test that pins the old `()`. Converted, not weakened — see B-10 |
+| `test_end_to_end.py` 29 errors + its failures | 29+ | **A miss in B-7's own order**, which named two writers of `method` and there are three. Now in B-7 |
+
+**Two of those rows are this file's own orders being incomplete, found by executing them.** They
+are recorded here rather than silently corrected, because the correction that matters is the
+sweep and not the line — and because a round that reports only its final green number has
+destroyed the evidence that its orders needed two passes.
+
+**Nothing here is a reason to relax an order.** No red row is closed by lowering an assertion.
 
 ---
 
@@ -1177,6 +1219,58 @@ confirm, and confirm a crashed writer's `.tmp` is reachable by something. Report
 **Regression test.** `test_purge_can_clear_an_entry_a_sweep_set_aside` — un-xfail. **Watched
 failing** (`--runxfail`, 2026-08-06).
 
+### A-12 — MINOR. Two observations the reviews recorded and no order carried
+
+**File:** `store.py:592-700` (`exclusive_lock`), `:386` (`_SWEEP_CURSORS`), `:440-471`.
+
+Neither of these became a finding. Both are in the security review's §3, both are measured, and
+**neither had a disposition anywhere in this file until now** — which is F-06's defect exactly:
+the next round reads the orders, finds no row, and re-derives them at cost. They are carried
+here so that the answer is written down, whichever way it goes.
+
+**(a) The reclaim floor is deliberate, and the argument that makes it safe is not enforced.**
+Measured: default `timeout=10.0` reclaims an abandoned empty lock in 5 095 ms; `timeout=4.0`
+raises `PolicyError` after 4 004 ms **every time**, so below `MINT_GRACE_SECONDS` the debris path
+is dead and a crashed writer is a permanent denial of service on that key — the outcome the owner
+record exists to prevent. `exclusive_lock`'s own docstring already reasons about this and
+concludes *"a caller willing to wait longer than the grace still reclaims an abandoned empty
+lock, so this is not the permanent denial of service the owner record was added to prevent."*
+
+**That reasoning is correct and it rests on a fact about callers that nothing checks.** It is
+true only while no caller passes a short timeout, and `timeout` is a public keyword argument.
+Standing rule 1: *an omitted or malformed argument MUST NOT silently weaken a check.* A
+`timeout` below `MINT_GRACE_SECONDS` silently removes the entire recovery path.
+
+**Ruling: refuse it.** `exclusive_lock` raises `PolicyError` on
+`timeout < MINT_GRACE_SECONDS`, naming the grace and the reason, so the docstring's premise is
+enforced rather than hoped for. Shortening the grace is rejected for the reason the docstring
+gives — the create-then-write window is real and two samples 20 ms apart is a probability
+argument, not a rule. **Do not weaken the grace to make a short timeout work.**
+
+**(b) The two `purge()` walks share the automatic sweep's cursor, and are documented as
+independent.** `FileDenyList.purge` and `FileNonceStore.purge` both move `_SWEEP_CURSORS`, so an
+operator's full walk relocates the write path's resume point. Harmless today — both wrap — and
+**the documentation is wrong, which is the part that is not harmless**, because the next reader
+tunes one believing it does not touch the other.
+
+**Ruling: an unbudgeted full walk needs no cursor at all.** Under A-9's bucket layout `purge()`
+enumerates live buckets and returns; it neither reads nor writes `_SWEEP_CURSORS`. The
+docstrings' independence claim then becomes true instead of aspirational. If you find a reason
+`purge()` must keep a cursor, give it **its own key namespace** and say so in both docstrings —
+what is not permitted is leaving the claim and the behaviour disagreeing.
+
+**Sweep — the class: a docstring that asserts a property the code does not have.** This is A-6's
+sweep re-pointed. `grep -rn "independent\|does not affect\|never touches\|unaffected" aida_id/`
+and for each claim name the line that makes it true. Report the walk, including "nothing else" —
+A-6 ran the `third party` / `verifiable` / `proves` vocabulary and this is the adjacent one it
+did not run.
+
+**Regression tests** (`tests_v1/test_store.py`), **watch each fail first**:
+
+* `test_a_lock_timeout_below_the_grace_is_refused` — fails today: it returns a `PolicyError`
+  about acquisition, not about the argument, after burning the whole timeout.
+* `test_an_operator_purge_does_not_move_the_sweep_cursor` — fails today.
+
 ---
 
 ## Cluster B — `ledger.py`
@@ -1258,18 +1352,38 @@ or its stated reason for having none.
 and `tests_v1/test_ledger.py` writes `"guardian_recovery"`, and **both verify**.
 
 **Required behaviour — implement Ruling 12.** `enums={"method": frozenset({"guardian_recovery"})}`;
-correct `demo.py:596`. `demo.py` is Cluster B's for this one line only.
+correct **every writer of the value**. `demo.py` is Cluster B's for its one line only.
+
+**There are three writers, not two, and this order named two.** The finding said *"the demo
+writes one value and the tests another"* and this order was first written as *"correct
+`demo.py:596`"*. Landing exactly that produced, on this tree, **29 errors**:
+
+```
+ChainError: block 7: rebind.detail.method is 'guardians', not one of ['guardian_recovery']
+  tests_v1/test_end_to_end.py:526
+```
+
+`aida_id/demo.py:596`, `tests_v1/test_ledger.py:2209` and **`tests_v1/test_end_to_end.py:526`**
+all write a rebind `method`. That is Rule 0 reproduced inside this file's own order, at the
+smallest possible scale, and it is left in the record rather than quietly corrected: **the
+correction is the sweep, not the line.**
 
 **Sweep.** Ruling 12's charter → code table, re-run in that direction and reported in full.
-Do not re-run the code → charter version; it is the direction that missed this.
+Do not re-run the code → charter version; it is the direction that missed this. **And**
+`grep -rn '"method"' id/aida_id/ id/tests_v1/` — every writer, in the package *and* in the
+suite, for **every** enum this round adds or tightens, not only `method`.
 
 **Regression tests** (`tests_v1/test_ledger.py`):
 
 * `test_a_rebind_method_outside_the_vocabulary_is_refused` — `guardians`, `channel_recovery`,
   `enrollment` and an arbitrary string, each `ChainError`. **Watch it fail: all four are
   accepted today.**
-* `test_the_demo_chain_and_the_test_chain_agree_on_method` — a structural pin: the demo's rebind
-  block and the suite's use the same value. It is red today, which is the whole finding.
+* `test_the_demo_chain_and_the_test_chain_agree_on_method` — a structural pin, reading the value
+  out of the sources rather than restating it, so the pin cannot be satisfied by editing its own
+  line. **It MUST scan every `.py` under `aida_id/` and `tests_v1/`, not `demo.py` alone.** As
+  first written it globbed `demo.py` and passed green while `test_end_to_end.py` errored out
+  twenty-nine tests — a pin that covers one of three writers is decoration, which is the same
+  sentence this file applies to `TagRow.signers` and to a wall-clock ratio.
 
 ### B-8 — MAJOR. §9.13's withdrawal notice does not exist, and its pin rule is the missing MUST (F-04.2)
 
@@ -1359,6 +1473,15 @@ builder. The advisory branch keeps `()` and the docstring says what the empty tu
 that it means one thing.
 
 **Sweep.** Ruling 15(a)'s class. Report the walk.
+
+**One existing test asserts the behaviour this order removes, and it must be converted, not
+deleted.** `tests_v1/test_ledger.py::test_a_device_revoked_block_names_no_guardian_preimage` is a
+Ruling-5 test that pins *no guardian fan-out survives*, and it does so by asserting
+`reconstruct_preimages(...) == ()` on exactly the forbidden block. After this order that call
+raises. **Rewrite the assertion to require the refusal** — the property it exists to pin (no
+guardian preimage is ever produced) is preserved and strengthened, because *refused* is a
+stronger answer than *empty*. **Do not weaken B-10 to keep the old assertion green**, and do not
+delete the test: it is one of the two that prove Ruling 5 did not regress.
 
 **Regression test** (new): `test_reconstruct_preimages_refuses_a_block_the_row_forbids` — the
 `device_revoked` + `authority: "guardians"` + `guardian_sigs` block, built past the writer.
@@ -1522,6 +1645,15 @@ round**, which charter §3.1 requires in terms:
 | `docs/pim/v1-implementation-status.md:460` | "stays closed at seventeen tags" | superseded, with the reason |
 | `docs/pim/v1-implementation-status.md:556` | "still reports seventeen tags and three domain labels" | eighteen / five |
 | `id/aida_id/README.md` | check and move | — |
+| **`tests_v1/test_ledger.py:2295`** | **`assert len(REGISTRY) == 17`** — inside `test_the_device_revoke_row_no_longer_names_the_guardian_role`, a Ruling-5 test about something else entirely | **eighteen** |
+
+**That last row is why this table is a table.** It was **not** in this order as first written, and
+landing the rest turned a passing Ruling-5 test red on `assert 18 == 17` — a published count
+asserted inside a test whose subject is the `.device_revoke` signer column. A count sweep that
+greps only for the *word* misses every site that spells it as an integer. **Run both**:
+`grep -rniE "seventeen|eighteen|three domain|five domain"` **and**
+`grep -rnE "REGISTRY\)? *== *[0-9]+|DOMAIN_LABELS\)? *== *[0-9]+|len\(_ROWS\)"` over `id/` and
+`docs/`. Report both lists.
 
 **The registry closure sentence must also carry §3.3's reason the eighteenth exists**: a
 withdrawal notice is a new signed object type with a member set no existing row names, which is
@@ -1639,6 +1771,28 @@ even be written today.**
 
 ---
 
+## Observations disposed — the security review's §3 list, every row
+
+Nine findings got orders. The security review's §3 carries seven further measurements that *did
+not* become findings, and a review's leftovers are exactly what the next round re-derives if
+nobody writes the answer down. **This is the census F-06 says a round owes**, and it is stated
+here in full rather than by the absence of a row.
+
+| §3 observation | Disposition |
+|---|---|
+| `proof_failure` checks `ok` on the `LoginResult` branch and not the `ReceiptVerification` one | **Ordered** — Ruling 9, C-6 item 5. Safe today only because `verify_receipt` raises; that is a neighbouring module's failure mode, not a property of this one |
+| `_SWEEP_CURSORS` is a module global, keyed by directory string, never pruned (300 sweeps → 300 entries) | **Ordered** — A-9, bounded under the bucket layout |
+| An abandoned empty lock costs 5 s to reclaim, and a caller with `timeout < MINT_GRACE_SECONDS` cannot reclaim one at all | **Ordered** — **A-12(a)**. The grace stays; the argument that makes it safe becomes enforced |
+| `FileDenyList.purge` and `FileNonceStore.purge` share the automatic sweep's cursor while documented as independent | **Ordered** — **A-12(b)** |
+| `is_denied` is measurably slower for a token that is present (768 µs vs 235 µs) | **No order, and the reason is the review's own**: the caller is the party holding the token and already knows whether it spent it. There is no party the timing informs. **Re-check after D-9** — the bucket layout changes which files are `stat`ed, and a `stat` count that differs by presence across *buckets* would be a different statement. Report the measurement, do not assume it carries |
+| A `.burned` leftover that gets quarantined leaks past `purge` (`*.burned` glob misses `…burned.quarantine`) | **Ordered** — A-11 / D-11, folded rather than counted twice, as the review folded it |
+| `ClaimStore._sweepable_accounts` re-lists and re-sorts the whole `accounts` directory | **Ordered** — D-10, and it is also F-06's third sweep |
+
+**Nothing else in §3 is left undisposed.** If you find a measurement in either review with no row
+in this file and no order above, that is a defect in this file and it is reported as one.
+
+---
+
 ## What is explicitly NOT changed
 
 * **The thirteen-step card procedure keeps its order.** §4.12 fixes it and step 8 before step 9
@@ -1681,7 +1835,7 @@ until §4 states one.
 
 1. **Land `tags.py` + `keys.py` (D-7, D-8) first**, in one branch. Then `ledger.py`'s B-9 the
    same day: splitting them leaves a chain the verifier cannot resolve.
-2. **Then `store.py` (A-7…A-11).** Clusters B, C and D-9…D-11 consume it.
+2. **Then `store.py` (A-7…A-12).** Clusters B, C and D-9…D-11 consume it.
 3. `ledger._STATE_RULES` handler shapes do not change this round. `_close_recovery` gains a
    parameter; confirm with `grep -rn "_close_recovery" id/`.
 4. `GuardianPolicy` gains a member with a default at the end; any test enumerating its fields
@@ -1692,8 +1846,9 @@ until §4 states one.
 6. `docs/pim/v1-implementation-status.md` moves from "against charter v1.5" to "against charter
    v1.6, with §8.5's `actor_key` lifecycle deferred and disclosed" — §0.5 permits a deferral and
    permits no third state.
-7. Re-run the v0 suite: `py -m pytest id/identity -q` MUST still report **56 passed**, and
-   `git status --porcelain id/identity` MUST be empty.
+7. Re-run the v0 suite: **`py -m pytest id/tests -q`** MUST still report **56 passed**, and
+   `git status --porcelain id/identity` MUST be empty. **Not `id/identity` — that path collects
+   zero tests and exits 0**, which is a gate that passes by running nothing (Part 0(3)).
 8. **Final gate:** `py -m pytest id/tests_v1 -q`. Expect **0 failed** — including the two
    vector tests that are red today, which are B-9's acceptance — and **0 xfailed**, all nine
    markers removed. The vector harness must report 0 not-PASS against V0–**V27**.

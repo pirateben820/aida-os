@@ -52,13 +52,21 @@ from .errors import (
 )
 from .jcs import canonicalize, nesting_depth
 from .store import (
+    KEEP_NOTHING,
     QUARANTINE_SUFFIX,
+    RETENTION_TOLERANCE_SECONDS,
     STORE_ROOT_ENV_VARS,
     StoreLayout,
     SweepPolicy,
+    bucket_path,
     default_store_root,
     digest_name,
-    sweep_expiring_directory,
+    live_buckets,
+    locate_in_buckets,
+    purge_live_buckets,
+    purge_quarantined,
+    skip_nothing,
+    sweep_expiring_buckets,
 )
 from .tags import REGISTRY, TAG_RECEIPT, check_members
 from .timefmt import (
@@ -77,6 +85,58 @@ RECEIPT_CLAIMS: tuple[str, ...] = REGISTRY[TAG_RECEIPT].members
 
 MAX_RECEIPT_TTL_SECONDS = 24 * 3600
 RECOMMENDED_RECEIPT_TTL_SECONDS = 900
+
+DENY_TOLERANCE_SECONDS: int = RETENTION_TOLERANCE_SECONDS
+"""How long past its own `expires_at` a receipt is still admitted -- and so how
+long a record that it was presented MUST outlive it.
+
+**It is `store.RETENTION_TOLERANCE_SECONDS`, not a second reading of
+`SKEW_SECONDS`.** The two were written `= SKEW_SECONDS` in two modules with
+nothing tying them together, which is the *exact shape* of the defect the deny
+list already has a scar from: the reader's window and the store's retention
+horizon were separately correct and could be separately edited, and while they
+disagreed a spent single-use token was presentable twice. That two numbers
+happen to be equal today is not a rule; one of them being derived from the other
+is. `store` is the authority because it is the module that decides retention,
+and this is the module that decides acceptance -- acceptance may never outrun
+the record that guards it, so acceptance derives from retention and not the
+reverse.
+
+**One number, one rule, stated here rather than restated at each site.**
+`verify_receipt` accepts a token until `expires_at + skew_seconds`. Every
+deny-list expiry decision in this module used to compare against the strict
+`expires_at`, and the bucket a record was filed in was keyed on the strict
+boundary as well: five sites, all wrong in the same direction, none of them
+wrong on its own terms. The consequence was that a receipt correctly recorded
+as spent was forgotten **while it was still being accepted** -- a single-use
+token presentable twice for 300 s out of every 3 600, and an explicit
+revocation that lapsed at the same instant, with no race and no sweep.
+
+The rule that replaces them: **anything recording "this token was used"
+outlives every window in which that token is still accepted.** No reader may
+open a wider window than this one -- `require_acceptance_tolerance` refuses a
+`skew_seconds` above it -- so this is the largest tolerance any consumer of
+these stores can apply, which is exactly what makes it the retention rule."""
+
+MAX_DENY_EXPIRY_SECONDS: int = MAX_RECEIPT_TTL_SECONDS + DENY_TOLERANCE_SECONDS
+"""The furthest ahead of now a deny-list entry's `expires_at` may be.
+
+It is the furthest a *conforming* receipt reaches: `verify_receipt` admits an
+`issued_at` up to `skew_seconds` in the future -- bounded by
+`DENY_TOLERANCE_SECONDS`, which is why that is the term here rather than a third
+independent reading of `SKEW_SECONDS` -- and the lifetime ceiling is
+`MAX_RECEIPT_TTL_SECONDS`. An entry beyond it is one the store cannot keep --
+it lands past the last bucket any reader consults, where `is_denied` reports
+not-denied, the revocation is a silent no-op, and no sweep can reclaim the
+directory -- so it is refused rather than written where nothing looks."""
+
+DENY_HORIZON_SECONDS: int = MAX_DENY_EXPIRY_SECONDS + DENY_TOLERANCE_SECONDS
+"""How far ahead a reader of these stores looks, and how long a bucket is kept.
+
+**A store's retention horizon is the horizon its consumer accepts, not the one
+its writer stamped.** Every bucket call in this module passes this one value,
+so `live_buckets`, `sweep_expiring_buckets`, `purge_live_buckets` and
+`locate_in_buckets` cannot disagree about which buckets are live."""
 
 MAX_RECEIPT_BYTES: int = 8 * 1024
 """The ceiling on a compact token, checked before the base64 decode.
@@ -117,15 +177,29 @@ _KEY_SELECTION = (
 )
 _FAIL_CLOSED = "a deny-list entry that cannot be persisted fails the operation"
 _SWEEP = "a store with a TTL enforces it without an operator's help"
+_ACCEPTANCE = (
+    "a record that a token was used outlives every window in which that token"
+    " is still accepted"
+)
+_KEEPABLE = "a store refuses an expiry it cannot keep"
+
+_UNBUDGETED: int = 1 << 30
+"""What an operator's full walk passes where the write path passes a budget.
+
+`SweepPolicy` refuses a budget below 1 and repairs nothing, so "unbudgeted" is
+spelled as a bound no store can reach rather than as a zero that some later
+edit silently corrects. It is not a constant anybody tunes."""
 
 
 def _drop(path: Path) -> int:
     """Unlink `path`, reporting 1 if it went and 0 if it could not.
 
-    The one remaining caller is `is_denied`, which removes an entry it has
-    just *read* and found expired. Housekeeping no longer unlinks anything:
-    both sweeps go through `store.sweep_expiring_directory`, which never
-    deletes a record whose expiry it could not determine.
+    Two callers, both of which have *read* the entry first: `is_denied`, which
+    removes one it found expired, and `deny`, which removes an entry it is
+    about to rewrite into a different bucket. Housekeeping unlinks nothing
+    through here: `store.sweep_expiring_buckets` drops whole past buckets from
+    the layout, and `store.purge_live_buckets` carries the rule that a record
+    whose expiry cannot be determined is never deleted.
     """
     try:
         path.unlink(missing_ok=True)
@@ -393,7 +467,26 @@ def check_depth(text: str, ceiling: int = MAX_JSON_DEPTH) -> None:
     The walk itself is `jcs.nesting_depth`, shared with the card parser -- one
     I-JSON rule with one implementation. The ceiling is lower here because a
     claim set is flat.
+
+    **`ceiling` may be tightened and never widened.** It is a public keyword on
+    a function reached from an unauthenticated path, and a value above
+    `MAX_JSON_DEPTH` is the pre-parse guard removed by configuration -- the
+    disappearing-check class arriving as a number. A conforming receipt's claim
+    set is flat, so no deployment has a use for a wider one, and a caller that
+    wants a stricter parse still has it.
     """
+    if isinstance(ceiling, bool) or not isinstance(ceiling, int):
+        raise EncodingError(
+            f"ceiling must be an integer, got {type(ceiling).__name__}",
+            rule=_TOKEN_SHAPE,
+        )
+    if not 0 < ceiling <= MAX_JSON_DEPTH:
+        raise PolicyError(
+            f"ceiling is {ceiling}, outside (0, {MAX_JSON_DEPTH}]; the nesting"
+            " guard runs before the parser and MUST NOT be widened past the"
+            " depth a conforming claim set can reach",
+            rule=_TOKEN_SHAPE,
+        )
     nesting_depth(text, ceiling, subject="the receipt payload")
 
 
@@ -452,6 +545,68 @@ def token_digest(token: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# the acceptance window -- the one rule every expiry decision below derives from
+# ---------------------------------------------------------------------------
+
+
+def require_acceptance_tolerance(value: object, member: str = "skew_seconds") -> int:
+    """A clock-skew tolerance a caller may open a verification window by.
+
+    Bounded above by `DENY_TOLERANCE_SECONDS` -- which is
+    `store.RETENTION_TOLERANCE_SECONDS`, derived rather than restated -- and
+    that bound is the point: a reader that holds a window open wider than the
+    record guarding it is retained for reopens the replay gap by
+    configuration, which is this round's defect arriving through a keyword
+    argument instead of through a module boundary. A public knob with no
+    ceiling is the shape T-07 found on `stale_after` and S-08 found on
+    `SweepPolicy`, so it is refused rather than repaired, and a `bool` is not
+    an integer here for the reason it is not one anywhere else in this package.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise EncodingError(
+            f"{member} must be an integer, got {type(value).__name__}",
+            rule=_ACCEPTANCE,
+        )
+    if not 0 <= value <= DENY_TOLERANCE_SECONDS:
+        raise PolicyError(
+            f"{member} is {value}, outside the tolerance"
+            f" [0, {DENY_TOLERANCE_SECONDS}]; a verifier MUST NOT hold a window"
+            " open for longer than the record that guards it is retained",
+            rule=_ACCEPTANCE,
+        )
+    return value
+
+
+def acceptance_deadline(
+    expires_at: str, tolerance_seconds: int = DENY_TOLERANCE_SECONDS
+) -> str:
+    """The last instant a receipt expiring at `expires_at` is still admitted.
+
+    Every expiry decision about a receipt -- the reader's, the deny list's, the
+    sweep's and the bucket a record is filed in -- is taken against this value
+    and never against `expires_at` itself. That is the whole repair: the two
+    boundaries were correct separately and 300 seconds apart.
+    """
+    return _shift(
+        require_canonical_ts(expires_at, "expires_at"),
+        require_acceptance_tolerance(tolerance_seconds, "tolerance_seconds"),
+    )
+
+
+def past_acceptance(
+    expires_at: str, now: str, tolerance_seconds: int = DENY_TOLERANCE_SECONDS
+) -> bool:
+    """True once `now` is past the last instant `expires_at` is admitted at."""
+    return (
+        duration_seconds(
+            acceptance_deadline(expires_at, tolerance_seconds),
+            require_canonical_ts(now, "now"),
+        )
+        > 0
+    )
+
+
+# ---------------------------------------------------------------------------
 # the replay deny-list
 # ---------------------------------------------------------------------------
 
@@ -475,8 +630,26 @@ class DenyList:
     control and this is the belt.
     """
 
-    def deny(self, token: str, expires_at: str) -> DeniedReceipt:
-        """Record a token as spent or discarded."""
+    def deny(
+        self, token: str, expires_at: str, *, now: str | None = None
+    ) -> DeniedReceipt:
+        """Record a token as spent or discarded.
+
+        `now` is the caller's reference instant, and every writer that has one
+        passes it, for the reason `is_denied` already takes one: the retention
+        bound and the acceptance decision are taken inside one call and MUST be
+        taken against one clock. They were not -- `_retained` fell back to
+        `now_ts()` while the caller decided everything else against its own
+        `reference` -- so a verifier handed an instant recorded a presentation
+        the reader of that record then evaluated on other terms.
+
+        **That sentence was true of `_retained` and false of the store.**
+        `FileDenyList._sweep` went on calling `now_ts()`, and it is the half
+        that deletes, so the identical outcome came back through the one clock
+        the unification had not reached. Every decision and every deletion in
+        one call now derives from `FileDenyList._reference`, which is the single
+        source of time per operation this paragraph was always describing.
+        """
         raise NotImplementedError
 
     def is_denied(self, token: str, now: str | None = None) -> bool:
@@ -489,17 +662,66 @@ class DenyList:
         """
         raise NotImplementedError
 
-    def claim_once(self, token: str, expires_at: str) -> bool:
+    def claim_once(
+        self, token: str, expires_at: str, *, now: str | None = None
+    ) -> bool:
         """Record a token and report whether this caller was the first to.
 
         Atomic, so two concurrent presentations of one token cannot both be
-        told they were first.
+        told they were first. `now` is the caller's reference instant; see
+        `deny` for why it is not a second clock's job.
         """
         raise NotImplementedError
 
     def purge(self, now: str | None = None) -> int:
-        """Drop entries whose `expires_at` has passed; return how many went."""
+        """Drop entries past their acceptance deadline; return how many went."""
         raise NotImplementedError
+
+    def _retained(
+        self, expires_at: str, *, now: str | None = None
+    ) -> tuple[str, str]:
+        """`(expires_at, keep_until)` for a new entry, or a refusal.
+
+        The one place a writer's `expires_at` is turned into the instant the
+        entry may first be forgotten, and the one place an expiry a store
+        **cannot keep** is refused. Both implementations go through it, because
+        two copies of a bound is two places for one of them to be relaxed --
+        the asymmetric-sibling shape this package has now closed four times.
+
+        Two refusals, at the two edges the bucket layout has:
+
+        * an `expires_at` further ahead than a conforming receipt can reach is
+          filed past the last bucket any reader consults, so `deny` would
+          return a `DeniedReceipt` for a revocation that is a silent no-op and
+          no sweep could ever reclaim the directory;
+        * an `expires_at` whose acceptance deadline has **already passed** is
+          filed in a bucket no reader consults either, and recording a
+          presentation nothing can read is the same defect at the near edge.
+
+        `MemoryDenyList` has no buckets and neither edge can bite it. It
+        refuses anyway: a caller MUST NOT get a different answer from two
+        implementations of one interface, and a deployment that swaps the
+        in-process store for the durable one must not discover a new rule.
+        """
+        stamp = require_canonical_ts(expires_at, "expires_at")
+        reference = require_canonical_ts(now, "now") if now else now_ts()
+        keep_until = acceptance_deadline(stamp)
+        ahead = duration_seconds(reference, stamp)
+        if ahead > MAX_DENY_EXPIRY_SECONDS:
+            raise ExpiryError(
+                f"expires_at {stamp} is {ahead}s ahead, beyond the"
+                f" {MAX_DENY_EXPIRY_SECONDS}s a conforming receipt can reach;"
+                " this store cannot keep it and MUST NOT record it where no"
+                " reader looks",
+                rule=_KEEPABLE,
+            )
+        if duration_seconds(keep_until, reference) > 0:
+            raise ExpiryError(
+                f"expires_at {stamp} was last accepted at {keep_until}, which"
+                " has passed; there is no window left for this store to keep",
+                rule=_KEEPABLE,
+            )
+        return stamp, keep_until
 
 
 class MemoryDenyList(DenyList):
@@ -517,11 +739,11 @@ class MemoryDenyList(DenyList):
     def __repr__(self) -> str:
         return f"MemoryDenyList({len(self._entries)} entries)"
 
-    def deny(self, token: str, expires_at: str) -> DeniedReceipt:
-        entry = DeniedReceipt(
-            digest=token_digest(token),
-            expires_at=require_canonical_ts(expires_at, "expires_at"),
-        )
+    def deny(
+        self, token: str, expires_at: str, *, now: str | None = None
+    ) -> DeniedReceipt:
+        stamp, _keep_until = self._retained(expires_at, now=now)
+        entry = DeniedReceipt(digest=token_digest(token), expires_at=stamp)
         with self._lock:
             self._entries[entry.digest] = entry
         return entry
@@ -533,16 +755,19 @@ class MemoryDenyList(DenyList):
             entry = self._entries.get(digest)
             if entry is None:
                 return False
-            if duration_seconds(entry.expires_at, reference) > 0:
+            # `past_acceptance`, never `expires_at` -- the token is still
+            # admitted for `DENY_TOLERANCE_SECONDS` past its own expiry, and an
+            # entry dropped before then un-spends a single-use receipt.
+            if past_acceptance(entry.expires_at, reference):
                 del self._entries[digest]
                 return False
         return True
 
-    def claim_once(self, token: str, expires_at: str) -> bool:
-        entry = DeniedReceipt(
-            digest=token_digest(token),
-            expires_at=require_canonical_ts(expires_at, "expires_at"),
-        )
+    def claim_once(
+        self, token: str, expires_at: str, *, now: str | None = None
+    ) -> bool:
+        stamp, _keep_until = self._retained(expires_at, now=now)
+        entry = DeniedReceipt(digest=token_digest(token), expires_at=stamp)
         with self._lock:
             if entry.digest in self._entries:
                 return False
@@ -555,7 +780,7 @@ class MemoryDenyList(DenyList):
             stale = [
                 digest
                 for digest, entry in self._entries.items()
-                if duration_seconds(entry.expires_at, reference) > 0
+                if past_acceptance(entry.expires_at, reference)
             ]
             for digest in stale:
                 del self._entries[digest]
@@ -563,27 +788,57 @@ class MemoryDenyList(DenyList):
 
 
 class FileDenyList(DenyList):
-    """A deny-list on disk under a configurable root, one file per digest.
+    """A deny-list on disk under a configurable root, bucketed by expiry.
 
     The root is an argument or an environment variable and never a compiled-in
     absolute path. Exclusive creation is the atomic primitive: the caller that
     creates the file is the caller that was first, and the loser of a race is
     told so rather than both being told they won.
 
-    Writing sweeps. An entry stops mattering at its own `expires_at`, and a
-    store that only shrinks when an operator remembers to call `purge` keeps
-    every digest it has ever seen. The sweep is the one in `store`, and this
-    module keeps no copy of the rule: an entry whose expiry cannot be
-    determined is never deleted, one younger than the grace is a write in
-    flight and is left alone, and one older is set aside rather than removed.
+    **The layout is `root/<bucket>/<digest>.json`** (Ruling 10(a)), where
+    `<bucket>` is the entry's **acceptance deadline** -- `expires_at +
+    DENY_TOLERANCE_SECONDS` -- truncated to `store.BUCKET_WINDOW_SECONDS`. It
+    was the entry's own `expires_at`, and that was the bug: the reader admits
+    the token for 300 s longer than the writer filed it for, so once the wall
+    clock crossed into the next bucket window the store could not find an entry
+    it had written, and a wholly-past bucket carrying it was swept unread while
+    the receipt was still good. Filing by the deadline makes the layout state
+    the acceptance rule instead of contradicting it, and every horizon below is
+    `DENY_HORIZON_SECONDS`, which is derived from the same number.
+    `verify_receipt` is an unauthenticated entry
+    point, so the cost of one presentation may not be a function of how many
+    other presentations have been made: the flat layout enumerated and sorted
+    the whole directory on every write, which measured 10.9 ms at 500 entries
+    and 118.1 ms at 20 000 with the budget fixed at 64. The budget bounded the
+    entries *examined*; nothing bounded the enumeration.
+
+    Under this layout the expired set is findable without enumeration -- a
+    sweep lists bucket names, a set bounded by `DENY_HORIZON_SECONDS` and
+    never by the request rate -- and lookup survives with no index because a
+    token has exactly one `expires_at`, so exactly one acceptance deadline and
+    exactly one bucket. Both readers
+    consult the live buckets and no others; see `store.locate_in_buckets` for
+    why they consult **all** of them rather than the one bucket the caller
+    named.
+
+    **An entry in a wholly-past bucket is deleted unread, and that does not
+    un-spend anything -- now that the bucket is the acceptance deadline.** The
+    rule this replaces -- an unreadable deny entry is still a presented
+    receipt, so set it aside rather than delete it -- was written for a flat
+    store where a sweep had to guess at expiry. Here the bucket *is* the last
+    instant any reader admits the token, derived by the writer from a signed
+    member, so a receipt whose bucket window has wholly passed is one no
+    consumer of this package will accept again whatever this store does. That
+    sentence was previously true of the *bucket* and false of the *system*,
+    which is what made it authorize deleting entries that were still live. The
+    set-aside rule still governs an entry in a **live** bucket, which is where
+    `purge` applies it.
 
     `purge_every` is how many writes go by between sweeps. It is the escape
     hatch for a deployment whose list is large, and a large enough value
     disables automatic sweeping in practice, leaving the whole job to an
     operator's `purge` -- which is a legitimate configuration and the reason
-    the knob is unbounded above. The per-write cost is bounded whatever it is
-    set to, because the sweep examines at most `sweep.budget` entries and
-    resumes where the last one stopped.
+    the knob is unbounded above.
     """
 
     __slots__ = ("root", "_purge_every", "_written", "_lock", "_sweep_policy")
@@ -613,7 +868,50 @@ class FileDenyList(DenyList):
     def __repr__(self) -> str:
         return f"FileDenyList({os.fspath(self.root)!r})"
 
-    def quarantine_path_for(self, token: str) -> Path:
+    def _record_name(self, token: str) -> str:
+        return f"{token_digest(token)}.json"
+
+    def _reference(self, now: str | None) -> str:
+        """The one instant this operation decides on.
+
+        **Every method on this store takes its reference here and nowhere
+        else.** `deny`, `claim_once`, `is_denied` and `purge` all took the
+        caller's `now`; `_sweep` -- the half that **deletes** -- called
+        `now_ts()` itself, and `path_for` did the same. So a caller whose
+        instant lagged this host's had its own live record dropped unread by the
+        next unrelated write, and went on accepting the token that record was
+        about: a spent single-use receipt presentable twice, and an explicit
+        revocation lapsed, with no race and no truncation. That is the two-
+        clocks-disagreeing defect this module's `deny` docstring already
+        describes as repaired, still live in the one function that can un-spend
+        a token.
+
+        The repair is a single source of time per operation, **threaded** rather
+        than fetched: whatever instant the operation was entered with reaches
+        the retention bound, the lookup, the bucket and the sweep, and no
+        function below reads a clock of its own. `now_ts()` remains the answer
+        for a caller that genuinely has no instant -- that is one clock, not
+        two.
+        """
+        return require_canonical_ts(now, "now") if now else now_ts()
+
+    def _found(self, token: str, now: str | None = None) -> Path | None:
+        """The entry for `token` wherever it actually is, or None.
+
+        Consults every live bucket under both names a record can wear -- its
+        own, and the name a sweep set it aside under -- because a reader that
+        consults only the first has the R-02 defect back: a quarantined record
+        frees the digest name the exclusive create uses to enforce single use.
+        """
+        name = self._record_name(token)
+        return locate_in_buckets(
+            self.root,
+            (name, name + QUARANTINE_SUFFIX),
+            now=self._reference(now),
+            max_ttl_seconds=DENY_HORIZON_SECONDS,
+        )
+
+    def quarantine_path_for(self, token: str, *, now: str | None = None) -> Path:
         """Where a sweep sets aside the entry for `token` when it cannot read it.
 
         A quarantined record is still a *presented receipt*: setting it aside
@@ -621,35 +919,98 @@ class FileDenyList(DenyList):
         exclusive create uses to enforce single use, so both readers below
         consult this name as well. Quarantining that un-spent a token would be
         the deletion R-02 measured, one rename further along.
+
+        Reports where such an entry **is**, when one exists, and otherwise where
+        one would be written for a record in the current bucket. It is a
+        reporting helper for an operator and for the suite; nothing decides on
+        the fallback -- but the answer is still computed on the caller's `now`
+        and not on a second clock, because an operator told where a record is
+        by a clock the writer never used is being told about a different store.
         """
-        path = self.path_for(token)
+        reference = self._reference(now)
+        found = self._found(token, reference)
+        if found is not None and found.name.endswith(QUARANTINE_SUFFIX):
+            return found
+        path = self.path_for(token, now=reference)
         return path.with_name(path.name + QUARANTINE_SUFFIX)
 
-    def path_for(self, token: str) -> Path:
-        return self.root / f"{token_digest(token)}.json"
+    def path_for(self, token: str, *, now: str | None = None) -> Path:
+        """Where the entry for `token` is, or where one written now would go.
 
-    def deny(self, token: str, expires_at: str) -> DeniedReceipt:
-        entry = DeniedReceipt(
-            digest=token_digest(token),
-            expires_at=require_canonical_ts(expires_at, "expires_at"),
-        )
-        self._write(self.path_for(token), entry, exclusive=False)
+        A record's bucket is a function of its `expires_at`, which a caller
+        holding only the token does not have, so this looks -- at a bounded
+        number of `stat` calls -- and falls back to the bucket an entry written
+        against this store's clock would land in. The fallback is a *location*,
+        never an answer: `is_denied` and `claim_once` both go through `_found`,
+        which reports absence as absence.
+        """
+        reference = self._reference(now)
+        found = self._found(token, reference)
+        if found is not None and not found.name.endswith(QUARANTINE_SUFFIX):
+            return found
+        return self.root / live_buckets(reference, 0)[0] / self._record_name(token)
+
+    def deny(
+        self, token: str, expires_at: str, *, now: str | None = None
+    ) -> DeniedReceipt:
+        reference = self._reference(now)
+        stamp, keep_until = self._retained(expires_at, now=reference)
+        entry = DeniedReceipt(digest=token_digest(token), expires_at=stamp)
+        existing = self._found(token, now=reference)
+        # Filed by the acceptance deadline, not by `expires_at`: the bucket a
+        # record lives in is the window it must survive, and the window it must
+        # survive is the one its reader accepts in.
+        target = bucket_path(self.root, self._record_name(token), keep_until)
+        # A non-exclusive write replaces the entry wherever it already is, so a
+        # re-deny under a different `expires_at` cannot leave two records for
+        # one token in two buckets and hand a later presenter the create.
+        #
+        # Read, decide, act, bounded for Ruling 8's reason and for one more:
+        # losing this race leaves the *old* entry in place beside the new one,
+        # and both deny the same token, so the failure mode is a stale record
+        # rather than an un-spent one. `deny` is also not on the anonymous path
+        # -- `claim_once` is -- so the race needs a second operator, not a
+        # second stranger.
+        if existing is not None and existing != target:
+            _drop(existing)
+        self._write(target, entry, exclusive=False, now=reference)
         return entry
 
     def is_denied(self, token: str, now: str | None = None) -> bool:
-        """True only for an entry that is present **and** unexpired.
+        """True only for an entry that is present **and** still within its window.
 
-        An entry past its own `expires_at` is dropped and reported not-denied,
-        which is what gives the TTL member a reader outside `purge`. A record
+        An entry past its **acceptance deadline** -- `expires_at` plus the
+        tolerance every reader of a receipt applies, never `expires_at` itself
+        -- is dropped and reported not-denied, which is what gives the TTL
+        member a reader outside `purge`. A record
         that cannot be read stays denied: an unreadable deny-list entry is a
         reason to refuse, never a reason to admit -- and that holds whether the
         unreadable entry is still under its own name or has been set aside by a
         sweep under the quarantine name.
+
+        **Read, decide, act -- and why this instance of that shape is bounded.**
+        Ruling 8 makes a break re-prove, immediately before the act, the fact
+        it decided on, because `exclusive_lock` unlinked whatever held a name
+        on the strength of a record it had read a poll earlier. The `_drop`
+        below is the same shape at a glance: the entry is read, judged expired,
+        and removed as a separate operation, so a rewrite could land in
+        between. It is bounded, and the bound is structural rather than a
+        hope. A store key is `token_digest(token)` and the expiry is
+        `expires_at`, a **signed member** of the receipt that digest is taken
+        over (Ruling 10(a)), so every writer of this path writes the same
+        `expires_at` -- there is no second value the rewrite could carry. The
+        worst a lost race costs is that one caller's `_drop` removes an entry
+        another caller just rewrote with the identical content, and the token
+        is expired in both readings. The residual is stated rather than fixed
+        because a compare-and-swap here would buy nothing that the digest and
+        the signature have not already bought.
         """
-        reference = require_canonical_ts(now, "now") if now else now_ts()
-        if self.quarantine_path_for(token).exists():
+        reference = self._reference(now)
+        path = self._found(token, reference)
+        if path is None:
+            return False
+        if path.name.endswith(QUARANTINE_SUFFIX):
             return True
-        path = self.path_for(token)
         try:
             entry = json.loads(path.read_text(encoding="utf-8"))
             expires = require_canonical_ts(entry["expires_at"], "expires_at")
@@ -657,23 +1018,32 @@ class FileDenyList(DenyList):
             return False
         except (OSError, ValueError, KeyError, TypeError, AidaIdError):
             return True
-        if duration_seconds(expires, reference) > 0:
+        if past_acceptance(expires, reference):
             _drop(path)
             return False
         return True
 
-    def claim_once(self, token: str, expires_at: str) -> bool:
-        entry = DeniedReceipt(
-            digest=token_digest(token),
-            expires_at=require_canonical_ts(expires_at, "expires_at"),
-        )
-        if self.quarantine_path_for(token).exists():
-            # A set-aside entry is a presentation this store already recorded
-            # and could not re-read. Letting the exclusive create win here
-            # would grant the token a second presentation, which is exactly
-            # what deleting the unreadable entry used to do.
+    def claim_once(
+        self, token: str, expires_at: str, *, now: str | None = None
+    ) -> bool:
+        reference = self._reference(now)
+        stamp, keep_until = self._retained(expires_at, now=reference)
+        entry = DeniedReceipt(digest=token_digest(token), expires_at=stamp)
+        # **The cross-bucket check is what preserves single use.** The exclusive
+        # create is atomic within one bucket; a presenter offering one token
+        # under two different `expires_at` values names two buckets, and without
+        # this the second create would succeed and a single-use token would have
+        # been spent twice. A set-aside entry counts too: it is a presentation
+        # this store already recorded and could not re-read, and letting the
+        # create win over it is exactly what deleting the unreadable entry did.
+        if self._found(token, now=reference) is not None:
             return False
-        return self._write(self.path_for(token), entry, exclusive=True)
+        return self._write(
+            bucket_path(self.root, self._record_name(token), keep_until),
+            entry,
+            exclusive=True,
+            now=reference,
+        )
 
     def purge(self, now: str | None = None) -> int:
         """The operator's full walk: every entry, no budget, and it never raises.
@@ -685,49 +1055,116 @@ class FileDenyList(DenyList):
         determined is never deleted, and one older than the grace is set aside
         instead. Two windows the size of the directory guarantee full coverage
         whatever the resume cursor was pointing at.
-        """
-        reference = require_canonical_ts(now, "now") if now else now_ts()
-        policy = SweepPolicy(budget=max(self._entry_count(), 1))
-        gone = 0
-        for _ in range(2):
-            dropped, examined = sweep_expiring_directory(
-                self.root, expiry_of=self._expiry_of, now=reference, policy=policy
-            )
-            gone += dropped
-            if examined == 0:
-                break
-        return gone
 
-    def _entry_count(self) -> int:
-        try:
-            with os.scandir(self.root) as entries:
-                return sum(1 for _ in entries)
-        except OSError:
-            return 0
+        **And it is the pass that reaches what every sweep excludes (S-07).**
+        An entry the write-path sweep could not read is renamed to
+        `<digest>.json.quarantine`; `.quarantine` is then excluded from every
+        sweep in the package, correctly, because quarantining a quarantine file
+        would rename it forever. Until `store.purge_quarantined` existed
+        nothing else reached it either, so the store could not heal itself and
+        the only recovery was a human with a shell -- R-03's own sentence about
+        the defect that produced the quarantine rule, reappearing in the
+        repair. The horizon is `DENY_HORIZON_SECONDS`: past it no receipt the
+        entry could name is still **accepted**, so removing the evidence
+        un-spends nothing. It was `MAX_RECEIPT_TTL_SECONDS`, which is the same
+        boundary this round moved everywhere else -- 600 s short of the last
+        instant a reader would have honoured the record. The count is included in the return so an operator
+        watches a store accumulating evidence rather than discovering it by
+        running out of inodes.
+        """
+        reference = self._reference(now)
+        gone = 0
+        # The whole-bucket half: unbudgeted, reads nothing, and is the same
+        # primitive the write path uses. `SweepPolicy` refuses a budget below 1,
+        # so "no budget" is spelled as a bound nothing can reach rather than as
+        # a repaired zero.
+        dropped, _examined = sweep_expiring_buckets(
+            self.root,
+            now=reference,
+            max_ttl_seconds=DENY_HORIZON_SECONDS,
+            # An operator's full walk protects nothing, and says so.
+            keep=KEEP_NOTHING,
+            policy=SweepPolicy(budget=_UNBUDGETED),
+        )
+        gone += dropped
+        # The live-bucket half, and the only place the set-aside rule still has
+        # work to do. An entry in a wholly-past bucket has expired by its own
+        # layout and went above, unread; an entry in a **live** bucket may have
+        # expired inside the current window, and that is a claim about a record
+        # -- so it is read. The rule for what may then be removed is
+        # `store.purge_live_buckets` and is not restated here: an entry whose
+        # expiry cannot be determined is never deleted, and one older than the
+        # grace is set aside rather than removed, because an unreadable deny
+        # entry is still a presented receipt and deleting it hands the presenter
+        # a second presentation. Two copies of a fail-closed rule is two places
+        # for it to stop being fail-closed, which is the defect that gave this
+        # store and the nonce store two different answers in the first place.
+        gone += purge_live_buckets(
+            self.root,
+            expiry_of=self._expiry_of,
+            now=reference,
+            max_ttl_seconds=DENY_HORIZON_SECONDS,
+            # Unlike the nonce store this one has no in-flight family to leave
+            # alone: a deny record is written once and read, never renamed
+            # mid-consumption. It states that rather than omitting the keyword.
+            skip=skip_nothing,
+        )
+        return gone + purge_quarantined(
+            self.root, older_than_seconds=DENY_HORIZON_SECONDS
+        )
 
     def _expiry_of(self, path: Path) -> str | None:
-        """The `expires_at` this entry states, read from the record itself.
+        """The instant this entry may first be forgotten, read from the record.
+
+        **It is the acceptance deadline and not the stored `expires_at`.**
+        `store.purge_live_buckets` deletes an entry once the value returned
+        here has passed, and deleting a deny-list record is the one act in this
+        package that grants a permission rather than refusing one, so the value
+        it decides on has to be the last instant a reader would still have
+        honoured the record. Returning the raw `expires_at` had an operator's
+        purge un-spend a single-use receipt with no bucket boundary involved.
 
         Every failure -- an unreadable file, JSON that is not an object, a
-        missing member, a value that is not a string -- is raised or reported
-        as "not determined", and `sweep_expiring_directory` then declines to
+        missing member, a value that is not a string, an instant that is not
+        canonical -- reports "not determined", and the caller then declines to
         delete the entry. That is the same rule `is_denied` states: an
         unreadable deny-list entry is a reason to refuse, never a reason to
         admit, and a housekeeping pass may not decide otherwise.
         """
-        expires = json.loads(path.read_text(encoding="utf-8"))["expires_at"]
-        return expires if isinstance(expires, str) else None
+        try:
+            expires = json.loads(path.read_text(encoding="utf-8"))["expires_at"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if not isinstance(expires, str):
+            return None
+        try:
+            return acceptance_deadline(expires)
+        except AidaIdError:
+            return None
 
-    def _sweep(self, keep: Path) -> None:
+    def _sweep(self, keep: Path, *, now: str) -> None:
         """Drop expired entries, once every `purge_every` writes.
+
+        **`now` is the instant of the write that triggered this pass, and it is
+        threaded in rather than fetched here.** This function read `now_ts()`
+        while `deny`, `claim_once`, `is_denied` and `purge` all decided against
+        the caller's instant -- so the one half of the store that *deletes* ran
+        on a clock the rest of the call had never seen. With the caller's `now`
+        behind this host's, the entry a write had just filed sat in a bucket
+        that was wholly past on the host's reading and the next unrelated write
+        removed it unread, un-spending a single-use token and lapsing an
+        explicit revocation. A housekeeping pass that deletes may not be the
+        only thing in a call reading a second clock; see `_reference`.
 
         A store that only shrinks when an operator remembers to call `purge`
         grows without bound on an unauthenticated path, so the sweep is on the
         write path and needs nobody's help. `verify_receipt` is one of those
-        unauthenticated paths, so the sweep is also *budgeted*: it examines at
-        most `sweep.budget` entries and resumes where the last call stopped, so
-        the marginal cost of presenting one receipt does not grow with the
-        number of receipts presented at that audience.
+        unauthenticated paths, so the cost of one presentation is `O(buckets +
+        budget)` and `O(1)` in the size of the store: the sweep lists bucket
+        names, drops budgeted entries from wholly-past buckets, and reads no
+        record at all. Under the flat layout it enumerated and sorted every
+        entry before the budget was applied, which is the shape R-04's repair
+        left behind.
 
         `keep` is the entry this write is about to record and is never swept.
         A sweep that could remove the caller's own key would race the caller's
@@ -739,16 +1176,18 @@ class FileDenyList(DenyList):
             due = self._written % self._purge_every == 0
         if not due:
             return
-        sweep_expiring_directory(
+        sweep_expiring_buckets(
             self.root,
-            expiry_of=self._expiry_of,
-            now=now_ts(),
+            now=now,
+            max_ttl_seconds=DENY_HORIZON_SECONDS,
             keep=keep,
             policy=self._sweep_policy,
         )
 
-    def _write(self, path: Path, entry: DeniedReceipt, *, exclusive: bool) -> bool:
-        self._sweep(keep=path)
+    def _write(
+        self, path: Path, entry: DeniedReceipt, *, exclusive: bool, now: str
+    ) -> bool:
+        self._sweep(keep=path, now=now)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             flags = os.O_CREAT | os.O_WRONLY | (os.O_EXCL if exclusive else os.O_TRUNC)
@@ -771,6 +1210,9 @@ __all__ = [
     "RECEIPT_PREFIX",
     "RECEIPT_SEGMENTS",
     "RECEIPT_CLAIMS",
+    "DENY_HORIZON_SECONDS",
+    "DENY_TOLERANCE_SECONDS",
+    "MAX_DENY_EXPIRY_SECONDS",
     "MAX_JSON_DEPTH",
     "MAX_RECEIPT_BYTES",
     "MAX_RECEIPT_TTL_SECONDS",
@@ -785,14 +1227,17 @@ __all__ = [
     "DenyList",
     "MemoryDenyList",
     "FileDenyList",
+    "acceptance_deadline",
     "b64u_decode_any",
     "check_claims",
     "check_depth",
     "decode_receipt",
     "default_store_root",
     "encode_receipt",
+    "past_acceptance",
     "rank_for_trust",
     "receipt_claims",
+    "require_acceptance_tolerance",
     "require_rank",
     "require_trust",
     "token_digest",

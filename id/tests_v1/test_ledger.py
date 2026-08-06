@@ -29,6 +29,7 @@ import pytest
 
 from aida_id import ain as ain_mod
 from aida_id import ledger as ledger_mod
+from aida_id import store as store_mod
 from aida_id.errors import AidaIdError
 from aida_id.keys import SigningKey
 from aida_id.ledger import (
@@ -63,7 +64,7 @@ from aida_id.ledger import (
     verify_checkpoint,
     verify_keychain,
 )
-from aida_id.tags import TAG_BINDING, TAG_DEVICE, TAG_LEDGER, Signer
+from aida_id.tags import TAG_BINDING, TAG_DEVICE, TAG_LEDGER, Signer, signing_bytes
 
 ISSUER = "https://id.example.test"
 
@@ -1290,7 +1291,10 @@ def test_an_append_with_an_earlier_timestamp_is_refused(chain: Chain, store_root
 
 
 def test_a_prebuilt_block_that_does_not_link_is_refused(chain: Chain, store_root: Path):
-    store = LedgerStore()
+    # `chain.blocks[2]` is a `login` block, so the store declares the serving
+    # mode charter section 9.5 requires for one; the subject here is the link
+    # rule, and a chain that cannot record the block cannot exercise it.
+    store = LedgerStore(serving=ledger_mod.SERVING_AUTHENTICATED)
     store.append_block(chain.blocks[0])
     with pytest.raises(ChainError):
         store.append_block(chain.blocks[2])
@@ -1395,8 +1399,23 @@ def test_the_published_key_history_verifies(published_keychain, vector):
         assert verdict.key_chain_tip == declared
 
 
+@pytest.fixture
+def published_gfpr_key(vector_set):
+    """The `gfpr_key` of the policy in force on the published chain.
+
+    Charter v1.6 §4.11 keys the guardian fingerprint under a member of the
+    withheld guardian membership object, published in `VECTORS.md` §0.4's
+    keyed-secret table and in V11's record and nowhere else. It is read through
+    the harness; no literal reaches this suite.
+    """
+    key = vector_set.keyed_secrets.get("gfpr_key")
+    if key is None:
+        pytest.skip("the vector set publishes no gfpr_key")
+    return key
+
+
 def test_the_published_chain_verifies_under_the_published_key_history(
-    published_chain, published_key_set, vector_set
+    published_chain, published_key_set, vector_set, published_gfpr_key
 ):
     guardians = {
         row["fingerprint"]: row["public_key"] for row in vector_set.key_material
@@ -1405,6 +1424,7 @@ def test_the_published_chain_verifies_under_the_published_key_history(
         published_chain,
         key_set=published_key_set,
         guardian_keys=guardians,
+        gfpr_key=published_gfpr_key,
         require_guardian_keys=True,
     )
     assert verdict.tip_index == len(published_chain) - 1
@@ -1433,12 +1453,15 @@ def test_every_published_block_reproduces_its_published_signing_bytes(vector):
 
 
 def test_every_published_block_rebuilds_its_holder_preimages(
-    published_chain, vector_set
+    published_chain, vector_set, published_gfpr_key
 ):
     keys = {row["fingerprint"]: row["public_key"] for row in vector_set.key_material}
-    holder = ledger_mod.HolderKeys(require_guardian_keys=True)
+    holder = ledger_mod.HolderKeys(
+        require_guardian_keys=True, gfpr_key=published_gfpr_key
+    )
     for public_key in keys.values():
         holder.learn(public_key)
+        holder.learn_guardian(public_key)
     holder.root_key = published_chain[0]["detail"]["root_key"]
     rebuilt = 0
     for block in published_chain:
@@ -1907,12 +1930,20 @@ class Built:
         new_root: SigningKey | None = None,
         ts: str | None = None,
         method: str = "guardian_recovery",
+        effective_at_delay: int = ledger_mod.REBIND_DELAY_SECONDS,
     ) -> SigningKey:
         """Execute `request`'s recovery, returning the new root key.
 
         Everything the block declares about the policy -- `policy_hash` and
         `threshold` -- is a parameter, because the whole of Ruling 4 is that a
         block declaring them is not evidence for them.
+
+        `effective_at_delay` is charter section 10.5.2's fixed 259 200 s and is
+        a parameter for the same reason: F5-01's whole finding is that this
+        helper wrote `quorum_at == effective_at == executed_at`, which made the
+        rule untestable and was then quoted as the reason not to land it. It
+        defaults to the conforming value, so every rebind in this suite carries
+        the delay unless a test is about not carrying it.
         """
         ts = ts or self.tick()
         new_root = new_root or SigningKey.generate()
@@ -1956,7 +1987,7 @@ class Built:
                 "bound_at": ts,
                 "requested_at": opened["requested_at"],
                 "quorum_at": ts,
-                "effective_at": ts,
+                "effective_at": _shift(ts, effective_at_delay),
                 "executed_at": ts,
             },
             ts,
@@ -2013,7 +2044,18 @@ class Built:
         actor: SigningKey,
         actor_class: str = "device",
         ts: str | None = None,
+        *,
+        fpr: str | None = None,
     ) -> dict:
+        """A veto. `fpr` is the actor's fingerprint under section 3.2's rule.
+
+        A device-class `actor_fpr` is the unkeyed `FPR(K)`, which is the
+        default; a guardian-class one is `GFPR(gfpr_key, K)` under the policy
+        in force at this block, which no builder can compute for the caller
+        because the key is the caller's. Passing the unkeyed value for a
+        guardian is a real chain a verifier has to leave in `unverified`, so
+        the parameter is how a test says which of the two it is writing.
+        """
         ts = ts or self.tick()
         statement = {
             "ain": AIN,
@@ -2030,7 +2072,7 @@ class Built:
                 "actor_class": actor_class,
                 "cancel_stmt": statement,
                 "cancel_sig": actor.sign(TAG_CANCEL, statement, signer=Signer.GUARDIAN_ROOT_KEY),
-                "actor_fpr": actor.fingerprint,
+                "actor_fpr": fpr or actor.fingerprint,
             },
             ts,
         )
@@ -2225,8 +2267,10 @@ def _signing_chain() -> Built:
             "binding_sig": new_root.sign(TAG_BINDING, new_binding, signer=Signer.ROOT_KEY),
             "bound_at": executed_at,
             "requested_at": requested_at,
+            # Section 10.5.2's fixed relation, between two members of this one
+            # block: the corpus has to be a chain that verifies.
             "quorum_at": executed_at,
-            "effective_at": executed_at,
+            "effective_at": _shift(executed_at, ledger_mod.REBIND_DELAY_SECONDS),
             "executed_at": executed_at,
         },
         executed_at,
@@ -2292,7 +2336,12 @@ def test_the_device_revoke_row_no_longer_names_the_guardian_role():
     )
     assert Signer.GUARDIAN_ROOT_KEY in tag_row(TAG_REBIND).signers
     assert Signer.GUARDIAN_ROOT_KEY in tag_row(TAG_CANCEL).signers
-    assert len(REGISTRY) == 17
+    # Charter v1.6 registers `aida-id.v1.withdrawal` as the eighteenth tag
+    # (section 3.1, section 9.13). This line is one of the "every site stating
+    # them moves in the same round" sites, and it was missed when the registry
+    # moved -- which is the defect section 0.5 exists to catch, reproduced
+    # inside our own repair.
+    assert len(REGISTRY) == 18
 
 
 # -- A-4: the `guardians` authority leaves `device_revoked` (Ruling 5) -------
@@ -2409,16 +2458,24 @@ def test_a_root_authority_revocation_without_a_revoked_by_moves_no_state():
 def test_a_device_revoked_block_names_no_guardian_preimage():
     """`_device_revoked_preimages` has no guardian fan-out left to reach.
 
-    The forged block carries `guardian_sigs` and no `revoke_sig`; the rebuild
-    returns nothing rather than minting named signatures under a role
-    `.device_revoke` no longer lists. If the fan-out came back, this is where
-    it would show, without depending on the row's whitelist to hide it.
+    The forged block carries `guardian_sigs` and no `revoke_sig`. This test is
+    one of the two that prove Ruling 5 did not regress, and its property is
+    unchanged: **no guardian preimage is ever produced from this block.**
+
+    What changed is the answer that establishes it. It used to assert
+    `reconstruct_preimages(...) == ()`; after Ruling 15(a) the call raises,
+    because the row's enum and member checks run before any builder does. The
+    assertion is converted rather than deleted or weakened -- *refused* is a
+    stronger answer than *empty*, and the fan-out returning would still show
+    here, as a set of named signatures instead of a refusal.
     """
     built, device = _one_device_chain()
     forged = built.device_revoked_by_guardians(
         device.fingerprint, [SigningKey.generate()], forged=True
     )
-    assert reconstruct_preimages(forged) == ()
+    with pytest.raises(ChainError) as excinfo:
+        reconstruct_preimages(forged)
+    assert "guardians" in excinfo.value.message
 
 
 # -- B-4: the writer refuses what its own verifier would reject -------------
@@ -2488,7 +2545,15 @@ def test_append_and_verify_chain_agree_on_one_corpus(chain: Chain, store_root: P
     genesis_rule_seen = 0
     for event in sorted(details):
         detail = details[event]
-        store = LedgerStore(store_root / f"corpus-{event}-0")
+        # The corpus compares the *writer's* refusal rule against the
+        # *verifier's*, and section 9.5's serving rule is deliberately not a
+        # chain-validity rule -- a chain carrying a `login` block is valid;
+        # serving it publicly is what is forbidden -- so the writer declares a
+        # serving mode rather than the corpus asserting a disagreement that is
+        # by design.
+        store = LedgerStore(
+            store_root / f"corpus-{event}-0", serving=ledger_mod.SERVING_AUTHENTICATED
+        )
         writer_at_0 = _refusal_rule(
             lambda: store.append(AIN, event, detail, key=chain.issuer_key, ts=T0)
         )
@@ -2509,7 +2574,9 @@ def test_append_and_verify_chain_agree_on_one_corpus(chain: Chain, store_root: P
         )
         genesis_rule_seen += _agree(writer_at_0, verifier_at_0, f"{event} at index 0")
 
-        later = LedgerStore(store_root / f"corpus-{event}-1")
+        later = LedgerStore(
+            store_root / f"corpus-{event}-1", serving=ledger_mod.SERVING_AUTHENTICATED
+        )
         later.append_block(genesis)
         writer_at_1 = _refusal_rule(
             lambda: later.append(AIN, event, detail, key=chain.issuer_key, ts=T1)
@@ -2639,15 +2706,41 @@ def test_the_policy_sequence_and_open_recoveries_reach_the_verdict():
 def test_a_dead_writers_chain_lock_does_not_block_forever(
     chain: Chain, store_root: Path
 ):
-    """A process that died holding the lock must not kill the AIN."""
+    """A process that died holding the lock must not kill the AIN.
+
+    **Converted, not weakened, for Ruling 7 (A-7).** The property is unchanged
+    and is the one that matters: a crashed writer is not a permanent denial of
+    service on one identity. What changed is the *evidence* that establishes
+    it. The record used to carry an hour-old `taken_at` and the lock was broken
+    by subtracting this process's wall clock from another process's -- the
+    subtraction that broke every live lock in a deployment on an NTP step and
+    made every lock unbreakable on a backward one.
+
+    A lock is now debris because the deciding process can itself prove the
+    holder is gone: the record names **this host** and a pid the platform
+    probe says is absent. The record still carries `taken_at`, which is now
+    what it should always have been -- evidence for an operator reading a
+    broken lock, read by nothing that decides.
+    """
     store = LedgerStore()
     path = store.chain_path(AIN)
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_name(path.name + ".lock")
+    dead = dict(store_mod.process_identity())
+    dead["pid"] = 999999
+    dead["start"] = None
+    # The record carries an ownership token because every record a real holder
+    # publishes carries one, and the break re-proves ownership against it. A
+    # tokenless record is no longer breakable -- `_unlink_if_token` refuses a
+    # proof satisfied by the absence of the thing it proves -- so a fixture
+    # without one would be testing a lock no deployment can produce.
     lock.write_text(
-        json.dumps({"pid": 999999, "taken_at": int(time.time()) - 3600}),
+        json.dumps(
+            {**dead, "token": "a-dead-writers-lock-token", "taken_at": int(time.time()) - 3600}
+        ),
         encoding="utf-8",
     )
+    assert store_mod.holder_liveness(dead) == "dead"
     block = store.append(
         AIN, "binding", _binding_detail(chain.root_key), key=chain.issuer_key, ts=T0
     )
@@ -3080,18 +3173,51 @@ def test_a_rebind_method_outside_the_vocabulary_is_refused(method):
         )
 
 
+def _method_writers() -> dict[Path, set[str]]:
+    """Every rebind `method` literal written in the package and in this suite.
+
+    Read out of the sources rather than restated, so the pin below cannot be
+    satisfied by editing its own line.
+    """
+    package = Path(ledger_mod.__file__).parent
+    suite = Path(__file__).parent
+    found: dict[Path, set[str]] = {}
+    for root in (package, suite):
+        for path in sorted(root.glob("*.py")):
+            written = set(
+                re.findall(
+                    r'"method":\s*"([^"]*)"', path.read_text(encoding="utf-8")
+                )
+            )
+            if written:
+                found[path] = written
+    return found
+
+
 def test_the_demo_chain_and_the_test_chain_agree_on_method():
     """A structural pin: the package's worked example and this suite agree.
 
     `demo.py` wrote `guardians` and this suite writes `guardian_recovery`, and
     both chains verified, so nothing in the tree could say which was
-    conforming. The value is read out of `demo.py`'s source rather than
-    restated, so the pin cannot be satisfied by editing this line.
+    conforming. The value is read out of the sources rather than restated, so
+    the pin cannot be satisfied by editing this line.
+
+    **It scans every `.py` under `aida_id/` and `tests_v1/`, not `demo.py`
+    alone.** As first written it globbed `demo.py`, passed green, and left
+    `test_end_to_end.py`'s third writer erroring out twenty-nine tests: a pin
+    that covers one of three writers is decoration, which is the sentence this
+    project already applies to `TagRow.signers` and to a wall-clock ratio.
     """
-    source = Path(ledger_mod.__file__).with_name("demo.py").read_text(encoding="utf-8")
-    written = set(re.findall(r'"method":\s*"([^"]*)"', source))
-    assert written, "demo.py writes no rebind method"
-    assert written == set(EVENTS["rebind"].enums["method"])
+    writers = _method_writers()
+    assert writers, "nothing in the tree writes a rebind method"
+    allowed = set(EVENTS["rebind"].enums["method"])
+    offenders = {
+        path.name: sorted(values - allowed)
+        for path, values in writers.items()
+        if values - allowed
+    }
+    assert offenders == {}
+    assert set().union(*writers.values()) == allowed
 
 
 # -- B-11: `granted_by` accepts a value charter section 8.5 forbids ---------
@@ -3165,3 +3291,1168 @@ def test_reconstruct_preimages_still_answers_nothing_for_an_advisory_block():
     built.device_added(device, dh)
     advisory = built.advisory_revoked(device.fingerprint)
     assert reconstruct_preimages(advisory) == ()
+
+
+# --------------------------------------------------------------------------
+# B-5 (Ruling 11): the third site of the unverifiable-quorum class
+#
+# `_state_rebind_cancelled`'s `guardian` branch returned before every check
+# the `device` branch runs, so ONE self-minted keypair cancelled a recovery --
+# on a chain that had published no guardian policy at all. The checkable half
+# is the policy-in-force rule Rulings 3 and 4 established and the other two
+# sites already enforce; the unclosable half (whether the entry came from the
+# committed set) is charter section 10 P6d part 4 and stays in
+# `PENDING-FIXES.md`.
+# --------------------------------------------------------------------------
+
+_POLICY_IN_FORCE_RULE = (
+    "a guardian quorum is measured against the policy the chain published"
+)
+_ONE_RECOVERY_RULE = "a recovery_id is opened once and resolved once"
+_POLICY_MONOTONIC_RULE = "policy_seq only ever increases"
+_MONTH = 30 * 24 * 3600
+
+
+def _stalled_recovery(
+    *, policy_effective_in: int | None = None, threshold: int = 3, n: int = 5
+) -> tuple[Built, SigningKey, str]:
+    """binding, one device, an OPTIONAL policy, and one open recovery.
+
+    `policy_effective_in` is seconds after the policy block's own `ts`; `None`
+    publishes no policy at all, which is the chain the reviewer measured a
+    self-minted guardian veto being ACCEPTED on.
+    """
+    built = Built()
+    built.binding()
+    device, dh = _device(1)
+    built.device_added(device, dh)
+    if policy_effective_in is not None:
+        at = built.tick()
+        built.guardian_policy(
+            1,
+            at,
+            threshold=threshold,
+            n=n,
+            effective_at=_shift(at, policy_effective_in),
+        )
+    built.rebind_requested("recovery-veto")
+    return built, device, "recovery-veto"
+
+
+def test_a_guardian_veto_needs_a_policy_in_force():
+    """The reviewer's chain: a genuine threshold-3-of-5 policy, not yet
+    effective, and a guardian veto whose `ts` precedes its `effective_at`.
+
+    One self-minted keypair, one veto, ACCEPTED before this ruling -- against
+    a policy the chain published and had not yet brought into force, so the
+    approval was asserted by a set that provably did not yet exist.
+    """
+    built, _device_key, recovery_id = _stalled_recovery(policy_effective_in=_MONTH)
+    built.rebind_cancelled(recovery_id, SigningKey.generate(), "guardian")
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.rule == _POLICY_IN_FORCE_RULE
+
+
+def test_a_guardian_veto_on_a_chain_with_no_policy_is_refused():
+    """N1's own argument, unanswered on this branch until now: a
+    guardians-authority act on a chain with no published guardian set asserts
+    approval by a set that provably does not exist.
+    """
+    built, _device_key, recovery_id = _stalled_recovery(policy_effective_in=None)
+    built.rebind_cancelled(recovery_id, SigningKey.generate(), "guardian")
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.rule == _POLICY_IN_FORCE_RULE
+
+
+def test_a_fabricated_veto_does_not_silence_unresolved_recoveries():
+    """The consequence, asserted directly.
+
+    `unresolved_recoveries` is documented as *the whole of what a third party
+    reading the chain can see about a stalled recovery*, and charter section
+    12.3 R13 leans on it. A fabricated guardian veto made a stalled recovery
+    read as resolved, so the function returned `()` -- the compensating control
+    surviving as prose while the machine-readable predicate the charter defines
+    for it did not.
+    """
+    built, _device_key, recovery_id = _stalled_recovery(policy_effective_in=None)
+    lawful = list(built.blocks)
+    much_later = _shift(built.clock, _MONTH)
+    built.rebind_cancelled(recovery_id, SigningKey.generate(), "guardian")
+
+    # This is exactly what the fabricated veto buys, and it is why the refusal
+    # below is the control: the predicate reads the chain, and a chain nobody
+    # will accept cannot silence it.
+    assert unresolved_recoveries(built.blocks, now=much_later) == ()
+    with pytest.raises(ChainError):
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+
+    verify_chain(lawful, key_set=built.key_set, subject=AIN)
+    assert unresolved_recoveries(lawful, now=much_later) == (recovery_id,)
+
+
+def test_a_guardian_veto_against_a_policy_in_force_still_cancels():
+    """The guard against over-correcting into "a guardian can never veto".
+
+    Charter section 10 gives a guardian the veto and an implementation may not
+    delete an authority the charter grants. The signature still lands in
+    `ChainVerdict.unverified`, because v1 publishes no guardian public keys and
+    this ruling does not pretend otherwise.
+    """
+    built, _device_key, recovery_id = _stalled_recovery(policy_effective_in=0)
+    built.rebind_cancelled(recovery_id, SigningKey.generate(), "guardian")
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.open_recoveries == ()
+    assert any("cancel_sig" in member for member in verdict.unverified)
+
+
+# --------------------------------------------------------------------------
+# B-6 (Ruling 14): `guardian_policy.recovery_id` governs nothing
+#
+# The member is REQUIRED, is stored on `GuardianPolicy`, and was read by
+# nothing: `state.open_recoveries` was populated by `_state_rebind_requested`
+# alone, so BOTH forms of the veto charter v1.2 amended the schema to make
+# constructible were refused with *"never opened by a rebind_requested
+# block"*. A vetoed policy came into force anyway.
+# --------------------------------------------------------------------------
+
+
+def _pending_policy(
+    *, incumbent: bool, seq: int = 1, pending_in: int = _MONTH
+) -> tuple[Built, SigningKey, dict, str]:
+    """binding, one device, an OPTIONAL policy in force, and one PENDING policy.
+
+    `incumbent` publishes a policy that is already effective, which is what a
+    *guardian* veto needs: charter section 10.3.2 gives the veto to "any
+    existing guardian", and on a chain publishing its first policy there is no
+    existing guardian set for a veto to come from.
+    """
+    built = Built()
+    built.binding()
+    device, dh = _device(1)
+    built.device_added(device, dh)
+    published = seq
+    if incumbent:
+        built.guardian_policy(seq, threshold=1, n=1)
+        published = seq + 1
+    at = built.tick()
+    pending = built.guardian_policy(
+        published,
+        at,
+        threshold=5,
+        n=5,
+        effective_at=_shift(at, pending_in),
+    )
+    return built, device, pending, pending["detail"]["recovery_id"]
+
+
+def test_a_device_may_veto_a_pending_guardian_policy():
+    """Charter section 10.3.2's one bullet against "steal the phrase, quietly
+    swap in your own guardians" -- which had no conforming artifact behind it.
+
+    The veto verifies, and the vetoed policy never comes into force: the chain
+    is walked past the pending policy's own `effective_at` and the policy in
+    force at the tip is still the incumbent.
+    """
+    built, device, pending, recovery_id = _pending_policy(incumbent=True)
+    built.rebind_cancelled(recovery_id, device, "device")
+    built.trust_event(ts=_shift(pending["detail"]["effective_at"], 3600))
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.guardian_policy is not None
+    assert verdict.guardian_policy.policy_seq == 1
+    assert verdict.policy_seq == 2
+    assert verdict.open_recoveries == ()
+
+
+def test_a_guardian_may_veto_a_pending_guardian_policy():
+    """Section 10.3.2 gives the veto to an existing guardian as well."""
+    built, _device_key, pending, recovery_id = _pending_policy(incumbent=True)
+    built.rebind_cancelled(recovery_id, SigningKey.generate(), "guardian")
+    built.trust_event(ts=_shift(pending["detail"]["effective_at"], 3600))
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.guardian_policy is not None
+    assert verdict.guardian_policy.policy_seq == 1
+    assert any("cancel_sig" in member for member in verdict.unverified)
+
+
+def test_a_pending_policy_nobody_vetoes_still_comes_into_force():
+    """The guard against the ruling swallowing the ordinary case."""
+    built, _device_key, pending, _recovery_id = _pending_policy(incumbent=True)
+    built.trust_event(ts=_shift(pending["detail"]["effective_at"], 3600))
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.guardian_policy is not None
+    assert verdict.guardian_policy.policy_seq == 2
+
+
+def test_a_veto_of_an_already_effective_policy_is_refused():
+    """A veto lands only while the policy is pending.
+
+    An already-effective policy is not a pending publication, and section
+    10.3.2's mechanism is for a pending one. Letting it land would give any one
+    device a retroactive cancel of a policy the chain has been operating under.
+    """
+    built = Built()
+    built.binding()
+    device, dh = _device(1)
+    built.device_added(device, dh)
+    policy = built.guardian_policy(1, threshold=1, n=1)
+    built.rebind_cancelled(policy["detail"]["recovery_id"], device, "device")
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert "effective" in excinfo.value.message
+
+
+def test_a_rebind_may_not_close_a_policy_opener():
+    """A `rebind` naming a policy's `recovery_id` would close a policy opener
+    and rotate the root key on the strength of it."""
+    built = Built()
+    built.binding()
+    device, dh = _device(1)
+    built.device_added(device, dh)
+    policy = built.guardian_policy(1, threshold=1, n=1)
+    request = built.rebind_requested("recovery-real")
+    built.rebind(
+        policy["detail"]["recovery_id"],
+        [SigningKey.generate()],
+        request=request,
+        policy_hash=policy["detail"]["policy_hash"],
+        threshold=1,
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.rule == _ONE_RECOVERY_RULE
+    assert "policy opener" in excinfo.value.message
+
+
+def test_a_cancelled_policy_does_not_release_its_policy_seq():
+    """The phrase-thief race: `policy_seq` does not roll back on a cancel.
+
+    A cancelled policy still consumed its sequence number and the holder
+    republishes higher. A rollback would let the thief re-take the number the
+    veto just spent, which is the race charter section 10 says supersession
+    loses.
+    """
+    built, device, pending, recovery_id = _pending_policy(incumbent=False)
+    built.rebind_cancelled(recovery_id, device, "device")
+    seq = pending["detail"]["policy_seq"]
+
+    rolled_back = Built()
+    rolled_back.issuer_key = built.issuer_key
+    rolled_back.root_key = built.root_key
+    rolled_back.blocks = list(built.blocks)
+    rolled_back.clock = built.clock
+    rolled_back.guardian_policy(seq, threshold=1, n=1)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(rolled_back.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.rule == _POLICY_MONOTONIC_RULE
+
+    built.guardian_policy(seq + 1, threshold=1, n=1)
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.policy_seq == seq + 1
+    assert verdict.guardian_policy is not None
+    assert verdict.guardian_policy.policy_seq == seq + 1
+
+
+def test_the_two_recovery_id_namespaces_cannot_collide():
+    """`_state_rebind_requested`'s duplicate-id refusal covers both openers.
+
+    A `rebind_requested` re-using a published policy's `recovery_id` would
+    otherwise put two openers under one name and let one closer resolve the
+    wrong one.
+    """
+    built = Built()
+    built.binding()
+    device, dh = _device(1)
+    built.device_added(device, dh)
+    policy = built.guardian_policy(1, threshold=1, n=1)
+    built.rebind_requested(policy["detail"]["recovery_id"])
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.rule == _ONE_RECOVERY_RULE
+
+
+def test_a_policy_opener_never_appears_in_unresolved_recoveries():
+    """`unresolved_recoveries` continues to read `rebind_requested` alone.
+
+    A published policy is not a stalled recovery, and reporting one as matured
+    would train an operator to ignore the one signal charter section 12.3 R13
+    says a third party has.
+    """
+    built = Built()
+    built.binding()
+    device, dh = _device(1)
+    built.device_added(device, dh)
+    built.guardian_policy(1, threshold=1, n=1)
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.open_recoveries == ()
+    assert unresolved_recoveries(built.blocks, now=_shift(built.clock, _MONTH)) == ()
+
+
+# --------------------------------------------------------------------------
+# B-9 (Ruling 13 item 2): the keyed guardian fingerprint
+#
+# Charter v1.6 section 4.11. Section 4.11's fingerprint was an unsalted,
+# unkeyed SHA-256 and section 9.4 publishes every identity's `root_key` in the
+# clear in its own genesis block, so `FPR(root_key)` over an issuer's chains
+# was one table and every guardian fingerprint resolved to an AIN by lookup.
+# Exactly two members move to the keyed construction:
+# `rebind.detail.guardian_sigs[].fpr` and a guardian-class
+# `rebind_cancelled.detail.actor_fpr`.
+# --------------------------------------------------------------------------
+
+
+def _published_fingerprints(blocks) -> tuple[set[str], set[str]]:
+    """(keyed, unkeyed) fingerprints named by a chain, read out of the blocks.
+
+    The split is charter section 3.2's, applied member by member rather than
+    restated: `aida-id.v1.gfpr` takes `guardian_sigs[].fpr` and a
+    guardian-class `actor_fpr`; `aida-id.v1.fpr` keeps `issuer_key_id`,
+    `device_id`, `revoked_by`, `old_root_fpr` and a device-class `actor_fpr`.
+    """
+    keyed: set[str] = set()
+    unkeyed: set[str] = set()
+    for block in blocks:
+        detail = block["detail"]
+        unkeyed.add(block["issuer_key_id"])
+        if block["event"] == "device_added":
+            unkeyed.add(detail["device_id"])
+        elif block["event"] == "device_revoked" and "revoked_by" in detail:
+            unkeyed.add(detail["revoked_by"])
+        elif block["event"] == "rebind":
+            unkeyed.add(detail["old_root_fpr"])
+            keyed.update(entry["fpr"] for entry in detail["guardian_sigs"])
+        elif block["event"] == "rebind_cancelled":
+            target = keyed if detail["actor_class"] == "guardian" else unkeyed
+            target.add(detail["actor_fpr"])
+    return keyed, unkeyed
+
+
+def test_a_guardian_fingerprint_is_not_reproducible_from_a_published_root_key(
+    published_chain, vector_set, published_gfpr_key
+):
+    """The paper's assertion [A17], run as a library test.
+
+    It builds the dictionary the attack uses -- `FPR(K)` over every public key
+    the vector set publishes, which is the same table an observer builds by
+    fetching an issuer's chains -- and shows that it resolves **none** of the
+    on-chain guardian fingerprints. The second half is what stops that being a
+    property of a dictionary that resolves nothing: the same table still
+    resolves the fingerprints that are *supposed* to resolve.
+    """
+    from aida_id.keys import fingerprint as unkeyed_fingerprint
+    from aida_id.keys import guardian_fingerprint
+
+    published = [row["public_key"] for row in vector_set.key_material]
+    dictionary = {unkeyed_fingerprint(key) for key in published}
+    keyed_index = {guardian_fingerprint(published_gfpr_key, key) for key in published}
+
+    keyed, unkeyed = _published_fingerprints(published_chain)
+    assert keyed, "the published chain names no guardian fingerprint"
+
+    # The attack, run for real.
+    assert keyed & dictionary == set()
+    # ... and the same table is not simply useless.
+    assert unkeyed <= dictionary
+    # ... while the party holding the withheld membership object still resolves
+    # every guardian entry, which is the property the construction keeps.
+    assert keyed <= keyed_index
+
+
+def test_a_missing_gfpr_key_does_not_fall_back_to_the_unkeyed_fingerprint(
+    published_chain, published_key_set, vector_set
+):
+    """The absence of the key is not a downgrade to the unkeyed construction.
+
+    That fallback would rebuild the dictionary attack charter v1.6 exists to
+    close, on every chain, for every guardian, silently -- and it would do it
+    while the suite stayed green, because the signature would verify. Without a
+    `gfpr_key` a guardian fingerprint resolves to nothing and the signature
+    lands in `unverified`, which is exactly what a third party has always seen.
+    """
+    guardians = {
+        row["fingerprint"]: row["public_key"] for row in vector_set.key_material
+    }
+    verdict = verify_chain(
+        published_chain, key_set=published_key_set, guardian_keys=guardians
+    )
+    assert verdict.unverified
+    assert all("guardian_sigs" in member for member in verdict.unverified)
+
+    # A caller that demands resolution gets a refusal, never a silent unkeyed
+    # resolve: fail closed by outcome, not by exception.
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(
+            published_chain,
+            key_set=published_key_set,
+            guardian_keys=guardians,
+            require_guardian_keys=True,
+        )
+    assert "does not resolve" in excinfo.value.message
+
+    # And the primitive itself refuses rather than computing an unkeyed value.
+    with pytest.raises(ChainError):
+        ledger_mod.HolderKeys().learn_guardian(next(iter(guardians.values())))
+
+
+def test_the_unkeyed_index_never_answers_a_guardian_lookup():
+    """The two indexes are separate maps, and `resolve` picks by role.
+
+    A single map with two writers would let a guardian entry be found by an
+    unkeyed lookup, which is the fallback the ruling refuses by name. This pins
+    the separation directly rather than through a chain that happens to
+    exercise it.
+    """
+    from aida_id.keys import fingerprint as unkeyed_fingerprint
+    from aida_id.keys import guardian_fingerprint
+
+    guardian = SigningKey.generate()
+    gfpr_key = bytes(range(32))
+    holder = ledger_mod.HolderKeys(gfpr_key=gfpr_key)
+    holder.learn(guardian.public_key)
+
+    unkeyed = unkeyed_fingerprint(guardian.public_key)
+    keyed = guardian_fingerprint(gfpr_key, guardian.public_key)
+    assert unkeyed != keyed
+
+    def named(key_id: str, role: str) -> ledger_mod.NamedSignature:
+        return ledger_mod.NamedSignature(
+            member="guardian_sigs[0]",
+            tag=TAG_REBIND,
+            obj={},
+            signature="",
+            role=role,
+            key_id=key_id,
+            signers=(Signer.GUARDIAN_ROOT_KEY,),
+        )
+
+    assert holder.resolve(named(unkeyed, "guardian")) is None
+    assert holder.learn_guardian(guardian.public_key) == keyed
+    assert holder.resolve(named(keyed, "guardian")) == guardian.public_key
+    assert holder.resolve(named(unkeyed, "guardian")) is None
+
+
+# --------------------------------------------------------------------------
+# B-8: charter v1.6 section 9.13's withdrawal notice, and its pin rule
+#
+# Sections 9.9 and 9.10 exist so that a chain which suddenly gets shorter or
+# vanishes looks like an attack, and erasing a chain makes it suddenly get
+# shorter or vanish. A verifier built on this library read a lawful erasure as
+# issuer misbehaviour and fired a fork alarm -- precisely the defect section
+# 9.13 was added to fix -- and `grep -rn "withdraw" aida_id/` returned one
+# unrelated test fetcher. A normative MUST with no code behind it is the one
+# category section 0.5 exists to catch.
+# --------------------------------------------------------------------------
+
+from aida_id.ledger import (  # noqa: E402
+    WITHDRAWAL_MEMBERS,
+    PinStore,
+    WithdrawalNotice,
+    is_withdrawal,
+    sign_withdrawal,
+    verify_withdrawal,
+    withdrawal_statement,
+)
+from aida_id.tags import TAG_WITHDRAWAL  # noqa: E402
+
+
+def _withdrawal_ain() -> str:
+    """An AIN for a withdrawal, minted here rather than taken from a vector.
+
+    A withdrawn AIN whose chain is still served is the exact non-conformance
+    section 9.13 forbids, so the notices built in this suite name an AIN no
+    chain here ever carries.
+    """
+    return _ain("W1THDRAWN0AN")
+
+
+def _notice(built: Built, ain: str, withdrawn_at: str | None = None) -> dict:
+    withdrawn_at = withdrawn_at or _shift(built.clock, 3600)
+    statement = withdrawal_statement(
+        ain=ain,
+        issuer=ISSUER,
+        issuer_key_id=built.issuer_key.fingerprint,
+        withdrawn_at=withdrawn_at,
+    )
+    return {**statement, "sig": sign_withdrawal(built.issuer_key, statement)}
+
+
+def test_a_withdrawal_notice_verifies_under_the_published_vector(vector):
+    """V27, read through the harness. No literal reaches this test."""
+    published = vector("V27")
+    document = published.object
+    if document is None:
+        pytest.skip("V27 publishes no object")
+    assert published.get("tag") == TAG_WITHDRAWAL
+    assert is_withdrawal(document)
+
+    verifying_key = published.verifying_key
+    key = IssuerKey(
+        key_id=document["issuer_key_id"],
+        public_key=verifying_key,
+        not_before=None,
+    )
+    # Evaluated at the vector's own instant. `now` defaults to this reader's
+    # wall clock so the future-dating refusal runs on every call, and V27 is
+    # generated on the paper's clock rather than on this machine's -- so a test
+    # that did not say when it was reading would be asserting a property of the
+    # day it ran on. Same idiom as V22's `now=statement["proved_at"]`.
+    notice = verify_withdrawal(
+        document, key_set=KeySet([key]), now=document["withdrawn_at"]
+    )
+    assert notice.ain == document["ain"]
+    assert notice.withdrawn_at == document["withdrawn_at"]
+
+    body = {name: document[name] for name in WITHDRAWAL_MEMBERS}
+    assert signing_bytes(TAG_WITHDRAWAL, body) == published.signing_bytes
+
+
+def test_the_withdrawal_notice_names_no_chain_derived_member():
+    """Section 9.13: no `tip_hash`, no `index`, no block hash.
+
+    A block hash is an unsalted commitment to the very data being erased, so a
+    notice preserving one would preserve a confirmable commitment to it. This
+    is a pin against adding one for convenience.
+    """
+    assert set(WITHDRAWAL_MEMBERS) == {
+        "ain",
+        "issuer",
+        "issuer_key_id",
+        "withdrawn_at",
+    }
+    assert not {"tip_hash", "index", "hash", "prev_hash"} & set(WITHDRAWAL_MEMBERS)
+
+
+def test_a_withdrawal_notice_is_not_a_checkpoint():
+    """Told apart by member set in both directions, and neither is rejected.
+
+    The notice is published at the checkpoint path *in place of* the
+    checkpoint, so a reader has to decide from the object alone. Section 2's
+    closure rule makes it decidable: the two share only `ain` and
+    `issuer_key_id`.
+    """
+    built = Built()
+    built.binding()
+    ain = _withdrawal_ain()
+    notice = _notice(built, ain)
+    checkpoint = checkpoint_for(
+        built.blocks, key=built.issuer_key, issuer_key_id=built.issuer_key.fingerprint,
+        issuer=ISSUER,
+    )
+
+    assert is_withdrawal(notice)
+    assert not is_withdrawal(checkpoint)
+
+    with pytest.raises(ChainError):
+        verify_withdrawal(checkpoint, key_set=built.key_set)
+    with pytest.raises(ChainError):
+        verify_checkpoint(notice, key_set=built.key_set)
+
+    neither = {"ain": ain, "issuer_key_id": built.issuer_key.fingerprint, "sig": "x"}
+    with pytest.raises(ChainError):
+        verify_withdrawal(neither, key_set=built.key_set)
+    with pytest.raises(ChainError):
+        verify_checkpoint(neither, key_set=built.key_set)
+
+
+def test_a_withdrawal_signed_by_a_revoked_issuer_key_is_refused():
+    """Section 9.3's status rule: a revoked key verifies nothing, ever.
+
+    The notice instructs a verifier to *forget*, so a forged one would drop a
+    pin and let an issuer equivocate unwatched. It meets a checkpoint's
+    standard for exactly that reason.
+    """
+    built = Built()
+    built.binding()
+    document = _notice(built, _withdrawal_ain())
+    revoked = KeySet(
+        [
+            IssuerKey(
+                key_id=built.issuer_key.fingerprint,
+                public_key=built.issuer_key.public_key,
+                not_before=KEY_START,
+                status="revoked",
+                revoked_at=BASE_TS,
+            )
+        ]
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_withdrawal(document, key_set=revoked)
+    assert "revoked" in excinfo.value.message
+
+
+def test_a_withdrawal_outside_the_signing_key_window_is_refused():
+    """Section 8.2.1.1's window rule, with the same +/-5 min skew."""
+    built = Built()
+    built.binding()
+    document = _notice(built, _withdrawal_ain())
+    narrowed = KeySet(
+        [
+            IssuerKey(
+                key_id=built.issuer_key.fingerprint,
+                public_key=built.issuer_key.public_key,
+                not_before=_shift(document["withdrawn_at"], 24 * 3600),
+            )
+        ]
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_withdrawal(document, key_set=narrowed)
+    assert "window" in excinfo.value.rule
+
+
+def test_a_tampered_withdrawal_does_not_verify():
+    built = Built()
+    built.binding()
+    document = _notice(built, _withdrawal_ain())
+    forged = dict(document, withdrawn_at=_shift(document["withdrawn_at"], 60))
+    with pytest.raises(ChainError) as excinfo:
+        verify_withdrawal(forged, key_set=built.key_set)
+    assert "does not verify" in excinfo.value.message
+
+
+def test_a_withdrawn_ain_does_not_read_as_a_fork(store_root: Path):
+    """The defect, closed: pin a checkpoint, present a notice, present nothing.
+
+    Before this, the verifier held a pin, saw the chain vanish, and returned
+    ALARM_ROLLBACK -- a "transferable proof of issuer misbehaviour" against an
+    issuer that honoured an erasure request.
+    """
+    built = Built()
+    built.binding()
+    device, dh = _device(1)
+    built.device_added(device, dh)
+    checkpoint = checkpoint_for(
+        built.blocks, key=built.issuer_key,
+        issuer_key_id=built.issuer_key.fingerprint, issuer=ISSUER,
+    )
+    pins = PinStore()
+    pin = pins.put(Pin.from_checkpoint(checkpoint, issuer=ISSUER))
+    assert pins.get(ISSUER, AIN) == pin
+
+    # Without the notice this is exactly the false alarm section 9.13 names.
+    alarm = pins.observe(ISSUER, AIN, blocks=built.blocks[:1])
+    assert alarm is not None and alarm.verdict is Consistency.ALARM_ROLLBACK
+
+    document = _notice(built, AIN)
+    notice = verify_withdrawal(document, key_set=built.key_set, subject=AIN)
+    pins.withdraw(ISSUER, AIN, notice)
+
+    assert pins.is_withdrawn(ISSUER, AIN)
+    assert pins.get(ISSUER, AIN) is None
+    assert pins.observe(ISSUER, AIN) is None
+    assert pins.withdrawal(ISSUER, AIN) == notice
+
+
+def test_a_later_chain_for_a_withdrawn_ain_is_an_alarm(store_root: Path):
+    """Retired, not released.
+
+    Without this a withdrawn AIN could be handed to somebody else and an old
+    history misattributed to them -- and re-pinning on the new chain would make
+    the verifier a witness for it.
+    """
+    built = Built()
+    built.binding()
+    pins = PinStore()
+    document = _notice(built, AIN)
+    pins.withdraw(
+        ISSUER, AIN, verify_withdrawal(document, key_set=built.key_set, subject=AIN)
+    )
+
+    with pytest.raises(ChainError) as excinfo:
+        pins.observe(ISSUER, AIN, blocks=built.blocks)
+    assert excinfo.value.rule == "a withdrawn AIN is retired, not released"
+
+    checkpoint = checkpoint_for(
+        built.blocks, key=built.issuer_key,
+        issuer_key_id=built.issuer_key.fingerprint, issuer=ISSUER,
+    )
+    with pytest.raises(ChainError):
+        pins.observe(ISSUER, AIN, checkpoint=checkpoint)
+    with pytest.raises(ChainError):
+        pins.put(Pin.from_checkpoint(checkpoint, issuer=ISSUER))
+
+
+def test_a_withdrawal_for_another_pair_is_not_honoured(store_root: Path):
+    """A notice a verifier cannot attribute is not evidence."""
+    built = Built()
+    built.binding()
+    pins = PinStore()
+    notice = verify_withdrawal(
+        _notice(built, _withdrawal_ain()), key_set=built.key_set
+    )
+    with pytest.raises(ChainError):
+        pins.withdraw(ISSUER, AIN, notice)
+    assert not pins.is_withdrawn(ISSUER, AIN)
+
+
+def test_a_withdrawal_is_final_and_its_record_is_not_rewritten(store_root: Path):
+    """No un-withdrawal, and a second notice does not move `withdrawn_at`.
+
+    An issuer willing to publish a bogus withdrawal is willing to withhold its
+    reversal, so a reversal buys no detection -- and a second notice silently
+    overwriting the first would let the issuer move the instant it names.
+    """
+    built = Built()
+    built.binding()
+    pins = PinStore()
+    first = verify_withdrawal(_notice(built, AIN), key_set=built.key_set, subject=AIN)
+    pins.withdraw(ISSUER, AIN, first)
+    later = verify_withdrawal(
+        _notice(built, AIN, withdrawn_at=_shift(built.clock, 7200)),
+        key_set=built.key_set,
+        subject=AIN,
+    )
+    assert later.withdrawn_at != first.withdrawn_at
+    pins.withdraw(ISSUER, AIN, later)
+    assert pins.withdrawal(ISSUER, AIN) == first
+    assert not hasattr(PinStore, "unwithdraw")
+
+
+def test_the_withdrawal_adds_no_twelfth_ledger_event():
+    """Section 9.13: a withdrawal is not a tombstone block.
+
+    Appending a twelfth event erases nothing and adds a permanent public record
+    that this person asked to be forgotten, which is worse than doing nothing.
+    """
+    assert len(EVENTS) == 11
+    assert "withdrawal" not in EVENTS
+    assert not any("withdraw" in event for event in EVENTS)
+
+
+# --------------------------------------------------------------------------
+# charter v1.6 section 9.5: `login` blocks and a chain's serving mode
+# --------------------------------------------------------------------------
+
+
+def _login_detail(chain: Chain) -> dict:
+    return {
+        "audience": "https://members.example.test",
+        "device_id": chain.device_id,
+    }
+
+
+def test_the_login_row_carries_the_prohibition_and_not_the_recommendation():
+    """Charter v1.6 raised section 9.5's `login` rule from SHOULD NOT to MUST NOT.
+
+    The row's `note` is what a reader of the vocabulary learns the rule from,
+    so a superseded sentence there teaches the superseded rule. Pinning the
+    words rather than the presence, because "a note is a claim" is the whole
+    reason this row was wrong for a round: nothing read it.
+    """
+    note = EVENTS["login"].note
+    assert "MUST NOT" in note
+    assert "unauthenticated readers" in note
+    assert "SHOULD NOT" not in note
+
+
+def test_the_serving_declaration_is_a_closed_vocabulary(store_root: Path):
+    """Two values, and nothing else -- including nothing that reads as one."""
+    assert ledger_mod.SERVING_MODES == frozenset({"public", "authenticated"})
+    for bad in ("private", "PUBLIC", "", True, 1, ("authenticated",)):
+        with pytest.raises(AidaIdError):
+            LedgerStore(serving=bad)
+
+
+def test_a_login_block_is_refused_on_a_chain_whose_serving_mode_is_undeclared(
+    chain: Chain, store_root: Path
+):
+    """Absence fails closed. Charter section 9.5 forbids a `login` block on a
+    chain served to unauthenticated readers, and a store that has not said
+    which kind of chain it keeps cannot say it is not that kind.
+
+    This is the class the round was told to sweep: a check whose input is
+    missing must refuse, never quietly not run. The other ten events are
+    untouched, because the prohibition is about this one event.
+    """
+    store = LedgerStore()
+    store.append(AIN, "binding", _binding_detail(chain.root_key), key=chain.issuer_key, ts=T0)
+    with pytest.raises(AidaIdError) as caught:
+        store.append(AIN, "login", _login_detail(chain), key=chain.issuer_key, ts=T1)
+    assert "serving" in caught.value.message
+    assert len(store.read(AIN)) == 1
+
+
+def test_a_login_block_is_refused_on_a_publicly_served_chain(
+    chain: Chain, store_root: Path
+):
+    """The prohibition itself: a declared-public chain records no logins."""
+    store = LedgerStore(serving="public")
+    store.append(AIN, "binding", _binding_detail(chain.root_key), key=chain.issuer_key, ts=T0)
+    with pytest.raises(AidaIdError) as caught:
+        store.append(AIN, "login", _login_detail(chain), key=chain.issuer_key, ts=T1)
+    assert "unauthenticated readers" in caught.value.message
+    assert len(store.read(AIN)) == 1
+
+
+def test_a_login_block_is_recorded_on_a_chain_that_is_not_publicly_served(
+    chain: Chain, store_root: Path
+):
+    """The guard against over-correcting. The event survives; section 9.5 says
+    so in terms, and the published example chain carries one at index 3 and
+    answers with a declaration rather than an exemption."""
+    store = LedgerStore(serving="authenticated")
+    store.append(AIN, "binding", _binding_detail(chain.root_key), key=chain.issuer_key, ts=T0)
+    store.append(
+        AIN,
+        "device_added",
+        _device_detail(chain.root_key, chain.device_key, chain.dh_key),
+        key=chain.issuer_key,
+        ts=T1,
+    )
+    block = store.append(AIN, "login", _login_detail(chain), key=chain.issuer_key, ts=T2)
+    assert block["event"] == "login"
+    assert store.verify(AIN, key_set=chain.key_set).tip_index == 2
+
+
+def test_a_prebuilt_login_block_obeys_the_same_prohibition(
+    chain: Chain, store_root: Path
+):
+    """`append_block` is the other writer, and a rule one writer enforces is
+    a rule the other can walk around."""
+    undeclared = LedgerStore(store_root / "undeclared")
+    undeclared.append_block(chain.blocks[0])
+    undeclared.append_block(chain.blocks[1])
+    with pytest.raises(AidaIdError):
+        undeclared.append_block(chain.blocks[2])
+
+    declared = LedgerStore(store_root / "declared", serving="authenticated")
+    declared.append_block(chain.blocks[0])
+    declared.append_block(chain.blocks[1])
+    assert declared.append_block(chain.blocks[2])["event"] == "login"
+
+
+def test_a_publisher_can_check_a_whole_chain_before_serving_it(chain: Chain):
+    """The rule is about serving, so a mirror that did not write the chain has
+    to be able to ask the question too -- and the serving mode is a positional
+    argument, so there is no way to ask it and skip the check."""
+    with pytest.raises(AidaIdError) as caught:
+        ledger_mod.refuse_public_login_blocks(chain.blocks, "public")
+    assert "block 2" in caught.value.message
+    assert ledger_mod.refuse_public_login_blocks(chain.blocks, "authenticated") is None
+    with pytest.raises(TypeError):
+        ledger_mod.refuse_public_login_blocks(chain.blocks)
+
+
+# --------------------------------------------------------------------------
+# F5-01: section 10.5.2's `effective_at = quorum_at + 259 200 s`
+# --------------------------------------------------------------------------
+
+
+def _matured_rebind(**overrides) -> tuple[Built, dict]:
+    """A conforming guarded chain with one executed `rebind`, and its block."""
+    built, _device, policy = _guarded_chain(threshold=2, n=3)
+    request = built.rebind_requested("recovery-delay")
+    built.rebind(
+        "recovery-delay",
+        [SigningKey.generate() for _ in range(2)],
+        request=request,
+        policy_hash=policy["detail"]["policy_hash"],
+        threshold=2,
+        **overrides,
+    )
+    return built, built.blocks[-1]
+
+
+def test_a_rebind_whose_effective_at_is_not_its_quorum_plus_the_delay_is_refused():
+    """F5-01. The one piece of section 10.5.2's delay a third party can check.
+
+    Charter section 10.5.2 fixes `effective_at` as `quorum_at + 259 200 s`.
+    It is a relation between two members of *one signed block*, so it needs no
+    chain state, no clock and no skew -- and nothing checked it, which left
+    `quorum_at` with no reader beyond its type and let a chain declare quorum
+    and maturity at the same instant. A rebind that declares its quorum and its
+    effect together is a chain recording a procedure it did not follow, which
+    is the class this verifier already rejects for `device_added`,
+    `device_revoked`, `rebind_cancelled`, `login`, `method` and `policy_hash`.
+
+    Measured on the unrepaired tree: `quorum_at == effective_at`, delta 0.0 s,
+    `verify_chain` -> generation 2, ACCEPTED.
+    """
+    built, block = _matured_rebind()
+    detail = block["detail"]
+    assert (
+        ledger_mod.duration_seconds(detail["quorum_at"], detail["effective_at"])
+        == ledger_mod.REBIND_DELAY_SECONDS
+    ), "the fixture itself was writing a non-conforming rebind"
+    assert verify_chain(built.blocks, key_set=built.key_set, subject=AIN).generation == 2
+
+    for delta in (0, 60, -60, ledger_mod.REBIND_DELAY_SECONDS * 2):
+        built, block = _matured_rebind()
+        forged = dict(
+            block["detail"],
+            effective_at=_shift(block["detail"]["quorum_at"], delta),
+        )
+        built.blocks.pop()
+        built.seal_unchecked("rebind", forged, block["ts"])
+        with pytest.raises(ChainError) as excinfo:
+            verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+        assert "effective_at" in excinfo.value.message
+        assert str(ledger_mod.REBIND_DELAY_SECONDS) in excinfo.value.message
+
+
+def test_the_writer_refuses_a_rebind_that_does_not_carry_the_delay():
+    """The same rule at the writer, so a conforming block is the only one built."""
+    built, _device, policy = _guarded_chain(threshold=2, n=3)
+    request = built.rebind_requested("recovery-delay")
+    with pytest.raises(ChainError):
+        built.rebind(
+            "recovery-delay",
+            [SigningKey.generate() for _ in range(2)],
+            request=request,
+            policy_hash=policy["detail"]["policy_hash"],
+            threshold=2,
+            effective_at_delay=0,
+        )
+
+
+def test_the_published_rebind_carries_the_delay_between_its_own_two_members(
+    published_chain
+):
+    """The positive, pinned to `VECTORS.md` through the harness.
+
+    V15's rebind publishes `quorum_at` and `effective_at` 259 200 seconds
+    apart, so the check rejects nothing the paper publishes. No literal from
+    the vector file is written down here: the relation is read off the block.
+    """
+    rebinds = [block for block in published_chain if block["event"] == "rebind"]
+    if not rebinds:
+        pytest.skip("the published chain carries no rebind")
+    for block in rebinds:
+        detail = block["detail"]
+        assert (
+            ledger_mod.duration_seconds(detail["quorum_at"], detail["effective_at"])
+            == ledger_mod.REBIND_DELAY_SECONDS
+        )
+
+
+# --------------------------------------------------------------------------
+# F5-02: what the two veto classes actually differ in
+# --------------------------------------------------------------------------
+
+
+def test_a_device_veto_and_a_guardian_veto_close_a_recovery_identically():
+    """The asymmetry between the two actor classes is in **authorization**.
+
+    `_state_rebind_cancelled` used to claim the charter's *suspends* versus
+    *cancels* asymmetry as implemented -- a guardian veto cancelling and a
+    device veto suspending. Neither half is modelled anywhere in this package:
+    both branches close the `recovery_id`, because section 9.11's own
+    predicate for an unresolved recovery does not distinguish actor classes.
+    The docstring now says that, and this is the sentence it says, run.
+    """
+    from aida_id.keys import guardian_fingerprint
+
+    gfpr_key = bytes(range(32, 64))
+    outcomes = []
+    for actor_class in ("device", "guardian"):
+        built, device, _policy = _guarded_chain(threshold=2, n=3)
+        built.rebind_requested("R1")
+        actor = device if actor_class == "device" else SigningKey.generate()
+        built.rebind_cancelled(
+            "R1",
+            actor,
+            actor_class,
+            fpr=(
+                None
+                if actor_class == "device"
+                else guardian_fingerprint(gfpr_key, actor.public_key)
+            ),
+        )
+        verdict = verify_chain(
+            built.blocks,
+            key_set=built.key_set,
+            subject=AIN,
+            gfpr_key={1: gfpr_key} if actor_class == "guardian" else None,
+        )
+        outcomes.append(
+            (
+                verdict.open_recoveries,
+                unresolved_recoveries(built.blocks, now=_shift(built.clock, 10**7)),
+            )
+        )
+    assert outcomes[0] == outcomes[1] == ((), ())
+
+
+# --------------------------------------------------------------------------
+# F5-03: `gfpr_key` is fresh on every `policy_seq`
+# --------------------------------------------------------------------------
+
+
+def _two_policy_chain(first: bytes, second: bytes) -> tuple[Built, dict[str, str]]:
+    """One chain, two published policies, one guardian veto under each key."""
+    from aida_id.keys import guardian_fingerprint
+
+    built, _device, _policy = _guarded_chain(threshold=2, n=3)
+    guardians: dict[str, str] = {}
+    for policy_seq, gfpr_key in ((1, first), (2, second)):
+        if policy_seq != 1:
+            built.guardian_policy(policy_seq, threshold=2, n=3)
+        recovery = "R" + str(policy_seq)
+        built.rebind_requested(recovery)
+        guardian = SigningKey.generate()
+        guardians[guardian.fingerprint] = guardian.public_key
+        built.rebind_cancelled(
+            recovery,
+            guardian,
+            "guardian",
+            fpr=guardian_fingerprint(gfpr_key, guardian.public_key),
+        )
+    return built, guardians
+
+
+def test_a_chain_with_two_policies_resolves_each_veto_under_its_own_gfpr_key():
+    """F5-03. Charter section 4.11: `gfpr_key` is **fresh on every
+    `policy_seq`** and MUST NOT be reused across policies.
+
+    `verify_chain` took one key and `HolderKeys` held one, so a chain that had
+    republished its guardian policy -- which the `policy_seq` machinery next
+    door exists to allow -- could not be verified whole by the one party the
+    charter says can resolve the roster at all. Measured on the unrepaired
+    tree, with both guardian keys supplied: policy 1's key left
+    `('7.cancel_sig',)` unverified, policy 2's left `('4.cancel_sig',)`, and
+    neither call resolved both.
+    """
+    first, second = bytes(range(32)), bytes(range(32, 64))
+    built, guardians = _two_policy_chain(first, second)
+
+    whole = verify_chain(
+        built.blocks,
+        key_set=built.key_set,
+        subject=AIN,
+        guardian_keys=guardians,
+        gfpr_key={1: first, 2: second},
+        require_guardian_keys=True,
+    )
+    assert whole.unverified == (), (
+        "a holder or an executing issuer holding both membership objects still"
+        " could not verify its own chain whole: " + repr(whole.unverified)
+    )
+    assert whole.policy_seq == 2
+
+    # The shape the repair replaced, run here rather than described: one
+    # `HolderKeys` keyed once, which is what `verify_chain` used to build.
+    # Whichever key it holds, half the chain's guardian entries do not resolve
+    # -- and a partial verdict is indistinguishable from a forgery to the
+    # caller, which is why one key on this chain is now a refusal.
+    for only in (first, second):
+        keyed_once = ledger_mod.HolderKeys(gfpr_key=only)
+        for public_key in guardians.values():
+            keyed_once.learn(public_key)
+            keyed_once.learn_guardian(public_key)
+        keyed_once.root_key = built.root_key.public_key
+        stranded = [
+            f"{position}.{member}"
+            for position, block in enumerate(built.blocks)
+            if block["event"] == "rebind_cancelled"
+            for member in detail_conforms(block, keys=keyed_once)
+        ]
+        assert len(stranded) == 1, (
+            "one key resolved a different number of entries than the finding"
+            f" measured: {stranded}"
+        )
+
+
+def test_one_gfpr_key_is_refused_on_a_chain_that_published_two_policies():
+    """The MUST, made structural rather than documented.
+
+    One key covering two policies is precisely the reuse section 4.11 forbids,
+    so the caller is refused rather than handed a silently partial verdict.
+    """
+    first, second = bytes(range(32)), bytes(range(32, 64))
+    built, guardians = _two_policy_chain(first, second)
+
+    with pytest.raises(AidaIdError) as excinfo:
+        verify_chain(
+            built.blocks,
+            key_set=built.key_set,
+            subject=AIN,
+            guardian_keys=guardians,
+            gfpr_key=first,
+        )
+    assert "policy_seq" in excinfo.value.message
+
+    # ... and the same refusal for a mapping that reuses one key across two.
+    with pytest.raises(AidaIdError) as reused:
+        verify_chain(
+            built.blocks,
+            key_set=built.key_set,
+            subject=AIN,
+            guardian_keys=guardians,
+            gfpr_key={1: first, 2: first},
+        )
+    assert "reused" in reused.value.message
+
+
+def test_a_third_party_still_reads_a_two_policy_chain_exactly_as_before():
+    """The guard against over-correcting: no key at all is still no forgery.
+
+    Every guardian entry lands in `unverified`, which is the answer a third
+    party has always had, and the chain still verifies.
+    """
+    first, second = bytes(range(32)), bytes(range(32, 64))
+    built, guardians = _two_policy_chain(first, second)
+    verdict = verify_chain(
+        built.blocks, key_set=built.key_set, subject=AIN, guardian_keys=guardians
+    )
+    assert len(verdict.unverified) == 2
+    assert all(member.endswith(".cancel_sig") for member in verdict.unverified)
+
+
+def test_a_single_policy_chain_still_takes_one_key():
+    """One policy, one key: the shape every caller in this tree already uses."""
+    from aida_id.keys import guardian_fingerprint
+
+    gfpr_key = bytes(range(64, 96))
+    built, device, _policy = _guarded_chain(threshold=2, n=3)
+    built.rebind_requested("R1")
+    guardian = SigningKey.generate()
+    built.rebind_cancelled(
+        "R1",
+        guardian,
+        "guardian",
+        fpr=guardian_fingerprint(gfpr_key, guardian.public_key),
+    )
+    verdict = verify_chain(
+        built.blocks,
+        key_set=built.key_set,
+        subject=AIN,
+        guardian_keys={guardian.fingerprint: guardian.public_key},
+        gfpr_key=gfpr_key,
+        require_guardian_keys=True,
+    )
+    assert verdict.unverified == ()
+
+
+# --------------------------------------------------------------------------
+# U-04: section 9.13's pin rule has two writers, and both enforce it
+# --------------------------------------------------------------------------
+
+
+def test_the_low_level_pin_writer_refuses_a_withdrawn_ain(store_root: Path):
+    """`PinStore.put` refused a re-pin; `LedgerStore.write_pin` did not.
+
+    A rule one writer enforces and the other does not is a rule with a door
+    beside it -- this class already says so about section 9.5's `login`
+    prohibition, and enforces that one on both of its writers. The withdrawal
+    register lives beside the pin, so the lower writer can ask the same
+    question with no new state and no new argument.
+    """
+    built = Built()
+    built.binding()
+    pins = PinStore()
+    notice = verify_withdrawal(
+        _notice(built, AIN), key_set=built.key_set, subject=AIN
+    )
+    pins.withdraw(ISSUER, AIN, notice)
+
+    checkpoint = checkpoint_for(
+        built.blocks,
+        key=built.issuer_key,
+        issuer_key_id=built.issuer_key.fingerprint,
+        issuer=ISSUER,
+    )
+    pin = Pin.from_checkpoint(checkpoint, issuer=ISSUER)
+    with pytest.raises(ChainError) as excinfo:
+        pins.store.write_pin(pin)
+    assert excinfo.value.rule == "a withdrawn AIN is retired, not released"
+    assert pins.get(ISSUER, AIN) is None

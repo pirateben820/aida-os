@@ -57,6 +57,7 @@ from aida_id.card import (
     verify_device_attestation,
 )
 from aida_id.errors import (
+    AidaIdError,
     CanonicalizationError,
     EncodingError,
     ExpiryError,
@@ -1420,3 +1421,416 @@ def test_a_card_at_the_depth_ceiling_still_parses(
     assert card_mod.parse_document(raw) == document
     result = verify_card(raw, issuer_keys=key_set, now=NOW, trust_store=_honored())
     assert result.ok, result.summary()
+
+
+# --------------------------------------------------------------------------
+# C-7 / Ruling 10(b) item 1: a bound in bytes does not bound work per element
+# --------------------------------------------------------------------------
+
+
+def _wide_devices(ain, root_key, count):
+    """`count` structurally valid device entries, each with its own real keys.
+
+    Real Ed25519 and X25519 keys, real attestations: steps 5 and 6 are encoding
+    checks and a cheap forgery would not exercise them. This is what an
+    attacker's document costs the verifier per entry.
+    """
+    entries = []
+    for index in range(count):
+        device_key = keys.SigningKey.generate()
+        attestation = device_attestation(
+            ain=ain,
+            issuer=ISSUER,
+            sign_key=device_key.public_key,
+            dh_key=keys.AgreementKey.generate().public_key,
+            added_at=ADDED_AT,
+        )
+        entries.append(
+            device_entry(attestation, sign_device_attestation(root_key, attestation))
+        )
+    return entries
+
+
+def _spliced(document, *, devices=None, channels=None):
+    """A hostile document: entries the issuer never signed, spliced in.
+
+    An attacker does not mint through `mint`, so the count bound has to hold on
+    the verifier and not only on the writer. The envelope signature no longer
+    covers this payload, which is the point -- step 9 is the cheap rejection
+    and steps 5 and 6 are what a caller should not have been able to buy.
+    """
+    forged = copy.deepcopy(document)
+    if devices is not None:
+        forged["payload"]["devices"] = devices
+    if channels is not None:
+        forged["payload"]["channels"] = channels
+    forged["signature"] = "A" * len(document["signature"])
+    return forged
+
+
+def test_a_card_that_fails_its_signature_is_refused_before_the_expensive_work(
+    issuer_key, root_key, statement, key_set, monkeypatch
+):
+    """S-05. The cheap rejection is step 9; the expensive work is steps 5 and 6.
+
+    Steps 5 and 6 walk every member and run the canonical-encoding and
+    low-order-point rules over every key in `payload.devices`, and nothing
+    bounded how many there were. `MAX_CARD_BYTES` is a transport bound, and it
+    is skipped entirely when the document arrives already parsed.
+
+    Measured on this tree, a 48 010-byte card carrying 150 devices whose
+    envelope signature is a run of 'A' characters -- an anonymous caller with no
+    valid material at all:
+
+    | path | before | after |
+    |---|---|---|
+    | already parsed | 30.4 ms | **0.98 ms** |
+    | raw bytes | 46.4 ms | 45.8 ms |
+
+    **The raw-bytes row does not move and this test says so out loud.** The
+    count bound closed the per-device work exactly as ordered; what is left is
+    `jcs.nesting_depth`, the pre-parse I-JSON depth scan, a per-*character*
+    Python loop costing ~0.6 us/byte -- 0.66 ms on a minimal 622-byte card and
+    38.4 ms on one at the 65 536-byte cap. That is C-7's own class ("a bound
+    expressed in bytes where the work is per element") one module over, in
+    `jcs.py`, which this cluster does not own. It is reported, not hidden behind
+    a wall-clock ceiling chosen to pass.
+
+    So the ceiling is asserted where C-7 is the whole cost, and the raw path is
+    pinned by **mechanism**: the per-element work must not run at all. A clock
+    can be satisfied by a fast machine; a call counter cannot.
+    """
+    import time
+
+    document = _mint_with(issuer_key, root_key, statement)
+    forged = _spliced(
+        document, devices=_wide_devices(statement["ain"], root_key, 150)
+    )
+    raw = json.dumps(forged, separators=(",", ":")).encode("utf-8")
+
+    points = 0
+    real = card_mod.require_ed25519
+
+    def counted(value, member):
+        nonlocal points
+        points += 1
+        return real(value, member)
+
+    monkeypatch.setattr(card_mod, "require_ed25519", counted)
+
+    parsed = card_mod.parse_document(raw)
+    started = time.perf_counter()
+    for _ in range(5):
+        verdict = verify_card(
+            parsed, issuer_keys=key_set, now=NOW, trust_store=_honored()
+        )
+    each = (time.perf_counter() - started) / 5
+
+    assert verdict.outcome is Outcome.INVALID
+    assert verdict.failure.step == 5
+    assert each < 0.020, (
+        f"rejecting one {len(raw)}-byte card with a forged signature cost"
+        f" {each * 1000:.1f} ms; nothing an anonymous caller sends should buy"
+        " that much verifier time before the signature is even considered"
+    )
+
+    from_bytes = verify_card(raw, issuer_keys=key_set, now=NOW, trust_store=_honored())
+    assert from_bytes.failure.step == 5, from_bytes.summary()
+    assert points == 0, (
+        f"step 6 decoded {points} public key point(s) for a document already"
+        " over the count bound; the cheapest refusal has to come first"
+    )
+
+
+def test_a_device_count_over_the_cap_is_refused_at_step_five(
+    issuer_key, root_key, statement, key_set
+):
+    """The mechanism the timing test cannot be.
+
+    The count is checked first inside step 5, before `validate_structure` walks
+    anything, and the refusal names the cap. A wall-clock assertion can be
+    satisfied by a fast machine; this one cannot.
+    """
+    document = _mint_with(issuer_key, root_key, statement)
+    over = _spliced(
+        document,
+        devices=_wide_devices(statement["ain"], root_key, card_mod.MAX_DEVICES + 1),
+    )
+    result = verify_card(over, issuer_keys=key_set, now=NOW, trust_store=_honored())
+    assert result.outcome is Outcome.INVALID
+    assert result.failure.step == 5, result.summary()
+    assert str(card_mod.MAX_DEVICES) in result.failure.detail
+    assert "devices" in result.failure.detail
+
+
+def test_a_channel_count_over_the_cap_is_refused_at_step_five(
+    issuer_key, root_key, statement, key_set
+):
+    """`channels` is the same shape as `devices` and gets the same bound."""
+    document = _mint_with(issuer_key, root_key, statement)
+    over = _spliced(
+        document,
+        channels=[
+            {"kind": "discord", "handle": f"handle-{index}"}
+            for index in range(card_mod.MAX_CHANNELS + 1)
+        ],
+    )
+    result = verify_card(over, issuer_keys=key_set, now=NOW, trust_store=_honored())
+    assert result.outcome is Outcome.INVALID
+    assert result.failure.step == 5, result.summary()
+    assert str(card_mod.MAX_CHANNELS) in result.failure.detail
+
+
+def test_the_count_bound_holds_for_a_document_that_arrives_already_parsed(
+    issuer_key, root_key, statement, key_set
+):
+    """Step 1 is SKIPPED for a mapping, so the byte cap bounds nothing there.
+
+    That is exactly the hole the count bound exists to close: the same document
+    handed over as a mapping must be refused for the same reason, at the same
+    step.
+    """
+    document = _mint_with(issuer_key, root_key, statement)
+    over = _spliced(
+        document,
+        devices=_wide_devices(statement["ain"], root_key, card_mod.MAX_DEVICES + 1),
+    )
+    result = verify_card(over, issuer_keys=key_set, now=NOW, trust_store=_honored())
+    assert result.check("size").status is CheckStatus.SKIPPED
+    assert result.failure.step == 5
+
+
+def test_the_caps_are_keyword_overridable_and_are_not_charter_values(
+    issuer_key, root_key, statement, key_set
+):
+    """These are implementation limits, and a deployment may say so.
+
+    The specification fixes a byte cap and no count cap. A caller that raises
+    the ceiling gets past step 5 -- and the document is still refused, at step
+    9, by its forged signature. Lowering it refuses at step 5.
+    """
+    document = _mint_with(issuer_key, root_key, statement)
+    forged = _spliced(document, devices=_wide_devices(statement["ain"], root_key, 3))
+
+    raised = verify_card(
+        forged, issuer_keys=key_set, now=NOW, trust_store=_honored(), max_devices=8
+    )
+    assert raised.failure.step == 9, raised.summary()
+
+    lowered = verify_card(
+        forged, issuer_keys=key_set, now=NOW, trust_store=_honored(), max_devices=2
+    )
+    assert lowered.failure.step == 5, lowered.summary()
+
+
+def test_a_card_within_the_caps_is_untouched(issuer_key, root_key, statement, key_set):
+    """The guard against over-correcting: an ordinary card still verifies."""
+    document = _mint_with(issuer_key, root_key, statement)
+    result = verify_card(document, issuer_keys=key_set, now=NOW, trust_store=_honored())
+    assert result.ok, result.summary()
+
+
+# --------------------------------------------------------------------------
+# C-8 / F-02's class: a writer that cannot produce an unverifiable artifact
+# --------------------------------------------------------------------------
+
+
+def test_mint_does_not_build_a_card_its_own_verifier_rejects(
+    issuer_key, root_key, statement, key_set
+):
+    """S-06. F-02's rule, one module over.
+
+    Measured before the repair on this tree: 400 entries produced a
+    **127 010-byte** card against a 65 536-byte cap, and the freshly signed
+    artifact verified to `Outcome.INVALID` as bytes and `Outcome.UNHONORED` as a
+    mapping -- so whether what an issuer just signed is verifiable depended on
+    which argument type the verifier was handed.
+    """
+    entries = _wide_devices(statement["ain"], root_key, 1)
+    with pytest.raises(AidaIdError):
+        _mint_with(issuer_key, root_key, statement, devices=entries * 400)
+
+
+def test_mint_refuses_a_repeated_device_identifier(issuer_key, root_key, statement):
+    """`login.device_entry_of` refuses two entries under one identifier by name.
+
+    "Two entries under one identifier make 'which key signed this' a question
+    the document cannot answer." `mint` accepted 300 of them and `verify_card`
+    step 11 appended the identifier three hundred times.
+    """
+    entries = _wide_devices(statement["ain"], root_key, 1)
+    with pytest.raises(AidaIdError) as caught:
+        _mint_with(issuer_key, root_key, statement, devices=entries * 2)
+    assert entries[0]["id"] in caught.value.message
+
+
+def test_mint_refuses_a_device_list_over_the_cap(issuer_key, root_key, statement):
+    """Distinct entries, over the count bound: the writer enforces what the verifier does."""
+    entries = _wide_devices(statement["ain"], root_key, card_mod.MAX_DEVICES + 1)
+    with pytest.raises(AidaIdError) as caught:
+        _mint_with(issuer_key, root_key, statement, devices=entries)
+    assert str(card_mod.MAX_DEVICES) in caught.value.message
+
+
+def test_mint_refuses_a_channel_list_over_the_cap(issuer_key, root_key, statement):
+    channels = [
+        {"kind": "discord", "handle": f"handle-{index}"}
+        for index in range(card_mod.MAX_CHANNELS + 1)
+    ]
+    with pytest.raises(AidaIdError) as caught:
+        _mint_with(issuer_key, root_key, statement, channels=channels)
+    assert str(card_mod.MAX_CHANNELS) in caught.value.message
+
+
+def test_mint_refuses_a_document_over_the_byte_cap(issuer_key, root_key, statement):
+    """The cap the verifier already had, applied by the writer that can measure it.
+
+    An extension is the extension mechanism and is not narrowed -- but a
+    document `verify_card` refuses at step 1 is one no issuer should have
+    signed, and `mint` canonicalizes what it is about to sign anyway.
+    """
+    with pytest.raises(AidaIdError) as caught:
+        _mint_with(
+            issuer_key,
+            root_key,
+            statement,
+            payload_extensions={"x-bulk": "x" * (card_mod.MAX_CARD_BYTES + 1)},
+        )
+    assert str(card_mod.MAX_CARD_BYTES) in caught.value.message
+
+
+def test_what_mint_signs_still_verifies_at_the_ceiling(
+    issuer_key, root_key, statement, key_set
+):
+    """The guard: the caps refuse nothing a conforming issuer would build.
+
+    A card at exactly `MAX_DEVICES` is minted and verifies, so the bound is a
+    ceiling and not an off-by-one that quietly refuses a legitimate holder.
+    """
+    entries = _wide_devices(statement["ain"], root_key, card_mod.MAX_DEVICES)
+    document = _mint_with(issuer_key, root_key, statement, devices=entries)
+    raw = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    assert len(raw) <= card_mod.MAX_CARD_BYTES
+    result = verify_card(raw, issuer_keys=key_set, now=NOW, trust_store=_honored())
+    assert result.ok, result.summary()
+
+
+# ---------------------------------------------------------------------------
+# U-02: a public knob that widens a check has a ceiling, in this file too
+# ---------------------------------------------------------------------------
+
+
+def test_a_verifier_cannot_widen_a_staleness_check_into_nothing(
+    card, key_set, issuer_key
+):
+    """U-02, the half declared in this module.
+
+    `login.verify_response` got a ceiling on its `skew_seconds` with the
+    reasoning written out -- *a public knob with no ceiling is a check that a
+    caller can widen into nothing* -- and the two knobs it **delegates to** did
+    not get one. Each removes a check an earlier finding put there, and each is
+    one keyword:
+
+    * `skew_seconds` is step 7's entire validity window, and the card lifetime
+      is the only expiry an offline door has (residual R12);
+    * `key_set_max_age_seconds` is F-06's ceiling, whose whole purpose is that
+      a key whose status has become `revoked` takes effect. Widened, an
+      issuer's revocation never propagates.
+
+    Measured on the unrepaired tree: a card one month past `expires_at` was
+    `INVALID` at the default and `VALID` at `skew_seconds=60 days`; a key set
+    resolved ten years ago was `INVALID` at the default and `VALID` at
+    `key_set_max_age_seconds=10**9`.
+    """
+    from aida_id.timefmt import SKEW_SECONDS
+
+    month_late = "2026-12-01T00:00:00Z"
+    stale = IssuerKeySet(
+        issuer=ISSUER,
+        keys=(IssuerKey.from_public_key(issuer_key.public_key),),
+        resolved_at="2016-08-10T00:00:00Z",
+    )
+
+    # The defaults refuse, which is the behaviour the ceilings protect.
+    assert verified(card, key_set, now=month_late).failure.step == 7
+    assert verified(card, stale).failure.step == 8
+
+    for widened, member, ceiling in (
+        ({"skew_seconds": 60 * 24 * 3600}, "skew_seconds", SKEW_SECONDS),
+        (
+            {"key_set_max_age_seconds": 10**9},
+            "key_set_max_age_seconds",
+            card_mod.KEY_SET_MAX_AGE_SECONDS,
+        ),
+    ):
+        with pytest.raises(PolicyError) as refused:
+            verified(card, key_set, now=month_late, **widened)
+        assert member in refused.value.message
+        assert str(ceiling) in refused.value.message
+
+    # A bool is not an integer here, for the reason it is not one anywhere else.
+    with pytest.raises(EncodingError):
+        verified(card, key_set, skew_seconds=True)
+
+    # The ceiling itself is a configured answer and still verifies.
+    assert verified(
+        card,
+        key_set,
+        skew_seconds=SKEW_SECONDS,
+        key_set_max_age_seconds=card_mod.KEY_SET_MAX_AGE_SECONDS,
+    ).ok
+
+
+def test_a_door_cannot_widen_the_same_two_checks_through_verify_options(
+    card, key_set
+):
+    """`Door.check` and `Door.admit` forward `**verify_options` unfiltered, so
+    both knobs reach `verify_card` from the place an operator is least likely
+    to be reading its signature. The refusal is at the callee rather than at
+    each caller, which is why it is there too."""
+    import federation as fx
+    from aida_id.door import Door, IssuerFloor, PlaceRequirement
+    from aida_id.trust import TrustStore
+
+    store = TrustStore()
+    store.set_honor(ISSUER, "full", decided_by=fx.operator_ain())
+    door = Door(
+        PlaceRequirement(
+            place_id="pim",
+            accepted_issuers={ISSUER: IssuerFloor()},
+            allow_card_only=True,
+        ),
+        store,
+    )
+    for widened in ({"skew_seconds": 60 * 24 * 3600}, {"key_set_max_age_seconds": 10**9}):
+        with pytest.raises(PolicyError):
+            door.check(
+                card,
+                now="2026-12-01T00:00:00Z",
+                issuer_keys=key_set,
+                generation_source=lambda _issuer, _ain: 1,
+                **widened,
+            )
+
+
+def test_the_two_copies_of_the_ceiling_rule_answer_identically():
+    """One rule, two modules, because `login` imports `card` and not the reverse.
+
+    Two implementations of one rule is the asymmetric-sibling shape this
+    package keeps finding -- `MemoryDenyList` refusing what `FileDenyList`
+    refuses, `append_block` enforcing what `append` enforces. The import
+    direction makes a shared home impossible without moving the primitive, so
+    the guard is this: both are run against the same inputs, and a divergence
+    is a failure here rather than a finding next round.
+    """
+    from aida_id import login as login_mod
+
+    cases = (0, 1, 5, 300, 301, -1, 10**9, True, False, "300", 3.0, None)
+    for value in cases:
+        answers = []
+        for rule in (card_mod.require_bounded, login_mod.require_bounded):
+            try:
+                answers.append(("ok", rule(value, "member", 300, why="because")))
+            except AidaIdError as exc:
+                answers.append((type(exc).__name__, "member" in exc.message))
+        assert answers[0] == answers[1], f"the two ceilings disagree on {value!r}"

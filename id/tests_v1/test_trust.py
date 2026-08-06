@@ -334,7 +334,16 @@ def test_every_event_records_who_granted_it(store, moderator):
     events = store.events(fx.ISSUER_A, subject)
     assert len(events) == 3
     assert [event.granted_by for event in events] == [AUTOMATIC, moderator, AUTOMATIC]
-    assert all(event.detail()["granted_by"] for event in events)
+    # The local row keeps the actor's AIN; the published detail may not carry
+    # one, so the human-actor event needs its keyed tag and the automatic ones
+    # do not. See `test_a_published_trust_event_never_carries_an_actors_ain`.
+    tag = "A" * 21 + "Q"
+    assert all(
+        event.detail(actor_tag=None if event.granted_by == AUTOMATIC else tag)[
+            "granted_by"
+        ]
+        for event in events
+    )
 
 
 def test_the_event_detail_is_the_ledger_row_s_exact_member_set(store, moderator):
@@ -345,6 +354,78 @@ def test_the_event_detail_is_the_ledger_row_s_exact_member_set(store, moderator)
     _, event = store.open_row(fx.ISSUER_A, subject, now=fx.NOW)
     row = ledger.EVENTS["trust_event"]
     assert frozenset(event.detail()) == frozenset(row.required)
+
+
+def test_a_published_trust_event_never_carries_an_actors_ain(store, moderator):
+    """Class (g): a writer that produces an artifact its own verifier refuses.
+
+    `granted_by`'s charter section 8.5 refusal landed in `ledger.py` (B-11) and
+    `trust.py` is in no cluster's file list, so `TrustEvent.detail()` went on
+    emitting the actor's canonical AIN under a docstring calling itself "the
+    `trust_event` ledger block's `detail`, in its exact member set". Executed
+    against this tree before the repair:
+
+        trust.py WROTE          : {'granted_by': 'AIDA-EN75-3JY1-J51P-X', ...}
+        ledger VERIFIER REFUSES : ChainError - ... never an AIN, a fingerprint
+                                  or a channel handle
+
+    That is F-02's shape (`ledger.append`) and S-06's shape (`card.mint`) at a
+    third site. The refusal belongs at the boundary, not at the append, because
+    by the time `append` raises the caller has already decided to publish.
+
+    Both directions are asserted: a local row still records the AIN, because
+    that is the whole point of a verifier-local store, and no published detail
+    can carry one.
+    """
+    from aida_id import ledger
+
+    subject = fx.new_ain()
+    store.set_honor(fx.ISSUER_A, "full", decided_by=moderator, initial_trust=0)
+    store.open_row(fx.ISSUER_A, subject, now=fx.NOW)
+    _row, event = store.apply(
+        fx.ISSUER_A, subject, event="vouched", delta=2, granted_by=moderator,
+        now=fx.NOW,
+    )
+
+    assert event.granted_by == moderator, "the local row lost its provenance"
+
+    with pytest.raises(PolicyError) as refused:
+        event.detail()
+    assert "8.5" in str(refused.value)
+
+    tag = "A" * 21 + "Q"                     # 22 base64url chars -> 16 bytes
+    published = event.detail(actor_tag=tag)
+    assert published["granted_by"] == tag
+    # and the package's own verifier accepts exactly what its writer produced
+    ledger.check_detail_members(
+        {"event": "trust_event", "detail": published, "prev_hash": "0" * 64}
+    )
+
+    for refused_tag in [moderator, "discord:someone", "AAAA", ""]:
+        with pytest.raises(PolicyError):
+            event.detail(actor_tag=refused_tag)
+
+
+def test_a_public_ledger_export_refuses_a_block_that_is_not_one(store, moderator):
+    """A public export that raises a bare `AttributeError` is not fail-closed.
+
+    `check_detail_members`, `detail_conforms` and `reconstruct_preimages` are
+    the primitives documented for "a third party holding only the block", so an
+    auditor calls them on material just parsed off the wire. Handed a string,
+    all three did `block.get(...)` and raised `AttributeError` -- not an
+    `AidaIdError`, so it walked through every `except AidaIdError` a caller
+    wrote and turned a refusal into a crash. Ruling 15(a)'s standard, one
+    argument earlier: an entry point owes a decided answer for every input,
+    including the input that is not a block at all.
+    """
+    from aida_id import ledger
+    from aida_id.errors import AidaIdError
+
+    for entry in [ledger.check_detail_members, ledger.detail_conforms,
+                  ledger.reconstruct_preimages]:
+        for not_a_block in ["not a block", 7, None, ["event"], b"{}"]:
+            with pytest.raises(AidaIdError):
+                entry(not_a_block)
 
 
 def test_provenance_is_required_and_a_channel_handle_is_refused(store, moderator):
@@ -666,21 +747,75 @@ def test_two_concurrent_first_logins_open_one_row(store, moderator):
 
 
 def test_a_stale_row_lock_does_not_block_a_writer_forever(store, moderator):
-    """A process that died holding the lock must not kill the row."""
+    """A process that died holding the lock must not kill the row.
+
+    **Converted for Ruling 7, and the conversion is the point.** This used to
+    write `{"pid": 1, "taken_at": now - 3600}` and expect the next writer to
+    reclaim the row -- which worked because staleness was *this* process's wall
+    clock minus a timestamp another process wrote. That subtraction is the
+    defect: a forward clock step breaks every live lock in the deployment at the
+    same instant, and a backward one makes every lock unbreakable. A lock's
+    liveness is now established only by evidence the deciding process can itself
+    produce, so an aged foreign timestamp is deliberately no longer evidence of
+    anything and this test would be asserting the defect if it were left alone.
+
+    The property is unchanged and is now proved the way the module proves it: the
+    lock names **this** host and a pid the platform can affirmatively report is
+    gone, which is `dead`, and a dead lock is debris immediately with no waiting
+    and no clock. `taken_at` is still written, because it is still in the record
+    -- as evidence for an operator reading a broken lock, read by nothing that
+    decides -- and this test now passes with it set to a plainly absurd value,
+    which is the strongest possible statement that nothing reads it.
+    """
+    import subprocess
+    import sys
+
+    from aida_id import store as store_mod
+
     ain = fx.new_ain()
     store.set_honor(fx.ISSUER_A, "full", decided_by=moderator, initial_trust=10)
     store.open_row(fx.ISSUER_A, ain)
 
+    # A pid that really is gone: start a process, wait for it, and let the
+    # handle close. Guessing a free pid would make this test a coin flip.
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_pid = child.pid
+    child.wait()
+    child.__exit__(None, None, None)  # release the OS handle keeping the pid alive
+    del child
+
+    identity = store_mod.process_identity()
+    record = {
+        # `machine` is REQUIRED for a DEAD verdict since round four: a pid probe
+        # only means anything when the record was written by this machine, and
+        # two VMs booted from one ISO share a hostname. Without it this test
+        # skipped on every platform, with a message that named the wrong reason
+        # -- a test the repair silently disabled, which is the shape the repair
+        # itself was written to close.
+        "machine": identity["machine"],
+        "host": identity["host"],
+        "pid": dead_pid,
+        "start": "0" * 16,
+        "taken_at": int(time.time()) + 10_000_000,  # read by nothing that decides
+        "token": "abandoned",
+    }
+    if store_mod.holder_liveness(record) != store_mod.DEAD:
+        pytest.skip("this platform cannot affirmatively probe a departed process")
+
     lock = store.row_path(fx.ISSUER_A, ain).with_name(
         store.row_path(fx.ISSUER_A, ain).name + ".lock"
     )
-    lock.write_bytes(
-        json.dumps({"pid": 1, "taken_at": int(time.time()) - 3600}).encode("utf-8")
-    )
+    lock.write_bytes(json.dumps(record).encode("utf-8"))
+
+    started = time.monotonic()
     row, _event = store.apply(
         fx.ISSUER_A, ain, event="violation", granted_by=AUTOMATIC, delta=-1
     )
     assert row.trust == 9
+    assert time.monotonic() - started < store_mod.LOCK_WATCH_SECONDS, (
+        "a lock whose holder is provably dead waited for the observation window"
+        " instead of being reclaimed at once"
+    )
 
 
 # --------------------------------------------------------------------------

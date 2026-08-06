@@ -19,13 +19,61 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-from .errors import EncodingError, ExpiryError
+from .errors import EncodingError, ExpiryError, PolicyError
 
 SKEW_SECONDS = 300
 SKEW = timedelta(seconds=SKEW_SECONDS)
 
 _PATTERN = re.compile(r"\A(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z\Z")
 _PROFILE = "RFC 3339 UTC, Z suffix, second precision, no fractional seconds"
+
+_CEILING = "a public knob may tighten a check and MUST NOT widen it away"
+
+
+def require_bounded(value: object, member: str, ceiling: int, *, why: str) -> int:
+    """An integer bound a caller may tighten and never widen past `ceiling`.
+
+    **The class, not the instance.** A knob that can be set to a value which
+    disables a security property is the disappearing-check class wearing a
+    number: `card.verify_card`'s `skew_seconds` is step 7's entire validity
+    window and the card lifetime is the only expiry an offline door has;
+    `key_set_max_age_seconds` is the ceiling whose whole purpose is that a key
+    whose status has become `revoked` takes effect; `verify_withdrawal`'s
+    `tolerance_seconds` is the refusal of a notice dated a year ahead. Ten
+    years of any of them was accepted, silently, through a `**verify_options`
+    or a constructor keyword -- the places an operator is least likely to be
+    reading a signature.
+
+    `why` names, in the message, the check the widened value would have
+    removed, because a refusal that does not say what it protects is a refusal
+    an operator raises the ceiling to get past.
+
+    Refused, never clamped: a silently repaired configuration value is a
+    deployment running a rule nobody chose. `SweepPolicy`'s ruling,
+    `stale_after`'s, and now this.
+
+    **It lives here, and there is exactly one copy.** It was written twice --
+    once in `card` and once in `login`, one line apart in intent and in two
+    modules in fact -- with a test that ran both against the same inputs and a
+    docstring recording that a shared home was impossible because `login`
+    imports `card` and not the reverse. That reasoning was right about those
+    two and wrong about the package: `ledger` imports neither, and the third
+    copy would have gone there. `timefmt` is below every module that needs the
+    rule, it already owns `SKEW_SECONDS` and every tolerance these ceilings are
+    expressed against, and two implementations of one rule is the
+    asymmetric-sibling shape this package has now closed five times.
+    `card.require_bounded` and `login.require_bounded` are re-exports of this
+    function and are the same object.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise EncodingError(
+            f"{member} must be an integer, got {type(value).__name__}", rule=_CEILING
+        )
+    if not 0 <= value <= ceiling:
+        raise PolicyError(
+            f"{member} is {value}, outside [0, {ceiling}]; {why}", rule=_CEILING
+        )
+    return value
 
 
 def parse_ts(value: str) -> datetime:
@@ -178,4 +226,5 @@ __all__ = [
     "within_window",
     "check_fresh",
     "check_not_expired",
+    "require_bounded",
 ]

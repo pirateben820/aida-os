@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import os
 from pathlib import Path
 
@@ -45,7 +46,16 @@ from cryptography.hazmat.primitives.serialization import (
 
 from . import crockford
 from .errors import EncodingError, SignatureError
-from .tags import LABEL_FPR, Signer, check_signer, label_preimage, signing_bytes
+from .tags import (
+    LABEL_FPR,
+    LABEL_GFPR,
+    Signer,
+    check_signer,
+    label_preimage,
+    require_keyed,
+    require_unkeyed,
+    signing_bytes,
+)
 
 B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
@@ -58,6 +68,14 @@ FINGERPRINT_BITS = 125
 FINGERPRINT_SYMBOLS = 25
 FINGERPRINT_GROUP = 5
 FINGERPRINT_LENGTH = FINGERPRINT_SYMBOLS + FINGERPRINT_SYMBOLS // FINGERPRINT_GROUP - 1
+
+GFPR_BITS = FINGERPRINT_BITS
+"""Charter v1.6 §4.11: the keyed guardian fingerprint is 125 bits and renders
+exactly as the unkeyed one -- 25 Crockford symbols, five groups of five, 29
+characters -- so nothing downstream changes shape."""
+
+GFPR_KEY_MIN_BYTES = 32
+"""§4.11: `gfpr_key` is at least 256 bits from a CSPRNG."""
 
 ED25519_FIELD_PRIME = 2 ** 255 - 19
 ED25519_GROUP_ORDER = 2 ** 252 + 27742317777372353535851937790883648493
@@ -76,6 +94,10 @@ _NO_DOWNGRADE = "a missing or unreadable key is a fatal error, never a downgrade
 _FPR_INPUT = "the fingerprint is defined over Ed25519 keys only"
 _FPR_SHAPE = f"a fingerprint is {FINGERPRINT_SYMBOLS} Crockford symbols in five groups of five"
 _SEED = "a derivation seed is exactly 32 bytes"
+_GFPR_KEY = (
+    f"gfpr_key is REQUIRED and at least {GFPR_KEY_MIN_BYTES * 8} bits;"
+    " a guardian fingerprint has no unkeyed form"
+)
 
 # The fourteen small-order Ed25519 point encodings of *Taming the Many EdDSAs*
 # section 3. A signature under any of them is forgeable by anyone.
@@ -274,12 +296,99 @@ def fingerprint(public_key: str) -> str:
         raise EncodingError(
             "X25519 keys MUST NOT be fingerprinted with this function", rule=_FPR_INPUT
         )
+    require_unkeyed(LABEL_FPR)
     raw = parse_ed25519(public_key)
     digest = hashlib.sha256(label_preimage(LABEL_FPR, raw)).digest()
+    return _render_fingerprint(digest)
+
+
+def _render_fingerprint(digest: bytes) -> str:
+    """The one rendering both fingerprint constructions share.
+
+    First `FINGERPRINT_BITS` of `digest`, as 25 Crockford symbols in five
+    groups of five. It is a single function so that the keyed and the unkeyed
+    fingerprint cannot drift in shape: they differ in preimage and primitive
+    and in nothing else, which is what lets `guardian_fingerprint` be dropped
+    into `guardian_sigs[].fpr` with no consumer downstream changing.
+    """
     value = int.from_bytes(digest[:16], "big") >> (128 - FINGERPRINT_BITS)
     return crockford.group(
         crockford.encode_int(value, FINGERPRINT_SYMBOLS), FINGERPRINT_GROUP
     )
+
+
+def require_gfpr_key(gfpr_key: bytes | str) -> bytes:
+    """The policy's `gfpr_key` as raw bytes, or a typed refusal.
+
+    Charter v1.6 §4.11 makes the key REQUIRED and at least 256 bits from a
+    CSPRNG. There is no default, no derived fallback and no unkeyed form: a
+    guardian fingerprint computed without its key is the dictionary attack the
+    construction exists to close, arriving by the other door, so an omitted or
+    short key is refused here rather than repaired.
+
+    What this cannot check, and does not pretend to: §4.11 also requires that
+    `gfpr_key` is **not** derived from the recovery seed or the root key, and
+    is fresh on every `policy_seq`. Those are properties of how the value was
+    produced, they are invisible in the 32 bytes, and no assertion below
+    implies otherwise.
+    """
+    if isinstance(gfpr_key, str):
+        raw = gfpr_key.encode("utf-8")
+    elif isinstance(gfpr_key, (bytes, bytearray)):
+        raw = bytes(gfpr_key)
+    else:
+        raise EncodingError(
+            f"gfpr_key is bytes, got {type(gfpr_key).__name__}", rule=_GFPR_KEY
+        )
+    if len(raw) < GFPR_KEY_MIN_BYTES:
+        raise SignatureError(
+            f"gfpr_key carries {len(raw) * 8} bits, below the"
+            f" {GFPR_KEY_MIN_BYTES * 8}-bit floor",
+            rule=_GFPR_KEY,
+        )
+    return raw
+
+
+def guardian_fingerprint(gfpr_key: bytes | str, public_key: str) -> str:
+    """`GFPR(k, K)` -- charter v1.6 §4.11, the **keyed** guardian fingerprint.
+
+    The first 125 bits of `HMAC-SHA256(k, UTF8("aida-id.v1.gfpr") || 0x00 || K)`
+    over the raw 32 key bytes, rendered exactly as `fingerprint` renders: 25
+    Crockford symbols, five groups of five, 29 characters. `k` is the
+    `gfpr_key` of the guardian policy in force at that block, a member of the
+    withheld membership object and therefore already committed by
+    `policy_hash` -- no new commitment and no new published member.
+
+    Used in exactly two places and nowhere else: `rebind.detail.guardian_sigs[].fpr`
+    and a guardian-class `rebind_cancelled.detail.actor_fpr`. `fingerprint` is
+    unchanged and stays correct for every other member -- `issuer_key_id`,
+    `device_id`, `revoked_by`, `old_root_fpr` and a device-class `actor_fpr`.
+    A label is added rather than a mode bolted onto the existing one, because
+    one label covering a keyed and an unkeyed construction is the same defect
+    as one tag covering two message shapes.
+
+    Why it is keyed at all: §4.11's fingerprint is an unsalted digest of a
+    published key, and §9.4 publishes every identity's `root_key` in the clear
+    in genesis. One table over an issuer's chains resolved every guardian
+    fingerprint to an AIN with no cryptanalysis. 125 bits of preimage
+    resistance is irrelevant against a dictionary over a published candidate
+    set; what dies here is the dictionary, not the preimage bound.
+
+    What it does **not** close, said here rather than implied: the executing
+    issuer holds the membership object in the clear and therefore holds `k`,
+    so it can resolve every entry. The claim this construction supports is
+    *the roster is not resolvable by a third party*, never *the issuer does
+    not know*.
+    """
+    key = require_gfpr_key(gfpr_key)
+    if isinstance(public_key, str) and public_key.startswith(X25519_PREFIX):
+        raise EncodingError(
+            "X25519 keys MUST NOT be fingerprinted with this function", rule=_FPR_INPUT
+        )
+    require_keyed(LABEL_GFPR)
+    raw = parse_ed25519(public_key)
+    digest = hmac.new(key, label_preimage(LABEL_GFPR, raw), hashlib.sha256).digest()
+    return _render_fingerprint(digest)
 
 
 def fingerprint_key_form(value: str, *, lenient: bool = False) -> str:
@@ -533,6 +642,8 @@ __all__ = [
     "FINGERPRINT_BITS",
     "FINGERPRINT_SYMBOLS",
     "FINGERPRINT_LENGTH",
+    "GFPR_BITS",
+    "GFPR_KEY_MIN_BYTES",
     "ED25519_FIELD_PRIME",
     "ED25519_GROUP_ORDER",
     "SMALL_ORDER_ED25519",
@@ -550,6 +661,8 @@ __all__ = [
     "parse_signature",
     "format_signature",
     "fingerprint",
+    "guardian_fingerprint",
+    "require_gfpr_key",
     "fingerprint_key_form",
     "normalize_fingerprint",
     "verify",

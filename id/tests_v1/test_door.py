@@ -22,6 +22,7 @@ import pytest
 import federation as fx
 from aida_id import card as card_mod
 from aida_id import door as door_mod
+from aida_id import ledger as ledger_mod
 from aida_id import trust
 from aida_id.door import (
     Admission,
@@ -34,7 +35,13 @@ from aida_id.door import (
 )
 from aida_id.card import CardVerification, Outcome
 from aida_id.errors import EncodingError, PolicyError
-from aida_id.login import LoginResult, mint_receipt, verify_receipt
+from aida_id.login import (
+    LoginResult,
+    mint_receipt,
+    no_replay_protection,
+    no_withdrawal_notices,
+    verify_receipt,
+)
 from aida_id.trust import TrustStore
 
 AUDIENCE = "https://pim.example.test"
@@ -70,9 +77,9 @@ def holder(issuer_key):
 
 def open_door(min_trust: int = 0, **fields) -> PlaceRequirement:
     fields.setdefault("accepted_issuers", {fx.ISSUER_A: IssuerFloor()})
-    return PlaceRequirement(
-        place_id="pim", label="the PIM room", min_trust=min_trust, **fields
-    )
+    fields.setdefault("place_id", "pim")
+    fields.setdefault("label", "the PIM room")
+    return PlaceRequirement(min_trust=min_trust, **fields)
 
 
 def logged_in(store: TrustStore, holder, *, at: str = fx.NOW):
@@ -116,7 +123,9 @@ def receipt(holder, *, audience: str = AUDIENCE, at: str = fx.NOW):
         key=key.public_key,
         expected_audience=audience,
         accepted_issuers=(holder.issuer,),
+        withdrawn=no_withdrawal_notices,
         now=at,
+        deny_list=no_replay_protection,
     )
 
 
@@ -1057,6 +1066,14 @@ def test_concurrent_admissions_do_not_lose_a_membership(store, holder, keyset):
     `open_row` and `set_label` against, and without the lock two writers hold
     one record at once. The observation is R-07's: with mutual exclusion the
     log reads `in, out, in, out`, and without it the writers interleave.
+
+    **It is instrumented at the lock rather than at the write, and that is
+    U-03's repair showing through.** `admit` now writes only on a state change,
+    so the loser of this race re-reads the record it is holding the lock for,
+    finds an unmuted member and writes nothing -- which is the *stronger*
+    outcome, and would have made a write-counting instrument read as a lost
+    update. The property under test was always mutual exclusion over the
+    read-modify-write, so the log is taken where that exclusion is.
     """
     import threading
     import time as _time
@@ -1066,18 +1083,23 @@ def test_concurrent_admissions_do_not_lose_a_membership(store, holder, keyset):
 
     log: list[str] = []
     guard = threading.Lock()
-    real_write = door_mod.write_store_file
+    real_lock = door_mod.store_lock
 
-    def slow_write(path, obj):
-        with guard:
-            log.append("in")
-        _time.sleep(0.05)
-        result = real_write(path, obj)
-        with guard:
-            log.append("out")
-        return result
+    from contextlib import contextmanager
 
-    door_mod.write_store_file = slow_write
+    @contextmanager
+    def slow_lock(path, **kwargs):
+        with real_lock(path, **kwargs):
+            with guard:
+                log.append("in")
+            _time.sleep(0.05)
+            try:
+                yield
+            finally:
+                with guard:
+                    log.append("out")
+
+    door_mod.store_lock = slow_lock
     try:
         barrier = threading.Barrier(2)
 
@@ -1096,13 +1118,14 @@ def test_concurrent_admissions_do_not_lose_a_membership(store, holder, keyset):
         for thread in threads:
             thread.join()
     finally:
-        door_mod.write_store_file = real_write
+        door_mod.store_lock = real_lock
 
     assert log == ["in", "out", "in", "out"], (
         f"two writers held one membership record at once: {log}"
     )
     member = door.membership(holder.issuer, holder.ain)
     assert member is not None and not member.muted
+    assert len(door.roster()) == 1, "one member, whichever thread wrote it"
 
 
 def test_a_stored_per_issuer_floor_that_is_not_a_mapping_is_a_typed_refusal():
@@ -1164,3 +1187,812 @@ def test_a_well_formed_stored_policy_still_round_trips_after_the_guards():
         required_agreements=("terms-v1",),
     )
     assert PlaceRequirement.from_json(place.to_json()) == place
+
+
+# --------------------------------------------------------------------------
+# C-6 / Rulings 9, 10(b), 10(c): a refusal that reached no policy step
+# --------------------------------------------------------------------------
+
+
+def test_a_refusal_for_want_of_proof_discloses_nothing_about_the_subject(
+    store, holder, keyset
+):
+    """S-04. The refusal that says "you proved nothing" is the one that answers.
+
+    A card is public, served by lookup and byte-for-byte copyable -- that is
+    the premise of the `NEEDS_PROOF` step. `check_admission` used to reach that
+    step having already read `trust_store.honor(issuer)` and
+    `trust_store.row(issuer, ain)`, and the shared `refuse()` closure put both
+    on the `AdmissionResult` it handed back. Measured before the repair, on a
+    byte-for-byte copy of a public card at a door that had never seen the
+    presenter: `trust=9 rank='admiral' honor='full' stage='verified'`.
+    """
+    logged_in(store, holder)
+    store.apply(
+        holder.issuer,
+        holder.ain,
+        event="vouched_by_admiral",
+        granted_by="automatic",
+        to=9,
+        now=fx.NOW,
+    )
+    assert store.row(holder.issuer, holder.ain).trust == 9
+    stolen = json.loads(json.dumps(holder.card))
+    result = Door(open_door(), store).check(stolen, now=fx.NOW, issuer_keys=keyset)
+
+    assert not result.ok
+    assert result.todo == (door_mod.NEEDS_PROOF,)
+    assert result.trust is None and result.rank is None and result.stage is None, (
+        "a presenter who proved nothing was told the door's private trust row:"
+        f" trust={result.trust} rank={result.rank} honor={result.honor}"
+        f" stage={result.stage}"
+    )
+    assert result.honor == "none"
+    assert "admiral" not in result.summary()
+
+
+def test_an_anonymous_presentation_does_not_reach_card_verification(
+    store, holder, keyset, monkeypatch
+):
+    """C-6 / Ruling 10(b). The mechanism test S-05's timing test cannot be.
+
+    `Door.check` ran `verify_for` -- the whole thirteen-step procedure -- and a
+    membership lookup before it asked whether the presenter had proved anything
+    at all. Steps 5 and 6 walk every key in `payload.devices`, so an anonymous
+    caller bought verifier CPU per kilobyte it sent. A counter, not a clock:
+    the procedure must run **zero** times for a no-proof presentation at a door
+    that does not set `allow_card_only`.
+    """
+    calls = 0
+    real = card_mod.verify_card
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(card_mod, "verify_card", counted)
+    result = Door(open_door(), store).check(
+        json.loads(json.dumps(holder.card)), now=fx.NOW, issuer_keys=keyset
+    )
+    assert not result.ok
+    assert calls == 0, (
+        f"a presentation carrying no proof ran the card procedure {calls} time(s);"
+        " the cheapest refusal has to come first or the entry point is a"
+        " CPU faucet for anyone who can open a connection"
+    )
+
+
+def test_an_anonymous_presentation_reads_no_trust_row_and_no_membership(
+    store, holder, keyset, monkeypatch
+):
+    """The other half of the same ordering: no store read either.
+
+    Ruling 9 rejects filtering the four members out of the refusal, because a
+    filter leaves the reads -- and their two `exclusive_lock` acquisitions --
+    on the anonymous path. The reads move below the gate, so this counts them.
+    """
+    reads: list[str] = []
+    monkeypatch.setattr(
+        trust.TrustStore, "row", lambda self, issuer, ain: reads.append("row")
+    )
+    monkeypatch.setattr(
+        trust.TrustStore, "honor", lambda self, issuer: reads.append("honor")
+    )
+    monkeypatch.setattr(
+        Door, "membership", lambda self, issuer, ain: reads.append("membership")
+    )
+    result = Door(open_door(), store).check(
+        json.loads(json.dumps(holder.card)), now=fx.NOW, issuer_keys=keyset
+    )
+    assert not result.ok
+    assert reads == [], f"an anonymous presentation drove {reads}"
+
+
+def test_a_door_that_admits_on_a_card_alone_still_verifies_it(store, holder, keyset):
+    """The guard against over-correcting.
+
+    `allow_card_only` is the one opt-in that reaches the policy without a
+    proof, and it must still run the whole procedure and still demand
+    `claims_current_state`. Hoisting the proof gate must not hoist this door
+    past its own verification.
+    """
+    place = open_door(allow_card_only=True)
+    result = check_admission(holder.card, place, store, issuer_keys=keyset, now=fx.NOW)
+    assert result.decision is Admission.DENIED
+    assert result.todo == (door_mod.NEEDS_CURRENT_STATE,)
+
+    forged = json.loads(json.dumps(holder.card))
+    forged["signature"] = "A" * len(forged["signature"])
+    invalid = check_admission(
+        json.dumps(forged).encode("utf-8"),
+        place,
+        store,
+        issuer_keys=keyset,
+        now=fx.NOW,
+    )
+    assert invalid.decision is Admission.INVALID
+
+
+def test_a_refusal_for_want_of_current_state_discloses_nothing_either(
+    store, holder, keyset
+):
+    """`NEEDS_CURRENT_STATE` is the same shape and gets the same constructor."""
+    logged_in(store, holder)
+    store.apply(
+        holder.issuer,
+        holder.ain,
+        event="vouched_by_admiral",
+        granted_by="automatic",
+        to=9,
+        now=fx.NOW,
+    )
+    result = check_admission(
+        holder.card,
+        open_door(allow_card_only=True),
+        store,
+        issuer_keys=keyset,
+        now=fx.NOW,
+    )
+    assert result.todo == (door_mod.NEEDS_CURRENT_STATE,)
+    assert result.trust is None and result.rank is None and result.stage is None
+    assert result.honor == "none"
+
+
+def test_a_proof_that_names_another_subject_discloses_nothing(store, holder, keyset):
+    """A mismatched proof is refused above the gate, so it learns nothing.
+
+    The presenter supplied the card, so `issuer` and `ain` come back to them
+    unchanged; the door's private opinion of that subject does not.
+    """
+    logged_in(store, holder)
+    store.apply(
+        holder.issuer,
+        holder.ain,
+        event="vouched_by_admiral",
+        granted_by="automatic",
+        to=9,
+        now=fx.NOW,
+    )
+    other = check_admission(
+        holder.card,
+        open_door(),
+        store,
+        proof=possession(holder, ain=fx.new_ain()),
+        issuer_keys=keyset,
+        now=fx.NOW,
+    )
+    assert other.decision is Admission.INVALID
+    assert other.trust is None and other.rank is None and other.stage is None
+
+
+def test_a_refused_anonymous_presentation_does_not_grow_the_door_journal(
+    store, holder, keyset
+):
+    """S-09. `Door.admit` journalled every decision, refusals included.
+
+    An `fsync`-ed append per call, 302 bytes each, with no bound, no rotation
+    and no sweep, driven by anyone holding a copy of somebody's public card.
+    Measured before the repair: 20 presentations wrote 20 rows.
+    """
+    door = Door(open_door(), store)
+    for _ in range(20):
+        refused = door.admit(
+            json.loads(json.dumps(holder.card)), now=fx.NOW, issuer_keys=keyset
+        )
+        assert not refused.ok
+    assert len(door.admissions()) == 0, (
+        f"{len(door.admissions())} journal rows were written for presentations"
+        " that proved nothing, on a store nothing ever prunes"
+    )
+    assert door.refusals == 20, (
+        "the rows an operator no longer gets have to be counted, or the traffic"
+        f" becomes invisible instead of bounded: refusals={door.refusals}"
+    )
+
+
+def test_the_journal_still_records_a_decision_that_was_actually_made(
+    store, holder, keyset
+):
+    """The guard against over-correcting: a policy refusal is still a decision."""
+    logged_in(store, holder)
+    door = Door(open_door(min_trust=9), store)
+    refused = door.admit(
+        holder.card, proof=possession(holder), now=fx.NOW, issuer_keys=keyset
+    )
+    assert refused.decision is Admission.DENIED
+    assert len(door.admissions()) == 1
+    assert door.refusals == 0
+
+    # A second place, because a journal is keyed on `place_id` and two doors
+    # sharing one would be counting each other's rows.
+    open_room = Door(open_door(place_id="atrium", label="the atrium"), store)
+    admitted = open_room.admit(
+        holder.card, proof=possession(holder), now=fx.NOW, issuer_keys=keyset
+    )
+    assert admitted.ok
+    assert len(open_room.admissions()) == 1
+    assert open_room.refusals == 0
+
+
+def test_the_summary_never_renders_the_trust_row(store, holder, keyset):
+    """Ruling 9's sweep row: `summary()` must not gain `trust` or `rank`.
+
+    `todo` is documented as prose meant to be shown to a person verbatim, so a
+    deployment is actively encouraged to render the object. The score and the
+    rank are public attributes beside it and the renderer must never reach for
+    them -- including on the results that legitimately carry them.
+    """
+    logged_in(store, holder)
+    store.apply(
+        holder.issuer,
+        holder.ain,
+        event="vouched_by_admiral",
+        granted_by="automatic",
+        to=9,
+        now=fx.NOW,
+    )
+    admitted = check_admission(
+        holder.card,
+        open_door(),
+        store,
+        proof=possession(holder),
+        issuer_keys=keyset,
+        now=fx.NOW,
+    )
+    assert admitted.ok
+    assert admitted.trust == 9 and admitted.rank == "admiral"
+    rendered = admitted.summary()
+    assert "9" not in rendered.replace(admitted.ain, "").replace(fx.NOW, "")
+    assert "admiral" not in rendered
+
+
+def test_a_door_that_only_ever_checks_still_counts_its_refusals(
+    store, holder, keyset
+):
+    """The counter is on the decision, not on the write.
+
+    An operator watching refusal traffic should not have to know whether the
+    deployment calls `check` or `admit`; `admit` is the one that used to leave
+    evidence, and it is the one that no longer does.
+    """
+    door = Door(open_door(), store)
+    for _ in range(5):
+        assert not door.check(
+            json.loads(json.dumps(holder.card)), now=fx.NOW, issuer_keys=keyset
+        ).ok
+    assert door.refusals == 5
+    assert door.admissions() == ()
+
+
+def test_a_receipt_that_did_not_verify_is_not_a_proof(store, holder, keyset):
+    """C-6 item 5. The `ReceiptVerification` branch was the asymmetric sibling.
+
+    `proof_failure` refuses a `LoginResult` whose `ok` is False and asked the
+    receipt branch nothing at all. It was safe only because `verify_receipt`
+    raises rather than returning a failed verification -- the safety resting on
+    a neighbouring module's choice of failure mode, which is the shape that
+    produced R-01, R-02 and R-05. A `ReceiptVerification` carrying no verified
+    bytes proves nothing and must be refused as a proof.
+    """
+    from aida_id.login import ReceiptVerification
+
+    hollow = ReceiptVerification(
+        claims={
+            "ain": holder.ain,
+            "issuer": holder.issuer,
+            "audience": AUDIENCE,
+            "trust": 10,
+            "rank": "admiral",
+        },
+        payload=b"",
+        signature="",
+        digest="",
+    )
+    place = open_door(audience=AUDIENCE)
+    result = check_admission(
+        holder.card, place, store, proof=hollow, issuer_keys=keyset, now=fx.NOW
+    )
+    assert result.decision is Admission.INVALID
+    assert result.trust is None and result.rank is None
+
+
+# --------------------------------------------------------------------------
+# C-cluster: `allow_card_only` decides admission, and nothing else
+# --------------------------------------------------------------------------
+
+
+def _offline_door(**fields) -> PlaceRequirement:
+    fields.setdefault("allow_card_only", True)
+    return open_door(**fields)
+
+
+def _current(_issuer: str, _ain: str) -> int:
+    """The freshness source an offline door MUST pass; generation 1 is live."""
+    return 1
+
+
+def test_an_offline_door_does_not_disclose_its_private_opinion_of_a_holder(
+    store, holder, keyset
+):
+    """T-03 / F4-03(b). One boolean switched off Ruling 9.
+
+    Ruling 9's rule is that the door's private opinion of a holder is readable
+    only by a party who proved they hold a key that holder's card names. It was
+    implemented by hoisting one gate -- `proof is None and not
+    place.allow_card_only` -- so setting the flag put `trust`, `rank` and
+    `honor` back on the result for anyone holding a copy of a public card.
+    Measured on the shipped tree: `trust=0 rank='crew' honor='full'
+    stage='verified'` to a presenter with no key at all, at a door holding
+    `trust=9 rank='admiral'`.
+
+    `claims_current_state` is a property of the card, not a proof of
+    possession, and must not unlock the row. The operator opted into admitting
+    without proof; they did not opt into publishing their opinion of a holder
+    to whoever obtained that holder's card.
+    """
+    logged_in(store, holder)
+    store.apply(
+        holder.issuer,
+        holder.ain,
+        event="vouched_by_admiral",
+        granted_by="automatic",
+        to=9,
+        now=fx.NOW,
+    )
+    admitted = check_admission(
+        json.loads(json.dumps(holder.card)),
+        _offline_door(),
+        store,
+        issuer_keys=keyset,
+        now=fx.NOW,
+        generation_source=_current,
+    )
+    assert admitted.ok, "the operator's opt-in still admits; that is not the finding"
+    assert admitted.trust is None and admitted.rank is None, (
+        "a presenter who proved nothing was told the door's private trust row:"
+        f" trust={admitted.trust} rank={admitted.rank}"
+    )
+    assert admitted.honor == "none"
+    assert admitted.stage is None
+    assert "admiral" not in admitted.summary()
+
+
+def test_a_proved_presentation_still_gets_its_own_row_at_an_offline_door(
+    store, holder, keyset
+):
+    """The guard against over-correcting: binding is what unlocks the row, and
+    an offline door is not barred from disclosing to a bound presenter."""
+    logged_in(store, holder)
+    store.apply(
+        holder.issuer,
+        holder.ain,
+        event="vouched_by_admiral",
+        granted_by="automatic",
+        to=9,
+        now=fx.NOW,
+    )
+    admitted = check_admission(
+        holder.card,
+        _offline_door(),
+        store,
+        proof=possession(holder),
+        issuer_keys=keyset,
+        now=fx.NOW,
+        generation_source=_current,
+    )
+    assert admitted.ok
+    assert admitted.trust == 9 and admitted.rank == "admiral"
+    assert admitted.honor == "full" and admitted.stage is not None
+
+
+def test_an_offline_door_refuses_an_unaccepted_issuer_before_it_verifies(
+    store, holder, keyset, monkeypatch
+):
+    """T-03 / F4-03, the cost half. Ruling 10(b) said the marginal cost of one
+    anonymous request must not be a function of what the caller sends.
+
+    At an offline door the whole thirteen-step procedure was bought by anyone
+    who could send bytes: measured 23.77 ms per presentation, 29.66 ms for a
+    64-device card. Admission on a card alone is the opt-in; spending the
+    procedure on a card this door could never admit is not, and the refusals
+    that need no cryptography have to come first. A counter, not a clock.
+    """
+    calls = 0
+    real = card_mod.verify_card
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(card_mod, "verify_card", counted)
+
+    elsewhere = _offline_door(accepted_issuers={fx.ISSUER_B: IssuerFloor()})
+    refused = Door(elsewhere, store).check(
+        json.loads(json.dumps(holder.card)), now=fx.NOW, issuer_keys=keyset
+    )
+    assert not refused.ok
+    assert calls == 0, (
+        "a card from an issuer this door does not accept ran the procedure"
+        f" {calls} time(s) before the free refusal"
+    )
+    assert refused.trust is None and refused.rank is None and refused.stage is None
+
+    shut = _offline_door(accepted_issuers={})
+    assert not Door(shut, store).check(
+        json.loads(json.dumps(holder.card)), now=fx.NOW, issuer_keys=keyset
+    ).ok
+    assert calls == 0
+
+
+def test_an_offline_door_reads_no_trust_row_for_a_card_it_cannot_accept(
+    store, holder, keyset, monkeypatch
+):
+    """The other half of the same ordering, at the door the flag opens."""
+    reads: list[str] = []
+    monkeypatch.setattr(
+        trust.TrustStore, "row", lambda self, issuer, ain: reads.append("row")
+    )
+    monkeypatch.setattr(
+        trust.TrustStore, "honor", lambda self, issuer: reads.append("honor")
+    )
+    monkeypatch.setattr(
+        Door, "membership", lambda self, issuer, ain: reads.append("membership")
+    )
+    door = Door(_offline_door(accepted_issuers={fx.ISSUER_B: IssuerFloor()}), store)
+    assert not door.check(
+        json.loads(json.dumps(holder.card)),
+        now=fx.NOW,
+        issuer_keys=keyset,
+        generation_source=_current,
+    ).ok
+    assert reads == [], f"an unproved presentation drove {reads}"
+
+
+def test_an_offline_door_does_not_journal_for_a_presenter_who_proved_nothing(
+    store, holder, keyset
+):
+    """T-03 / F4-03, the journal half. Ruling 10(c): an audit trail an
+    anonymous party writes to is not an audit trail.
+
+    `_journal` states the bound in terms -- "every row here corresponds to a
+    presentation that carried a valid proof of key possession, so the journal's
+    growth is bounded by authenticated use. That is why no rotation is
+    ordered" -- and one boolean removed it. Measured: 20 anonymous
+    presentations, 20 `fsync`-ed rows, and `Door.refusals` reading 0 because
+    they were not refusals.
+
+    The membership record is where a card-only admission is durably kept: one
+    record per member rather than one row per presentation, so an operator
+    still knows who was let in and the growth is bounded by the roster.
+    """
+    logged_in(store, holder)
+    door = Door(_offline_door(), store)
+    for _ in range(20):
+        admitted = door.admit(
+            json.loads(json.dumps(holder.card)),
+            now=fx.NOW,
+            issuer_keys=keyset,
+            generation_source=_current,
+        )
+        assert admitted.ok
+    assert len(door.admissions()) == 0, (
+        f"{len(door.admissions())} journal rows, each an fsync, written by a"
+        " presenter who proved nothing -- on the store the module declines to"
+        " rotate because it believes the growth is bounded by authenticated use"
+    )
+    assert door.unproved == 20, (
+        "traffic that is no longer written has to stay visible, or the bound is"
+        f" bought with a blind spot: unproved={door.unproved}"
+    )
+    assert len(door.roster()) == 1, "the admission itself is still recorded"
+
+
+def test_the_journal_bound_holds_on_both_kinds_of_door(store, holder, keyset):
+    """The bound `_journal` claims, stated as a test rather than as prose."""
+    logged_in(store, holder)
+    proved = Door(open_door(), store)
+    assert proved.admit(
+        holder.card, proof=possession(holder), now=fx.NOW, issuer_keys=keyset
+    ).ok
+    assert len(proved.admissions()) == 1
+    assert proved.unproved == 0
+    assert all(row["ain"] for row in proved.admissions())
+
+
+# --------------------------------------------------------------------------
+# U-03: the write a repeat presentation costs, and the one it does not
+# --------------------------------------------------------------------------
+
+
+class _Counted:
+    """A counting stand-in for one module-level helper, restored on exit."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.calls: list = []
+        self.real = getattr(door_mod, name)
+
+    def __enter__(self) -> "_Counted":
+        def counted(*args, **kwargs):
+            self.calls.append(args[0] if args else None)
+            return self.real(*args, **kwargs)
+
+        setattr(door_mod, self.name, counted)
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        setattr(door_mod, self.name, self.real)
+
+    def __len__(self) -> int:
+        return len(self.calls)
+
+
+def test_a_repeat_anonymous_presentation_does_not_rewrite_a_membership(
+    store, holder, keyset
+):
+    """U-03. T-03's repair moved the anonymous cost; it did not remove it.
+
+    `_journal` names the membership record as the bounded alternative to the
+    journal, and it is bounded in the dimension that was not the problem: the
+    **roster** is bounded by the roster, and the **write rate** is bounded by
+    the request rate, which is what the verifier pays. Measured on the
+    unrepaired tree at an `allow_card_only` door, by a party holding no key:
+    50 anonymous presentations, 50 durable `write_store_file` calls and 50
+    acquisitions of `exclusive_lock` on `(issuer, ain)` -- the same key
+    `TrustStore.apply`, `open_row` and `Door.review` serialize on for that
+    subject, so the flood contended the holder's own writes.
+
+    The record's content did not change between presentations; only
+    `changed_at` and `reason` moved. A timestamp is not a state change.
+    """
+    logged_in(store, holder)
+    door = Door(_offline_door(), store)
+    with _Counted("write_store_file") as writes, _Counted("store_lock") as locks:
+        for _ in range(50):
+            admitted = door.admit(
+                json.loads(json.dumps(holder.card)),
+                now=fx.NOW,
+                issuer_keys=keyset,
+                generation_source=_current,
+            )
+            assert admitted.ok
+        assert len(writes) == 1, (
+            f"{len(writes)} durable membership writes for 50 anonymous"
+            " presentations of one unchanged member; the roster grew by one"
+        )
+        assert len(locks) == 1, (
+            f"{len(locks)} acquisitions of the subject's own lock, driven by a"
+            " party holding no key"
+        )
+    assert len(door.roster()) == 1
+
+
+def test_a_state_change_is_still_written_at_the_first_presentation_and_at_an_unmute(
+    store, holder, keyset, moderator
+):
+    """The guard against over-correcting: the two changes that must be durable.
+
+    A new member and an unmute are state changes and are written. A repeat
+    presentation of an unchanged member is a read.
+    """
+    logged_in(store, holder)
+    door = Door(open_door(audience=AUDIENCE), store)
+    with _Counted("write_store_file") as writes:
+        assert door.admit(
+            holder.card, proof=possession(holder), now=fx.NOW, issuer_keys=keyset
+        ).ok
+        assert len(writes) == 1, "a new member is a state change"
+
+        store.set_honor(fx.ISSUER_A, "none", decided_by=moderator)
+        muted = door.review(holder.issuer, holder.ain, now=fx.NOW)
+        assert muted is not None and muted.muted
+        assert len(writes) == 2, "a mute is a state change"
+
+        store.set_honor(fx.ISSUER_A, "full", decided_by=moderator)
+        assert door.admit(
+            holder.card, proof=possession(holder), now=fx.NOW, issuer_keys=keyset
+        ).ok
+        assert len(writes) == 3, "an unmute is a state change"
+        assert door.membership(holder.issuer, holder.ain).muted is False
+
+        assert door.admit(
+            holder.card, proof=possession(holder), now=fx.NOW, issuer_keys=keyset
+        ).ok
+        assert len(writes) == 3, (
+            "an unchanged member was rewritten; only `changed_at` moved and a"
+            " timestamp is not a state change"
+        )
+
+
+# --------------------------------------------------------------------------
+# U-04: charter section 9.13's MUST, at every site the condition arises
+# --------------------------------------------------------------------------
+
+
+KEY_START = "2026-01-01T00:00:00Z"
+"""Before every timestamp in this suite, so a withdrawal key is in window."""
+
+
+def withdraw(holder, *, at: str = fx.NOW) -> ledger_mod.WithdrawalNotice:
+    """Record a **verified** section 9.13 notice in this verifier's register.
+
+    The register is `ledger.PinStore`'s, under the same store root the door
+    keeps its memberships in, because that is where a verifier already keeps
+    its per-`(issuer, subject)` state. Nothing here constructs a notice by
+    hand: the document is signed and goes through `verify_withdrawal`, so the
+    only path into the register is the one a real deployment has.
+    """
+    key = fx.new_key()
+    statement = ledger_mod.withdrawal_statement(
+        ain=holder.ain,
+        issuer=holder.issuer,
+        issuer_key_id=key.fingerprint,
+        withdrawn_at=at,
+    )
+    document = {**statement, "sig": ledger_mod.sign_withdrawal(key, statement)}
+    notice = ledger_mod.verify_withdrawal(
+        document,
+        key_set=ledger_mod.KeySet(
+            [
+                ledger_mod.IssuerKey(
+                    key_id=key.fingerprint,
+                    public_key=key.public_key,
+                    not_before=KEY_START,
+                )
+            ]
+        ),
+        subject=holder.ain,
+        now=at,
+    )
+    ledger_mod.PinStore().withdraw(holder.issuer, holder.ain, notice)
+    return notice
+
+
+def test_a_withdrawn_subject_is_refused_at_every_door_that_can_ask(
+    store, holder, keyset
+):
+    """U-04. The MUST was enforced at exactly one call site, and a rule
+    enforced in one place is advice.
+
+    Charter v1.6 section 9.13: *a verifier holding a valid withdrawal notice
+    for `(issuer, ain)` MUST NOT complete a login for that pair*. Round four
+    wired `login.verify_response` and nothing else, so the erasure took effect
+    on new logins immediately and on everything else after up to 24 hours (a
+    receipt minted before the notice) or 90 days (a card at an offline door).
+    Measured on the unrepaired tree: `verify_response` UNHONORED, and the same
+    subject `ADMITTED` at an online door on a pre-notice receipt, at an
+    offline door on a copy of the card, and through `check_admission`.
+
+    A door admitting that pair on a stale bearer token is the same act under a
+    different function name.
+    """
+    logged_in(store, holder)
+    early = receipt(holder)  # minted before the notice, still inside its TTL
+    withdraw(holder)
+
+    online = Door(open_door(audience=AUDIENCE), store)
+    with_login = online.admit(
+        holder.card, proof=possession(holder), now=fx.NOW, issuer_keys=keyset
+    )
+    assert with_login.decision is Admission.DENIED, "a login proof for a withdrawn pair"
+    assert "withdraw" in with_login.detail
+
+    with_receipt = online.admit(
+        holder.card, proof=early, now=fx.NOW, issuer_keys=keyset
+    )
+    assert with_receipt.decision is Admission.DENIED, (
+        "a receipt minted before the notice outlives the erasure by its whole TTL"
+    )
+
+    offline = Door(_offline_door(audience=AUDIENCE), store)
+    card_only = offline.admit(
+        json.loads(json.dumps(holder.card)),
+        now=fx.NOW,
+        issuer_keys=keyset,
+        generation_source=_current,
+    )
+    assert card_only.decision is Admission.DENIED, "a card alone at an offline door"
+
+    free = check_admission(
+        holder.card,
+        open_door(audience=AUDIENCE),
+        store,
+        proof=possession(holder),
+        issuer_keys=keyset,
+        now=fx.NOW,
+    )
+    assert free.decision is Admission.DENIED, "the free function is a door too"
+
+    assert online.roster() == () and offline.roster() == (), (
+        "a withdrawn subject was recorded as a member of a room"
+    )
+    assert len(online.admissions()) == 0, (
+        "a refusal that reached no policy step writes no journal row, and this"
+        " one names a person who asked to be erased"
+    )
+
+
+def test_a_member_withdrawn_after_admission_is_muted_at_the_next_review(
+    store, holder, keyset
+):
+    """The site the census finds that the finding did not name.
+
+    `review` re-runs the local half of the policy for a member already on the
+    roster. A withdrawal is the strongest local fact a verifier can hold about
+    a subject, and a member kept in good standing after one is the same defect
+    one call further on.
+    """
+    logged_in(store, holder)
+    door = Door(open_door(audience=AUDIENCE), store)
+    assert door.admit(
+        holder.card, proof=possession(holder), now=fx.NOW, issuer_keys=keyset
+    ).ok
+    withdraw(holder)
+    member = door.review(holder.issuer, holder.ain, now=fx.NOW)
+    assert member is not None and member.muted, "a withdrawn member kept full standing"
+    assert "withdraw" in member.reason
+
+
+def test_a_door_that_holds_no_notices_says_so_rather_than_omitting_the_argument(
+    store, holder, keyset
+):
+    """The explicit statement, and the fact that absence is not one.
+
+    A door's register is the one under its own store root, so there is no way
+    to build a door that does not ask -- absence cannot switch the check off.
+    A verifier whose notices live somewhere else names its own index when the
+    door is built, and one that holds none says so with
+    `login.no_withdrawal_notices`, exactly as `verify_response` requires.
+
+    It is a **constructor** argument and not a per-call one on purpose: a door
+    has one answer to "do I hold a notice for this pair", and a keyword on
+    `check` would be a way for one call to admit a pair the door's own register
+    refuses -- the bypass this repair removes rather than relocates.
+    """
+    logged_in(store, holder)
+    withdraw(holder)
+    place = open_door(audience=AUDIENCE)
+    assert not Door(place, store).admit(
+        holder.card, proof=possession(holder), now=fx.NOW, issuer_keys=keyset
+    ).ok
+
+    declared = Door(place, store, withdrawn=no_withdrawal_notices).admit(
+        holder.card, proof=possession(holder), now=fx.NOW, issuer_keys=keyset
+    )
+    assert declared.ok, "a configured answer is an answer"
+
+    with pytest.raises(PolicyError):
+        Door(place, store, withdrawn="yes")
+    assert "withdrawn" not in door_mod.Door.check.__code__.co_varnames, (
+        "a per-call withdrawn keyword is a way for one call to admit a pair the"
+        " door's own register refuses"
+    )
+
+
+def test_the_withdrawal_refusal_costs_no_verification_and_no_store_read(
+    store, holder, keyset
+):
+    """It is also the cheapest refusal the door has, and it asserts nothing.
+
+    The pair is read from the presented document without verifying it -- the
+    same standing `_declared_issuer` has, and for the same reason: the read may
+    only ever subtract from what the door would have accepted.
+    """
+    logged_in(store, holder)
+    withdraw(holder)
+    door = Door(open_door(audience=AUDIENCE), store)
+    calls: list[str] = []
+    real = door_mod.verify_for
+    door_mod.verify_for = lambda *a, **k: calls.append("verified") or real(*a, **k)
+    try:
+        refused = door.admit(
+            holder.card, proof=possession(holder), now=fx.NOW, issuer_keys=keyset
+        )
+    finally:
+        door_mod.verify_for = real
+    assert not refused.ok
+    assert calls == [], "a withdrawn pair bought the thirteen-step procedure"
+    assert refused.trust is None and refused.rank is None and refused.stage is None
+    assert door.refusals == 1

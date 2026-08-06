@@ -74,6 +74,7 @@ from .timefmt import (
     format_ts,
     now_ts,
     parse_ts,
+    require_bounded,
     require_canonical_ts,
     within_window,
 )
@@ -100,6 +101,32 @@ DEVICE_SIGNER = Signer.ROOT_KEY
 CARD_SIGNER = Signer.ISSUER_KEY
 
 MAX_CARD_BYTES = 65_536
+"""How large a card may be on the wire.
+
+This bounds the **transport** and not the work. Steps 5 and 6 walk every key in
+`payload.devices`, so the cost of a presentation is a function of how many
+entries it carries, and the cheapest possible entry is what converts a byte
+budget into a work budget: measured on this tree, a 48 010-byte card carrying
+150 devices cost 38.3 ms to reject with a signature that was a run of 'A'
+characters. Worse, the cap is *skipped entirely* when the document arrives
+already parsed, because there are then no bytes to measure. `MAX_DEVICES` and
+`MAX_CHANNELS` are the bound on the work.
+"""
+MAX_DEVICES: int = 64
+MAX_CHANNELS: int = 32
+"""Count bounds on the two arrays whose members cost per element.
+
+**These are implementation limits, not charter values.** The specification
+fixes a byte cap and no count cap; that gap is recorded in `PENDING-FIXES.md`
+rather than papered over with a number the paper never chose. Both are
+keyword-overridable on `verify_card` (`max_devices=`, `max_channels=`), so a
+deployment that knows its own holders may raise or lower them.
+
+The residual is stated rather than claimed away: a *genuine* card at exactly
+`MAX_DEVICES` still costs steps 5 and 6 for every entry. That is bounded, and
+after C-6 it is charged to a caller who supplied a valid proof of possession --
+it is not a constant, and this round does not deliver one.
+"""
 MAX_JSON_DEPTH: int = 64
 """How deeply a card may nest before it is refused as malformed.
 
@@ -123,6 +150,16 @@ MAX_LIFETIME_SECONDS = MAX_LIFETIME_DAYS * DAY_SECONDS
 RECOMMENDED_LIFETIME_SECONDS = RECOMMENDED_LIFETIME_DAYS * DAY_SECONDS
 
 KEY_SET_MAX_AGE_SECONDS = 24 * 3600
+
+# The ceiling rule is `timefmt.require_bounded` and this name is a re-export,
+# not a second implementation. It was written here and again in `login`, one
+# module apart, with a test guarding the two against drift and a docstring
+# saying a shared home was impossible because `login` imports `card` and not
+# the reverse. True of those two and wrong about the package: `ledger` imports
+# neither and needed the same rule, so the third copy would have been the one
+# that drifted. It moved down to `timefmt`, which is below everything that
+# needs it and already owns the tolerances the ceilings are expressed against.
+
 
 KINDS: tuple[str, ...] = ("human", "agent")
 STAGES: tuple[str, ...] = ("verified", "real")
@@ -228,6 +265,13 @@ _LIFETIME = f"expires_at - issued_at MUST NOT exceed {MAX_LIFETIME_DAYS} days"
 _ORDERING = "bound_at <= issued_at < expires_at"
 _STAGE_ORDER = "stage is totally ordered verified < real"
 _DEVICE_ID = "a device id is the fingerprint of that entry's sign_key"
+_COUNT_BOUND = (
+    "a bound expressed in bytes does not bound work performed per element"
+)
+_ONE_ENTRY_PER_DEVICE = (
+    "one entry per device identifier; two make 'which key signed this' a"
+    " question the document cannot answer"
+)
 _RAW_DOCUMENT = (
     "verifiers canonicalize the raw parsed JSON, never a re-dump of a typed model"
 )
@@ -1063,7 +1107,24 @@ class IssuerKey:
         is not a courtesy: a hand-off block signed by the outgoing key at
         exactly its `not_after` is conformant and is the common case, so a
         window evaluated without the tolerance rejects a valid rotation.
+
+        **The tolerance has a ceiling.** It is the whole of this key's validity
+        window: measured on the unbounded form, a key whose `not_after` passed
+        in 2020 answered `True` for an instant in 2026 at
+        `tolerance_seconds=10**9`, which is an issuer key rotation that never
+        takes effect. `covers` is public on a public dataclass and is what
+        `verify_card` step 8 and `verify_chain` decide a signature's key on.
         """
+        require_bounded(
+            tolerance_seconds,
+            "tolerance_seconds",
+            SKEW_SECONDS,
+            why=(
+                "it is this key's whole validity window; widened, a key whose"
+                " not_after has passed goes on covering signatures and a"
+                " rotation never takes effect"
+            ),
+        )
         return within_window(instant, self.not_before, self.not_after, tolerance_seconds)
 
 
@@ -1260,8 +1321,36 @@ def mint(
     unregistered name still passes through and is still covered by the
     signature; that is the extension mechanism and this check does not narrow
     it.
+
+    **A writer that cannot produce an artifact its own verifier rejects.** That
+    is the rule F-02 settled for `ledger.append`, and this is its second site.
+    `mint` enforces, before it signs, every predicate of `verify_card` it is in
+    a position to evaluate: the `MAX_DEVICES` / `MAX_CHANNELS` count bounds
+    (step 5), one entry per device identifier (step 11 counts an identifier once
+    per entry, and `login.device_entry_of` refuses a repeat by name), and the
+    `MAX_CARD_BYTES` cap (step 1) measured on the canonical bytes it is about to
+    sign. Before this, 400 entries produced a 127 010-byte card against a
+    65 536-byte cap, which verified `INVALID` as bytes and `UNHONORED` as a
+    mapping -- whether a freshly signed artifact was verifiable depended on
+    which argument type the verifier was handed.
+
+    The size measure is the canonical form, which is a lower bound on any
+    serialization a caller may transmit: a document over the cap canonically is
+    over it however it is rendered.
     """
     _refuse_extension_collisions(payload_extensions, extensions)
+    if len(devices) > MAX_DEVICES:
+        raise PolicyError(
+            f"devices carries {len(devices)} entries, over the"
+            f" {MAX_DEVICES}-entry cap this issuer's own verifier applies",
+            rule=_COUNT_BOUND,
+        )
+    if len(channels) > MAX_CHANNELS:
+        raise PolicyError(
+            f"channels carries {len(channels)} entries, over the"
+            f" {MAX_CHANNELS}-entry cap this issuer's own verifier applies",
+            rule=_COUNT_BOUND,
+        )
     locator = require_issuer(issuer)
     if is_onion_issuer(locator) and issuer_key.public_key != onion_public_key(locator):
         raise SignatureError(
@@ -1290,6 +1379,7 @@ def mint(
         )
 
     entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for entry in devices:
         if isinstance(entry, BaseModel):
             raise PolicyError(
@@ -1302,6 +1392,12 @@ def mint(
                 f"device id {attestation['id']} is not the fingerprint of its sign_key",
                 rule=_DEVICE_ID,
             )
+        if attestation["id"] in seen:
+            raise MemberSetError(
+                f"devices names {attestation['id']} more than once",
+                rule=_ONE_ENTRY_PER_DEVICE,
+            )
+        seen.add(attestation["id"])
         if not verify_device_attestation(
             attestation, rendered["root_sig"], statement["root_key"]
         ):
@@ -1338,7 +1434,18 @@ def mint(
     document.update(dict(extensions or {}))
     document["signature"] = ""
 
-    Card.model_validate({**document, "signature": _PLACEHOLDER_SIGNATURE})
+    probe = {**document, "signature": _PLACEHOLDER_SIGNATURE}
+    Card.model_validate(probe)
+    check_counts(probe)
+    size = len(canonicalize(probe))
+    if size > MAX_CARD_BYTES:
+        # The placeholder is exactly as long as a real base64url signature, so
+        # this is the size of the artifact and not an estimate of it.
+        raise PolicyError(
+            f"this card canonicalizes to {size} bytes, over the"
+            f" {MAX_CARD_BYTES}-byte cap its own verifier applies at step 1",
+            rule=_COUNT_BOUND,
+        )
     check_signer(TAG_CARD, CARD_SIGNER)
     document["signature"] = issuer_key.sign(
         TAG_CARD, signed_region(document), signer=CARD_SIGNER
@@ -1563,6 +1670,41 @@ def parse_document(raw: bytes | str) -> dict[str, Any]:
     return document
 
 
+def check_counts(
+    document: Mapping[str, Any],
+    *,
+    max_devices: int = MAX_DEVICES,
+    max_channels: int = MAX_CHANNELS,
+) -> None:
+    """Refuse a payload carrying more entries than a verifier will walk.
+
+    This runs **first inside step 5**, before `validate_structure` walks
+    anything, because everything that walk does is per entry. It deliberately
+    says nothing about a payload that is not a mapping or an array that is not
+    a list: those are `validate_structure`'s rejections and its messages are
+    better. Counting is all this does.
+
+    It is a public export and Ruling 15(a) applies to it, so the meaning of a
+    quiet return is pinned here: it means **"no array is over its cap"** and it
+    never means "this is a card". That is a narrow answer and not a neutral one
+    -- for a document with no `payload` at all it is still true -- which is what
+    separates it from `reconstruct_preimages` returning `()` for a block the
+    rules forbid. A caller wanting a verdict calls `verify_card`.
+    """
+    payload = document.get("payload") if isinstance(document, Mapping) else None
+    if not isinstance(payload, Mapping):
+        return
+    for name, ceiling in (("devices", max_devices), ("channels", max_channels)):
+        entries = payload.get(name)
+        if isinstance(entries, list) and len(entries) > ceiling:
+            raise MemberSetError(
+                f"payload.{name} carries {len(entries)} entries, over the"
+                f" {ceiling}-entry cap; the byte cap bounds the transport and"
+                " this bounds the work",
+                rule=_COUNT_BOUND,
+            )
+
+
 def validate_structure(document: Mapping[str, Any]) -> None:
     """Every member of a card against its type, length, alphabet and profile.
 
@@ -1679,6 +1821,8 @@ def verify_card(
     algorithms: frozenset[str] = ALGORITHMS,
     device_ids: Sequence[str] | None = None,
     max_bytes: int = MAX_CARD_BYTES,
+    max_devices: int = MAX_DEVICES,
+    max_channels: int = MAX_CHANNELS,
     key_set_max_age_seconds: int = KEY_SET_MAX_AGE_SECONDS,
     skew_seconds: int = SKEW_SECONDS,
 ) -> CardVerification:
@@ -1700,7 +1844,64 @@ def verify_card(
     omitted argument MUST NOT silently remove a check. `{}` is a legal store
     meaning default-deny for every issuer and reports `UNHONORED`, which is a
     different and distinguishable answer.
+
+    `max_devices` and `max_channels` are checked first inside step 5, before
+    `validate_structure` walks anything, because steps 5 and 6 cost per entry
+    and `max_bytes` bounds only the transport -- and is skipped entirely for a
+    document that arrives already parsed. **The step order is not touched.**
+    Issuer-key resolution is step 8 precisely so that a signature is never
+    checked against a key the verifier has not yet decided it trusts; moving
+    step 9 above steps 5 and 6 would be the cheaper rejection at the cost of
+    the property the ordering exists for. The layer that may refuse early is
+    the door's admission policy, which the specification does not order.
+
+    **Every keyword below that widens a check has a ceiling** (`require_bounded`).
+    The two that decide are `skew_seconds` and `key_set_max_age_seconds`; the
+    three caps are conformance limits, so raising one accepts a document no
+    conforming verifier may accept anyway. All five may be tightened, and a
+    caller that wants no tolerance at all passes 0.
     """
+    require_bounded(
+        skew_seconds,
+        "skew_seconds",
+        SKEW_SECONDS,
+        why=(
+            "it is step 7's whole validity window, and a card's lifetime is the"
+            " only expiry an offline door has (R12); widened, the expiry check"
+            " does not fire at all"
+        ),
+    )
+    require_bounded(
+        key_set_max_age_seconds,
+        "key_set_max_age_seconds",
+        KEY_SET_MAX_AGE_SECONDS,
+        why=(
+            "this ceiling exists so that a key whose status has become"
+            " 'revoked' takes effect; widened, an issuer's revocation never"
+            " propagates to this verifier"
+        ),
+    )
+    require_bounded(
+        max_bytes,
+        "max_bytes",
+        MAX_CARD_BYTES,
+        why=(
+            "a card over the conformance cap is not a card this verifier may"
+            " accept, so raising it buys only the parse cost F-11 bounded"
+        ),
+    )
+    require_bounded(
+        max_devices,
+        "max_devices",
+        MAX_DEVICES,
+        why="steps 5 and 6 cost per entry, and the cap is what bounds them",
+    )
+    require_bounded(
+        max_channels,
+        "max_channels",
+        MAX_CHANNELS,
+        why="steps 5 and 6 cost per entry, and the cap is what bounds them",
+    )
     reference = require_canonical_ts(now, "now") if now else now_ts()
     checks: list[Check] = []
     warnings: list[str] = []
@@ -1781,8 +1982,9 @@ def verify_card(
         return finish(Outcome.INVALID, 4, exc.message)
     passed(4, "alg", str(parsed["alg"]))
 
-    # 5. members
+    # 5. members -- counts first, because everything below this line is per entry
     try:
+        check_counts(parsed, max_devices=max_devices, max_channels=max_channels)
         validate_structure(parsed)
     except AidaIdError as exc:
         return finish(Outcome.INVALID, 5, exc.message)
@@ -2021,6 +2223,8 @@ __all__ = [
     "KEY_STATUSES",
     "KINDS",
     "MAX_CARD_BYTES",
+    "MAX_CHANNELS",
+    "MAX_DEVICES",
     "MAX_GENERATION",
     "MAX_ISSUER_BYTES",
     "MAX_JSON_DEPTH",
@@ -2049,6 +2253,7 @@ __all__ = [
     "binding_of",
     "binding_statement",
     "card_signing_bytes",
+    "check_counts",
     "check_json_depth",
     "check_lifetime",
     "check_no_forbidden_members",
@@ -2064,6 +2269,7 @@ __all__ = [
     "require_alg",
     "require_card_version",
     "require_channel_kind",
+    "require_bounded",
     "require_ed25519",
     "require_fingerprint",
     "require_generation",

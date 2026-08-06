@@ -293,6 +293,7 @@ def run(*, root: str | Path | None = None, out: Writer = print) -> Result:
             resolved_at=clock.instant
         ),
         trust_store=trust.policies(),
+        withdrawn=login_mod.no_withdrawal_notices,
         now=clock.instant,
     )
     say.say("The service sends a nonce. The wallet signs it together with the name")
@@ -318,7 +319,9 @@ def run(*, root: str | Path | None = None, out: Writer = print) -> Result:
         key=verifier_key.public_key,
         expected_audience=VERIFIER,
         accepted_issuers=(ISSUER,),
+        withdrawn=login_mod.no_withdrawal_notices,
         now=clock.instant,
+        deny_list=login_mod.no_replay_protection,
     )
     say.say("It fixes the expected audience and exactly one key from the context the")
     say.say("request arrived on, before it parses the token. Nothing inside the")
@@ -408,6 +411,7 @@ def run(*, root: str | Path | None = None, out: Writer = print) -> Result:
             resolved_at=clock.instant
         ),
         trust_store=trust.policies(),
+        withdrawn=login_mod.no_withdrawal_notices,
         now=clock.instant,
     )
     say.say("The root key authorizes the revocation, the issuer records it, and the")
@@ -593,7 +597,7 @@ def run(*, root: str | Path | None = None, out: Writer = print) -> Result:
         ain,
         "rebind",
         {
-            "method": "guardians",
+            "method": "guardian_recovery",
             "recovery_id": recovery_id,
             "generation": 2,
             "old_root_fpr": root_key.fingerprint,
@@ -678,6 +682,7 @@ def run(*, root: str | Path | None = None, out: Writer = print) -> Result:
             resolved_at=executed_at
         ),
         trust_store=trust.policies(),
+        withdrawn=login_mod.no_withdrawal_notices,
         now=executed_at,
     )
     offline = card_mod.verify_card(

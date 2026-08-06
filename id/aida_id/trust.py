@@ -44,6 +44,7 @@ from typing import Any, Callable, Mapping
 
 from . import ain as ain_mod
 from . import card as card_mod
+from . import keys as keys_mod
 from . import receipts as receipts_mod
 from . import store as store_mod
 from .card import HONORS, IssuerPolicy, require_issuer, require_stage
@@ -166,12 +167,70 @@ def require_ain(value: object, member: str = "ain") -> str:
     return canonical
 
 
+ACTOR_TAG_BYTES = 16
+ACTOR_TAG_CHARACTERS = 22
+"""A published `granted_by` actor tag: 22 base64url-nopad characters, 16 bytes.
+
+Charter section 8.5 (v1.6). Stated here as well as in `ledger.py` because this
+is where a local row becomes a published block, and a boundary that cannot
+state the shape it is converting to cannot refuse a value that is not it."""
+
+_PUBLISHED_ACTOR = (
+    "a published granted_by is the reserved literal or a keyed 128-bit actor"
+    " tag, never the AIN a local row records"
+)
+
+
+def require_actor_tag(value: object, member: str = "actor_tag") -> str:
+    """The published form of an actor: `automatic`, or a keyed 128-bit tag.
+
+    The shape only. Nothing in this package holds the per-issuer `actor_key`
+    that computes a tag, so nothing here may imply that a tag it accepted was
+    computed under anybody's key -- what is enforced is that a value the charter
+    forbids cannot reach a published block. `ledger._actor` applies the same
+    rule on the reading side; this is the writing side of one rule.
+    """
+    if not isinstance(value, str) or not value:
+        raise PolicyError(
+            f"{member} is REQUIRED to publish a human-actor trust event",
+            rule=_PUBLISHED_ACTOR,
+        )
+    if value == AUTOMATIC:
+        return value
+    if len(value) != ACTOR_TAG_CHARACTERS:
+        raise PolicyError(
+            f"{member} is {value!r}: charter section 8.5 admits the reserved"
+            f" {AUTOMATIC!r} or a keyed 128-bit actor tag of"
+            f" {ACTOR_TAG_CHARACTERS} base64url-nopad characters, and never an"
+            " AIN, a fingerprint or a channel handle",
+            rule=_PUBLISHED_ACTOR,
+        )
+    try:
+        keys_mod.b64u_decode(value, expect=ACTOR_TAG_BYTES)
+    except AidaIdError as exc:
+        raise PolicyError(
+            f"{member} is {value!r}, which is not a canonical base64url-nopad"
+            f" {ACTOR_TAG_BYTES}-byte actor tag: {exc.message}",
+            rule=_PUBLISHED_ACTOR,
+        ) from None
+    return value
+
+
 def require_granted_by(value: object, member: str = "granted_by") -> str:
     """Provenance: a canonical AIN at this verifier, or the literal `automatic`.
 
     A channel handle is refused. Channel internals never appear in a public
     record, and a moderator's Discord name in a world-readable block is a
     deanonymization vector rather than an audit trail.
+
+    **This is the LOCAL rule and it is deliberately not the published one.** A
+    verifier-local row names the actor, because the row is never exported and an
+    operator asking who moved a score is entitled to a name. Charter section 8.5
+    governs what may appear in a world-readable block, which is a different
+    object with a different reader; `TrustEvent.detail` is the boundary between
+    them and `require_actor_tag` is the rule on the far side. Applying the
+    published rule here instead would put a tag nobody can resolve in the one
+    store whose whole purpose is that its operator can.
     """
     if not isinstance(value, str) or not value:
         raise PolicyError(
@@ -362,11 +421,56 @@ class TrustEvent:
         """True when the event changed no number and is recorded anyway."""
         return self.old == self.new
 
-    def detail(self) -> dict[str, Any]:
-        """The `trust_event` ledger block's `detail`, in its exact member set."""
+    def detail(self, *, actor_tag: str | None = None) -> dict[str, Any]:
+        """The `trust_event` ledger block's `detail`, in its exact member set.
+
+        **`granted_by` is not the same value here as it is on the row, and this
+        method is the boundary where that becomes true.** A verifier-local row
+        records the actor's canonical AIN, which is correct: the row is local,
+        it is never exported, and an operator asking "who moved this score" is
+        entitled to a name. A **published** block is a different object with a
+        different reader, and charter section 8.5 (v1.6) admits only the
+        reserved literal `"automatic"` or a keyed 128-bit actor tag there --
+        never an AIN -- because sorting an issuer's chains by `granted_by`
+        otherwise yields every decision a moderator ever made, permanently and
+        publicly, about people who are not them.
+
+        Until this method took `actor_tag`, it emitted the AIN and called the
+        result "the ledger row's exact member set": `ledger.check_detail_members`
+        refuses that block, so this package could **write an artifact its own
+        verifier rejects** -- the class F-02 settled for `ledger.append` and
+        S-06 settled for `card.mint`, at a third site, reached because
+        `granted_by`'s refusal landed in `ledger.py` and this module is not in
+        that file's cluster. It is refused here instead, at the boundary, so the
+        failure is a typed error naming the charter rather than a `ChainError`
+        surfacing from an append the caller has already committed to.
+
+        `actor_tag` is the caller's, because **nothing in this package can
+        compute one**: the tag is an HMAC under a per-issuer `actor_key`, and
+        that key's lifecycle -- generation, its place in `StoreLayout`, and the
+        rotation rule -- is deferred and recorded as a deferral in
+        `docs/pim/v1-implementation-status.md`. This method therefore does not
+        pretend to derive a tag, and it does not silently pass an AIN through:
+        an event with a human actor and no tag has no conforming published form
+        yet, and says so.
+        """
+        if self.granted_by == AUTOMATIC:
+            published = AUTOMATIC
+        elif actor_tag is None:
+            raise PolicyError(
+                f"granted_by is {self.granted_by!r}, an AIN, and charter section"
+                " 8.5 admits only 'automatic' or a keyed 128-bit actor tag in a"
+                " published trust_event; pass actor_tag= for this actor. The"
+                " per-issuer actor_key that computes one is not implemented in"
+                " this release and is recorded as a deferral, so a human-actor"
+                " trust_event has no conforming published form yet",
+                rule=_PUBLISHED_ACTOR,
+            )
+        else:
+            published = require_actor_tag(actor_tag)
         return {
             "event": self.event,
-            "granted_by": self.granted_by,
+            "granted_by": published,
             "new": self.new,
             "old": self.old,
         }

@@ -26,17 +26,30 @@ routinely reversed; ejecting destroys the provenance needed to reverse one
 correctly, cuts people off for actions outside their control, and buys nothing
 that waiting out a receipt's 24-hour lifetime does not already give.
 
+**A withdrawal is asked about at every door, not at one call site.** Charter
+v1.6 section 9.13's MUST -- *a verifier holding a valid withdrawal notice for
+`(issuer, ain)` MUST NOT complete a login for that pair* -- was implemented in
+`login.verify_response` and nowhere else, so a subject who had exercised their
+erasure right was still admitted here on a receipt minted before the notice
+(up to 24 h) or on a copy of their card at an offline door (up to 90 days).
+Admitting that pair to a room on a stale bearer token is the same act under a
+different function name. The question is asked in `_refusal_before_verification`
+for every presentation and in `review` for every member already on the roster,
+and the answer comes from the register under this door's own store root, so
+there is no door that does not ask and no argument whose absence turns it off.
+
 Membership storage takes a configurable root and compiles in no absolute path.
 """
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping as MappingABC
 from functools import partial
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from . import card as card_mod
 from .card import (
@@ -57,7 +70,8 @@ from .issuers import (
     write_store_file,
 )
 from .card import require_ain as require_canonical_ain
-from .login import LoginResult, ReceiptVerification
+from .ledger import withdrawal_index
+from .login import LoginResult, ReceiptVerification, WithdrawalIndex
 from .store import StoreLayout, require_member, store_slug
 from .store import exclusive_lock as store_lock
 from .timefmt import now_ts, require_canonical_ts
@@ -105,6 +119,21 @@ NEEDS_CURRENT_STATE = (
     " so it can tell a superseded card from a live one"
 )
 """The to-do an offline door hands someone whose freshness it could not establish."""
+
+WITHDRAWN_TODO = (
+    "this identity was withdrawn at its issuer; there is no step that reverses"
+    " a withdrawal, and a new identity is a new enrolment"
+)
+"""The to-do for a subject this verifier holds a section 9.13 notice for.
+
+It is a to-do that says *there is nothing to do*, deliberately: withdrawal is
+final in v1 (`ledger.WithdrawalNotice`), so a list that suggested otherwise
+would send someone to an issuer that cannot help them."""
+
+_WITHDRAWN = (
+    "charter section 9.13: a verifier holding a valid withdrawal notice for"
+    " (issuer, ain) admits that pair nowhere, on no evidence"
+)
 
 _NOT_A_VERDICT: tuple[Outcome, ...] = (
     Outcome.INVALID,
@@ -293,6 +322,32 @@ class PlaceRequirement:
     with no proof of key possession. It is off by default because a card is
     portable, public and served by lookup, so holding a copy is evidence of
     nothing at all.
+
+    **`allow_card_only` decides admission and nothing else, and an operator
+    setting it should know exactly what they are buying.** It restores an
+    anonymous CPU cost: a presenter holding a copy of somebody's card gets the
+    thirteen-step verification procedure spent on it, bounded by
+    `card.MAX_DEVICES` and `card.MAX_CHANNELS`. **Measured on this tree, per
+    anonymous presentation at such a door: 5.0 ms for a one-device card and
+    46-48 ms for a full 64-device one** -- the cost is per device entry, so the
+    64-device figure is the one to size a deployment on. That is the price of
+    the feature and it cannot be avoided: a door cannot admit on a card it has
+    not verified.
+
+    The two numbers this paragraph used to give (24 ms and 30 ms) were an
+    estimate and were wrong in the dimension that matters -- they had the
+    64-device card costing a quarter more than a one-device card rather than
+    ten times as much -- and a disclosed price nobody re-measures is a price
+    the operator did not get. These were taken by presenting a copied card 30
+    times at a configured door, twice.
+
+    What such a door does **not** give up is the rest: a card from an issuer it
+    does not accept is refused before the procedure runs, a subject this
+    verifier holds a section 9.13 notice for is refused before it too, its
+    private opinion of a holder is not disclosed to a presenter who proved
+    nothing, no journal row is written for one, and -- since U-03 -- a repeat
+    presentation of an unchanged member costs **no durable write and no lock**
+    on that subject's record.
     """
 
     place_id: str
@@ -469,7 +524,15 @@ class PlaceRequirement:
 
 @dataclass(frozen=True)
 class Membership:
-    """One holder's standing at one door. Muting changes the state, not the row."""
+    """One holder's standing at one door. Muting changes the state, not the row.
+
+    **`changed_at` is when the state last changed, not when the member was
+    last seen.** It used to be both, because `admit` rewrote the record on
+    every presentation -- which is what made an anonymous flood at an
+    `allow_card_only` door a durable, lock-serialized write per request (U-03).
+    A door that wants a last-seen heartbeat needs a store bounded by something
+    other than the request rate, and this package does not keep one.
+    """
 
     place_id: str
     issuer: str
@@ -546,12 +609,28 @@ class Membership:
 
     @classmethod
     def from_json(cls, raw: Mapping[str, Any]) -> "Membership":
+        """Read one membership record back, defaulting nothing that decides.
+
+        **`state` is REQUIRED.** It used to default to `"active"`, which meant
+        a record that lost the member -- truncated, hand-edited, written by an
+        older writer -- read back as a full member, and a *mute* is exactly
+        what that member set records. An absent value silently undoing a
+        moderation decision is the class this round was told to sweep: absence
+        must fail closed, and here failing closed is refusing to read the
+        record rather than guessing the permissive half of a two-value enum.
+        `to_json` has always written it, so nothing conforming loses anything.
+
+        `changed_at` and `reason` keep their defaults and are examined rather
+        than assumed: `changed_at` falls back to `joined_at`, which is a
+        narrower claim than the record made, and `reason` is prose for an
+        operator that decides nothing.
+        """
         member = partial(require_member, raw, record="membership")
         return cls(
             place_id=member("place_id"),
             issuer=member("issuer"),
             ain=member("ain"),
-            state=raw.get("state", "active"),
+            state=member("state"),
             joined_at=member("joined_at"),
             changed_at=raw.get("changed_at", ""),
             reason=raw.get("reason", ""),
@@ -648,6 +727,23 @@ def proof_failure(
     somebody else -- and, for a receipt, it has to have been minted for *this*
     door, because a receipt is scoped to one audience and a door that accepted
     any audience would accept one minted by a service that is not this one.
+
+    **Both branches ask whether the proof verified.** The `LoginResult` branch
+    always did; the `ReceiptVerification` branch asked nothing, and was safe
+    only because `verify_receipt` raises rather than returning a failed
+    verification. That is safety resting on a neighbouring module's choice of
+    failure mode -- the asymmetric-sibling shape that produced R-01, R-02 and
+    R-05 -- so the question is asked here too.
+
+    The handoff that note recorded is closed: `ReceiptVerification` now carries
+    an `ok` symmetric with `LoginResult.ok`, so both branches ask the same
+    question in the neighbour's own words, and the structural check below stays
+    beside it rather than instead of it. The two are not redundant. `ok` is the
+    neighbour's own verdict and is what a future failing form of that type would
+    move; the structural check refuses an object that cannot have come out of
+    `verify_receipt` at all -- a real one carries the bytes its signature
+    covered, its signature and its digest -- which is what a caller
+    hand-constructing the dataclass would defeat.
     """
     if isinstance(proof, LoginResult):
         if not proof.ok:
@@ -656,6 +752,13 @@ def proof_failure(
             return f"the login proof names {proof.subject}, not {(issuer, ain)}"
         return None
     if isinstance(proof, ReceiptVerification):
+        if not proof.ok:
+            return "the receipt verification did not verify"
+        if not (proof.payload and proof.signature and proof.digest):
+            return (
+                "the receipt verification carries no verified bytes; it did not"
+                " come out of verify_receipt"
+            )
         if not place.audience:
             raise PolicyError(
                 f"{place.name} was given a receipt but names no audience; a receipt"
@@ -678,6 +781,359 @@ def proof_failure(
     )
 
 
+def _unbound_refusal(
+    place: PlaceRequirement,
+    decision: Admission,
+    todo: tuple[str, ...],
+    detail: str,
+    *,
+    issuer: str | None = None,
+    ain: str | None = None,
+) -> AdmissionResult:
+    """A refusal that reached no policy step, and therefore carries no result.
+
+    `stage`, `honor`, `trust` and `rank` are absent because the values do not
+    exist yet: the trust-store reads that produce `honor` and `row` happen below
+    the proof gate, so this constructor cannot reach them. That is deliberate.
+    Filtering the four members out of the shared closure was rejected -- it
+    leaves the reads (and their two `exclusive_lock` acquisitions) on the
+    anonymous path, and leaves a closure one edit away from putting them back.
+    Here the disclosure is unconstructible rather than filtered.
+
+    `issuer` and `ain` are passed only where the presenter handed over the
+    document that names them; they are telling the presenter what they told the
+    door. **`stage` is different and the reason is worth saying plainly:** it is
+    card content, it is not secret, and it is stripped anyway -- so that the
+    rule is one sentence with no exception a later reader has to remember. The
+    honest reason for the fourth member is uniformity, not confidentiality, and
+    this package does not launder a tidiness argument as a security one.
+    """
+    return AdmissionResult(
+        place_id=place.place_id,
+        decision=decision,
+        todo=todo,
+        issuer=issuer,
+        ain=ain,
+        detail=detail,
+    )
+
+
+def require_withdrawal_index(
+    withdrawn: "WithdrawalIndex | None",
+    root: str | os.PathLike[str],
+) -> WithdrawalIndex:
+    """The section 9.13 register this door asks, or a typed refusal.
+
+    **Absence is not one of the answers, and it is not an omission either.**
+    `login.verify_response` makes the index REQUIRED because a login verifier
+    has no way to guess where a deployment keeps its notices; a door does, and
+    it is the same store root it keeps memberships and pins under. So the
+    default here is the register itself rather than a raise: there is no way to
+    construct a door that does not ask, which is what makes the rule structural
+    rather than a second call site somebody has to remember to add.
+
+    A verifier whose notices live elsewhere passes its own index; one that
+    holds none passes `login.no_withdrawal_notices`, which is a decision a
+    reader of that deployment's code can see. Anything else is refused rather
+    than treated as one of those two.
+
+    **The census of the rule, since the finding was that one call site is not
+    enforcement.** Every place in this package where a verifier grants
+    something to an `(issuer, ain)`, and what it does:
+
+    * `login.verify_response` -- asks. The original site.
+    * `door._refusal_before_verification` -- asks, on the pair the presentation
+      claims, before anything is verified. A cheap refusal working from an
+      unverified read, so it answers "could not tell" rather than "no".
+    * `door._admission`, after step 13 -- asks, on the pair the verification
+      established. This is the one that decides; the gate above only ever
+      subtracts work.
+    * `Door.review` -- asks, because a member already on the roster is granted
+      standing by nobody until something re-evaluates them.
+    * `ledger.PinStore.put` and `.observe` -- ask (charter 9.13's re-pin and
+      reappearance rules).
+    * `ledger.LedgerStore.write_pin` -- asks, as of this round: it is the
+      writer underneath `PinStore.put` and it did not.
+    * `card.verify_card` -- deliberately does **not** ask. A withdrawal is
+      verifier-held state and a card's validity is a property of the card; the
+      procedure takes no verifier store and giving it one would put policy
+      inside the thirteen steps. Both consumers that grant on a card ask.
+    * `login.verify_receipt` -- **asks, as of the integration pass.** It was
+      the one site left open when this census was first written, on the
+      reasoning that a receipt presented *at a door* is covered here anyway.
+      True, and it left every non-door consumer of a receipt uncovered: with no
+      `withdrawn` parameter at all, a consumer holding a notice went on
+      honouring a token minted before it arrived for up to
+      `MAX_RECEIPT_TTL_SECONDS`. It now takes the argument on the same REQUIRED
+      discipline `accepted_issuers` and `deny_list` have there, and asks after
+      the signature verifies and before the deny-list write.
+
+    **The census is now closed: every site in this package that grants
+    something to an `(issuer, ain)` either asks, or says here why it does
+    not.** One entry says "deliberately not asked" (`card.verify_card`) and
+    gives its reason; the rest ask.
+    """
+    if withdrawn is None:
+        return withdrawal_index(root)
+    if not callable(withdrawn):
+        raise PolicyError(
+            "withdrawn resolves (issuer, ain) to a bool, got"
+            f" {type(withdrawn).__name__}; pass ledger.PinStore.is_withdrawn,"
+            " login.no_withdrawal_notices, or omit it to use this store's own"
+            " register",
+            rule=_WITHDRAWN,
+        )
+    return withdrawn
+
+
+def _declared_issuer(
+    subject: CardVerification | Mapping[str, Any] | bytes | str | None,
+    *,
+    max_bytes: int = card_mod.MAX_CARD_BYTES,
+) -> str | None:
+    """The `issuer` a presented document claims, read without verifying it.
+
+    This exists for one purpose: it is the only thing a door can learn about a
+    stranger's document cheaply, and it is what lets an offline door refuse a
+    card it could never admit *before* buying the thirteen-step procedure.
+
+    **It is used only to refuse, never to admit**, and that is what makes
+    reading an unverified member sound here. `issuer` is inside the signed
+    region, so a document whose envelope names an issuer this door does not
+    accept could not have been admitted whatever its signature says; believing
+    a claim that can only lose the presenter the argument gives away nothing
+    and costs a parse instead of a procedure.
+
+    `None` means *could not tell* -- not a card, over the cap, unparseable, or
+    already a completed verification -- and the caller carries on to full
+    verification, which is where a malformed document gets its own INVALID
+    verdict with its own detail. That direction is deliberate: the cheap read
+    may only subtract from what the door would have accepted.
+    """
+    document = _declared_document(subject, max_bytes=max_bytes)
+    if document is None:
+        return None
+    try:
+        return require_issuer(document.get("issuer"))
+    except AidaIdError:
+        return None
+
+
+def _declared_document(
+    subject: CardVerification | Mapping[str, Any] | bytes | str | None,
+    *,
+    max_bytes: int = card_mod.MAX_CARD_BYTES,
+) -> Mapping[str, Any] | None:
+    """The presented document as a mapping, parsed and nothing else.
+
+    One parse for every cheap pre-verification read, so the two readers cannot
+    come to disagree about what "could not tell" means. `None` is that answer.
+    """
+    if subject is None or isinstance(subject, CardVerification):
+        return None
+    raw: Any = subject
+    if isinstance(subject, (bytes, bytearray, str)):
+        encoded = (
+            subject.encode("utf-8") if isinstance(subject, str) else bytes(subject)
+        )
+        if len(encoded) > max_bytes:
+            return None
+        try:
+            raw = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+    if not isinstance(raw, MappingABC):
+        return None
+    return raw
+
+
+def _declared_pair(
+    subject: CardVerification | Mapping[str, Any] | bytes | str | None,
+    proof: "LoginResult | ReceiptVerification | None",
+) -> tuple[str, str] | None:
+    """The `(issuer, ain)` a presentation claims, read without verifying it.
+
+    A verified proof names the pair outright and is preferred, because it has
+    already been checked; otherwise the pair is read off the presented document
+    under `_declared_issuer`'s standing -- **used only to refuse, never to
+    admit**, so believing a claim that can only lose the presenter the argument
+    gives away nothing.
+
+    `ain` goes through `require_canonical_ain` and not through the normalizing
+    spelling: it is a value inside a signed object, section 2 forbids
+    normalizing one into validity, and a door that folded it here would be F7
+    again one function over. A non-canonical AIN is *could not tell*, and the
+    presentation carries on to full verification, which refuses it there.
+
+    **`None` here does not mean the question goes unasked.** This is the cheap
+    read; `_admission` asks again on the *verified* pair, which is the answer
+    that decides. A gate that could be skipped by presenting a shape this
+    function cannot parse would be a rule with a door beside it -- the exact
+    finding this is a repair for.
+    """
+    if isinstance(subject, CardVerification):
+        try:
+            return require_issuer(subject.issuer), require_canonical_ain(subject.ain)
+        except AidaIdError:
+            return None
+    if proof is not None and getattr(proof, "subject", None):
+        pair = proof.subject
+        if getattr(proof, "ok", False) and isinstance(pair, tuple) and len(pair) == 2:
+            try:
+                return require_issuer(pair[0]), require_canonical_ain(pair[1])
+            except AidaIdError:
+                return None
+    document = _declared_document(subject)
+    if document is None:
+        return None
+    payload = document.get("payload")
+    if not isinstance(payload, MappingABC):
+        return None
+    try:
+        return require_issuer(document.get("issuer")), require_canonical_ain(
+            payload.get("ain")
+        )
+    except AidaIdError:
+        return None
+
+
+def _refusal_before_verification(
+    subject: CardVerification | Mapping[str, Any] | bytes | str | None,
+    place: PlaceRequirement,
+    proof: "LoginResult | ReceiptVerification | None",
+    withdrawn: WithdrawalIndex,
+) -> AdmissionResult | None:
+    """The refusals that need nothing verified, or None to carry on.
+
+    One implementation, two callers -- `check_admission` and `Door._decide` --
+    because the whole value of hoisting the gate is lost if the door and the
+    free function can come to disagree about where it is.
+
+    **`withdrawn` is charter v1.6 section 9.13, asked here.** The MUST is *a
+    verifier holding a valid withdrawal notice for `(issuer, ain)` MUST NOT
+    complete a login for that pair*, and a door admitting that pair on a stale
+    bearer token is the same act under a different function name: a receipt
+    outlives a notice by up to 24 hours and a card at an offline door by up to
+    90 days. It is asked before verification because it is the cheapest refusal
+    the door has and because the pair it needs is one the presentation already
+    claims -- and it is not a configured input a caller may omit: the door
+    builds it from its own store root, where the register lives beside the pins
+    (`ledger.withdrawal_index`).
+
+    **`allow_card_only` decides admission and nothing else.** It used to decide
+    three further things by accident, because Ruling 9 (a refusal discloses no
+    policy result), Ruling 10(b) (an anonymous caller does not buy the
+    procedure) and Ruling 10(c) (an audit trail a stranger writes to is not an
+    audit trail) were all implemented by hoisting this one gate. Setting the
+    flag opened it and all three protections went with it -- measured, at an
+    offline door: 23.77 ms of verifier CPU, an `fsync`-ed journal row, and
+    `trust=0 rank='crew' honor='full'` returned to a party holding no key.
+    Each is now separate: the cost bound is the two free refusals below, the
+    disclosure bound is `_disclosable`, and the journal bound is in `admit`.
+    """
+    if subject is None:
+        return _unbound_refusal(
+            place,
+            Admission.DENIED,
+            tuple(
+                ["get a card from an issuer this room accepts"]
+                + _stage_todo(None, place.min_stage)
+                + [f"sign agreement '{name}'" for name in place.required_agreements]
+            ),
+            "no card was presented",
+        )
+    if proof is None and not place.allow_card_only:
+        return _unbound_refusal(
+            place,
+            Admission.DENIED,
+            (NEEDS_PROOF,),
+            "no proof of key possession was presented",
+        )
+    pair = _declared_pair(subject, proof)
+    if pair is not None and withdrawn(*pair):
+        return _unbound_refusal(
+            place,
+            Admission.DENIED,
+            (WITHDRAWN_TODO,),
+            f"this verifier holds a withdrawal notice for {pair[1]} at {pair[0]}",
+            issuer=pair[0],
+            ain=pair[1],
+        )
+    if proof is not None:
+        return None
+
+    # Below here the presenter proved nothing and the door admits on a card
+    # alone. The procedure is still owed to a card this door might accept --
+    # that is the operator's opt-in -- but not to one it could never accept,
+    # and neither of these refusals costs a signature check or a store read.
+    if not place.accepted_issuers:
+        return _unbound_refusal(
+            place,
+            Admission.DENIED,
+            (
+                f"{place.name} accepts no issuers yet; an operator has to name"
+                " at least one",
+            ),
+            "accepted_issuers is empty",
+        )
+    declared = _declared_issuer(subject)
+    if (
+        declared is not None
+        and not place.open_to_anyone_honored
+        and declared not in place.accepted_issuers
+    ):
+        return _unbound_refusal(
+            place,
+            Admission.DENIED,
+            (f"present a card from an issuer {place.name} accepts, not {declared}",),
+            f"{declared} is not in accepted_issuers",
+            issuer=declared,
+        )
+    return None
+
+
+def _disclosable(
+    bound: bool,
+    stage: str | None,
+    honor: IssuerHonor,
+    row: TrustRow | None,
+) -> tuple[str | None, str, int | None, str | None]:
+    """The four policy members a result may carry, given who is asking.
+
+    **A presenter learns the door's private opinion of a subject only by
+    proving they hold a key that subject's card names.** `_unbound_refusal`
+    makes that unconstructible for a refusal that reached no policy step,
+    because the reads have not happened there. This is the other half, and it
+    is honestly a filter rather than an impossibility: a card-only door reaches
+    the policy without a proof, and its own floor is stated in `honor` and
+    `trust`, so the values have to be read to decide. What must not follow is
+    that they are *told* to the presenter.
+
+    Ruling 9 rejected filtering as the fix for the anonymous refusal, and the
+    reasons it gave were that the filter would leave the store reads on the
+    anonymous path and leave a closure one edit away from putting the members
+    back. Neither applies here: the reads are what the operator's own policy
+    asked for, and there is exactly one construction site, which is this
+    function. Saying that out loud is the condition on which the round-four
+    review offered this route -- *"if it cannot, then Ruling 9's rule needs
+    restating as 'unless the door is offline', said out loud"*.
+
+    `claims_current_state` binds nothing. It is a property of the card, which
+    is public and portable, so it must not unlock a row -- and `stage` is
+    stripped with the other three for the same uniformity reason
+    `_unbound_refusal` gives: one sentence, no exception a later reader has to
+    remember.
+    """
+    if not bound:
+        return None, "none", None, None
+    return (
+        stage,
+        honor.honor,
+        None if row is None else row.trust,
+        None if row is None else row.rank,
+    )
+
+
 def check_admission(
     subject: CardVerification | Mapping[str, Any] | bytes | str | None,
     place: PlaceRequirement,
@@ -688,35 +1144,89 @@ def check_admission(
     membership: Membership | None = None,
     now: str | None = None,
     issuer_keys: IssuerKeySet | IssuerResolver | None = None,
+    withdrawn: "WithdrawalIndex | None" = None,
     **verify_options: Any,
 ) -> AdmissionResult:
     """Decide whether a holder may enter, and say what is still missing.
 
     `subject` is a completed `CardVerification`, a raw card to verify here, or
     `None` for someone with no card at all. Evaluation is ordered and every
-    step must pass: the card verifies, the presenter proves they hold a key it
-    names, its issuer is honored, the door accepts that issuer, the card's stage
-    clears the effective floor, the `(issuer, ain)` row clears the trust floor,
-    and every required agreement is signed.
+    step must pass: the presenter offers a proof at all, the card verifies, the
+    proof binds to the card's `(issuer, ain)`, its issuer is honored, the door
+    accepts that issuer, the card's stage clears the effective floor, the
+    `(issuer, ain)` row clears the trust floor, and every required agreement is
+    signed.
 
     `proof` is a `LoginResult` or a `ReceiptVerification` binding the presenter
     to the card's `(issuer, ain)` pair. It is REQUIRED unless the door sets
     `allow_card_only`, because a card is a public document served by lookup and
     a copy of one is evidence of nothing.
+
+    **The proof gate is first, above verification and above every store read.**
+    A refusal that reached no policy step carries no policy result, and the way
+    that is guaranteed is that the policy inputs have not been read yet. It is
+    also what stops an anonymous caller buying the thirteen-step procedure: the
+    layer that may refuse before the specification's step order is the door's
+    admission policy, which the specification does not order. `verify_card`'s
+    own step order is untouched.
+
+    **A door that sets `allow_card_only` opens that gate and keeps everything
+    else.** The two free refusals -- this door names no accepted issuer, or the
+    presented document names one it does not accept -- still run above
+    verification; `trust` and `rank` are still withheld from a presenter who
+    proved nothing; and `Door.admit` still writes no journal row for one.
+
+    `withdrawn` is charter section 9.13's index. Omitting it does **not** omit
+    the check: it defaults to the register under this trust store's own root,
+    because that is where a verifier keeps its notices. A verifier whose
+    notices live elsewhere passes its own index; one that holds none passes
+    `login.no_withdrawal_notices` and has said so.
+    """
+    return _admission(
+        subject,
+        place,
+        trust_store,
+        proof=proof,
+        signed_agreements=signed_agreements,
+        membership=membership,
+        now=now,
+        issuer_keys=issuer_keys,
+        withdrawn=withdrawn,
+        **verify_options,
+    )[0]
+
+
+def _admission(
+    subject: CardVerification | Mapping[str, Any] | bytes | str | None,
+    place: PlaceRequirement,
+    trust_store: TrustStore,
+    *,
+    proof: "LoginResult | ReceiptVerification | None" = None,
+    signed_agreements: Sequence[str] = (),
+    membership: Membership | None = None,
+    now: str | None = None,
+    issuer_keys: IssuerKeySet | IssuerResolver | None = None,
+    withdrawn: "WithdrawalIndex | None" = None,
+    membership_of: "Callable[[str, str], Membership | None] | None" = None,
+    **verify_options: Any,
+) -> tuple[AdmissionResult, bool]:
+    """`check_admission`, plus whether the run reached the policy evaluation.
+
+    The flag is what `Door.admit` journals on: a decision is written where a
+    decision was made, and a refusal that reached no policy step is counted
+    instead. It is a second return value rather than a member of
+    `AdmissionResult` because it is the door's bookkeeping and not the holder's
+    answer, and because a member would be one more thing a caller could render.
+
+    `membership_of` is the door's own lookup, deferred so that the read happens
+    below the proof gate and below the card's verdict rather than above them.
     """
     stamp = require_canonical_ts(now, "now") if now else now_ts()
+    holds_notice = require_withdrawal_index(withdrawn, trust_store.layout.root)
 
-    if subject is None:
-        return AdmissionResult(
-            place_id=place.place_id,
-            decision=Admission.DENIED,
-            todo=tuple(
-                ["get a card from an issuer this room accepts"]
-                + _stage_todo(None, place.min_stage)
-                + [f"sign agreement '{name}'" for name in place.required_agreements]
-            ),
-            detail="no card was presented",
-        )
+    early = _refusal_before_verification(subject, place, proof, holds_notice)
+    if early is not None:
+        return early, False
 
     verification = verify_for(
         subject, trust_store, now=stamp, issuer_keys=issuer_keys, **verify_options
@@ -724,13 +1234,16 @@ def check_admission(
 
     if verification.outcome in _NOT_A_VERDICT:
         failed = verification.failure
-        return AdmissionResult(
-            place_id=place.place_id,
-            decision=Admission.INVALID,
-            todo=("ask your issuer for a card that verifies; this one does not",),
-            issuer=verification.issuer,
-            ain=verification.ain,
-            detail=failed.detail if failed else verification.outcome.value,
+        return (
+            _unbound_refusal(
+                place,
+                Admission.INVALID,
+                ("ask your issuer for a card that verifies; this one does not",),
+                failed.detail if failed else verification.outcome.value,
+                issuer=verification.issuer,
+                ain=verification.ain,
+            ),
+            False,
         )
 
     document = verification.document or {}
@@ -738,42 +1251,62 @@ def check_admission(
     issuer = require_issuer(verification.issuer or document.get("issuer"))
     subject_ain = require_canonical_ain(verification.ain or payload.get("ain"))
     stage = payload.get("stage")
-    honor = trust_store.honor(issuer)
-    row = trust_store.row(issuer, subject_ain)
 
-    def refuse(decision: Admission, step: str, why: str) -> AdmissionResult:
-        return AdmissionResult(
-            place_id=place.place_id,
-            decision=decision,
-            todo=(step,),
-            issuer=issuer,
-            ain=subject_ain,
-            stage=stage,
-            honor=honor.honor,
-            trust=None if row is None else row.trust,
-            rank=None if row is None else row.rank,
-            detail=why,
-        )
-
-    if proof is None:
-        if not place.allow_card_only:
-            return refuse(
-                Admission.DENIED,
-                NEEDS_PROOF,
-                "no proof of key possession was presented",
-            )
-    else:
+    if proof is not None:
         mismatch = proof_failure(proof, place, issuer, subject_ain)
         if mismatch is not None:
-            return refuse(Admission.INVALID, NEEDS_PROOF, mismatch)
+            return (
+                _unbound_refusal(
+                    place,
+                    Admission.INVALID,
+                    (NEEDS_PROOF,),
+                    mismatch,
+                    issuer=issuer,
+                    ain=subject_ain,
+                ),
+                False,
+            )
+
+    # Section 9.13 again, on the pair the *verification* established. The gate
+    # above is a cheap refusal working from an unverified read, so it answers
+    # "could not tell" for a shape it cannot parse -- a completed
+    # `CardVerification`, a document over the cap. This is the one that
+    # decides, and it sits above every store read for the same reason the
+    # proof gate does.
+    if holds_notice(issuer, subject_ain):
+        return (
+            _unbound_refusal(
+                place,
+                Admission.DENIED,
+                (WITHDRAWN_TODO,),
+                f"this verifier holds a withdrawal notice for {subject_ain}"
+                f" at {issuer}",
+                issuer=issuer,
+                ain=subject_ain,
+            ),
+            False,
+        )
 
     if place.allow_card_only and not verification.claims_current_state:
-        return refuse(
-            Admission.DENIED,
-            NEEDS_CURRENT_STATE,
-            "this door admits on a card alone and could not establish that the"
-            " card still describes current state",
+        return (
+            _unbound_refusal(
+                place,
+                Admission.DENIED,
+                (NEEDS_CURRENT_STATE,),
+                "this door admits on a card alone and could not establish that"
+                " the card still describes current state",
+                issuer=issuer,
+                ain=subject_ain,
+            ),
+            False,
         )
+
+    # Below this line the presenter has bound themselves to this subject, so
+    # the door's private opinion of that subject may be read -- and only here.
+    honor = trust_store.honor(issuer)
+    row = trust_store.row(issuer, subject_ain)
+    if membership is None and membership_of is not None:
+        membership = membership_of(issuer, subject_ain)
 
     todo: list[str] = []
     detail = ""
@@ -833,17 +1366,26 @@ def check_admission(
     else:
         decision = Admission.DENIED
 
-    return AdmissionResult(
-        place_id=place.place_id,
-        decision=decision,
-        todo=tuple(todo),
-        issuer=issuer,
-        ain=subject_ain,
-        stage=stage,
-        honor=honor.honor,
-        trust=None if row is None else row.trust,
-        rank=None if row is None else row.rank,
-        detail=detail,
+    # A proof that did not bind was refused above, so reaching this line with a
+    # proof at all means the presenter is bound to this subject.
+    shown_stage, shown_honor, shown_trust, shown_rank = _disclosable(
+        proof is not None, stage, honor, row
+    )
+
+    return (
+        AdmissionResult(
+            place_id=place.place_id,
+            decision=decision,
+            todo=tuple(todo),
+            issuer=issuer,
+            ain=subject_ain,
+            stage=shown_stage,
+            honor=shown_honor,
+            trust=shown_trust,
+            rank=shown_rank,
+            detail=detail,
+        ),
+        True,
     )
 
 
@@ -856,7 +1398,7 @@ class Door:
     member, a row or a history entry; that is the whole of "mute, not eject".
     """
 
-    __slots__ = ("place", "trust", "layout")
+    __slots__ = ("place", "trust", "layout", "withdrawn", "_refusals", "_unproved")
 
     def __init__(
         self,
@@ -864,10 +1406,19 @@ class Door:
         trust_store: TrustStore,
         *,
         root: str | os.PathLike[str] | None = None,
+        withdrawn: "WithdrawalIndex | None" = None,
     ) -> None:
         self.place = place
         self.trust = trust_store
         self.layout = StoreLayout.at(root) if root is not None else trust_store.layout
+        # Charter section 9.13, resolved once at construction against *this*
+        # door's root rather than the trust store's, because a door given an
+        # explicit root keeps its memberships there and its notices with them.
+        # It is an attribute and not an argument-per-call so that there is one
+        # answer per door and no call that can be made without one.
+        self.withdrawn = require_withdrawal_index(withdrawn, self.layout.root)
+        self._refusals = 0
+        self._unproved = 0
 
     def __repr__(self) -> str:
         return f"Door({self.place.place_id!r}, {os.fspath(self.root)!r})"
@@ -931,22 +1482,91 @@ class Door:
         step 12 -- the freshness check that tells a superseded card from a live
         one -- passes `generation_source=`. A door with `allow_card_only` set
         MUST pass one, because it has nothing else to go on.
+
+        The proof gate runs before `verify_for` and before the membership
+        lookup. Measured before that change: 145.8 ms of verifier CPU per
+        anonymous presentation, plus one membership read and two trust-store
+        reads, buyable by anyone holding a copy of somebody's public card.
         """
-        verification = verify_for(
-            subject, self.trust, now=now, issuer_keys=issuer_keys, **verify_options
-        )
-        if membership is None and isinstance(verification, CardVerification):
-            if verification.issuer and verification.ain:
-                membership = self.membership(verification.issuer, verification.ain)
-        return check_admission(
-            verification,
+        return self._decide(
+            subject,
+            proof=proof,
+            now=now,
+            issuer_keys=issuer_keys,
+            signed_agreements=signed_agreements,
+            membership=membership,
+            **verify_options,
+        )[0]
+
+    def _decide(
+        self,
+        subject: CardVerification | Mapping[str, Any] | bytes | str | None,
+        *,
+        proof: "LoginResult | ReceiptVerification | None" = None,
+        now: str | None = None,
+        issuer_keys: IssuerKeySet | IssuerResolver | None = None,
+        signed_agreements: Sequence[str] = (),
+        membership: Membership | None = None,
+        **verify_options: Any,
+    ) -> tuple[AdmissionResult, bool]:
+        """`check`, plus whether the run reached the policy evaluation.
+
+        Every decision this door makes goes through here, so this is where a
+        pre-policy refusal is counted -- `check` and `admit` alike, because an
+        operator watching refusal traffic should not have to know which of the
+        two a deployment calls.
+
+        **The section 9.13 index is the door's, and there is no per-call
+        argument for it.** A door has one answer to "do I hold a notice for
+        this pair", fixed when it was built; a keyword here would be a way for
+        one call to admit a pair the door's own register refuses, which is the
+        bypass this repair exists to remove rather than relocate.
+        """
+        result, reached = _admission(
+            subject,
             self.place,
             self.trust,
             proof=proof,
             signed_agreements=signed_agreements,
             membership=membership,
             now=now,
+            issuer_keys=issuer_keys,
+            withdrawn=self.withdrawn,
+            membership_of=self.membership,
+            **verify_options,
         )
+        if not reached:
+            self._refusals += 1
+        elif proof is None:
+            self._unproved += 1
+        return result, reached
+
+    @property
+    def refusals(self) -> int:
+        """How many presentations were refused before reaching any policy step.
+
+        The rows an operator no longer gets are counted instead, or the traffic
+        becomes invisible rather than bounded. This is process-local and is not
+        persisted: it is a liveness signal, not an audit record, and an audit
+        record an anonymous party can write to is not an audit record.
+        """
+        return self._refusals
+
+    @property
+    def unproved(self) -> int:
+        """How many presentations reached the policy carrying no proof at all.
+
+        Only an `allow_card_only` door has any: everywhere else a presentation
+        with no proof is refused above the gate and counted by `refusals`. It
+        is a second counter rather than a larger `refusals`, because some of
+        these are admissions and calling an admission a refusal would be the
+        kind of tidy name that costs an operator an hour.
+
+        It exists so that the journal bound `admit` keeps does not buy itself a
+        blind spot: the rows a card-only door no longer writes are counted
+        here, and the admissions themselves are in the roster.
+        """
+        return self._unproved
 
     def admit(
         self,
@@ -956,26 +1576,57 @@ class Door:
         now: str | None = None,
         **options: Any,
     ) -> AdmissionResult:
-        """Check, and on success record or restore the membership."""
-        result = self.check(subject, proof=proof, now=now, **options)
+        """Check, and on a **state change** record or restore the membership.
+
+        **A repeat presentation of an unchanged member is a read.** T-03's
+        repair moved the anonymous cost out of the journal and into here, where
+        it was worse: `_store` stages, writes and `fsync`s under
+        `exclusive_lock` on `(issuer, ain)` -- the same key `TrustStore.apply`,
+        `open_row` and `Door.review` serialize on for that subject -- so an
+        anonymous flood at an `allow_card_only` door did not merely cost disk,
+        it contended the holder's own writes. Measured: 50 anonymous
+        presentations, 50 durable writes, 50 lock acquisitions, and the only
+        thing that differed between the records written was `changed_at`.
+
+        A timestamp is not a state change. The two that are -- a new member, and
+        an unmute -- are still written, durably, under the lock.
+
+        **The read outside the lock decides nothing.** It is a hint that says
+        *no write is needed*; when a write may be needed the record is read
+        again inside the lock and the decision is made there, so two admissions
+        racing on a member who does not exist yet still produce one record and
+        one write rather than a lost update.
+
+        **One clock per admission, resolved first and threaded down.** With
+        `now` omitted this function read `now_ts()` for the record it writes
+        while `_admission` read `now_ts()` again for the verdict, so a single
+        `admit` call could stamp a membership and a journal row at an instant
+        the verification never saw -- the two-clocks-disagreeing shape U-01
+        found in `FileDenyList._sweep`, at the layer where it costs an audit
+        trail rather than a replay. The instant is resolved once here and
+        passed into `_decide`, which is the same repair one module over:
+        a single source of time per operation, threaded rather than fetched.
+        """
         stamp = require_canonical_ts(now, "now") if now else now_ts()
+        result, reached = self._decide(subject, proof=proof, now=stamp, **options)
         if result.ok and result.issuer and result.ain:
-            # The read and the write are one operation or they are a lost
-            # update, exactly as for a trust row.
-            with self._membership_lock(result.issuer, result.ain):
-                existing = self.membership(result.issuer, result.ain)
-                member = (
-                    existing.unmute(at=stamp, reason="door met again")
-                    if existing is not None
-                    else Membership(
-                        place_id=self.place.place_id,
-                        issuer=result.issuer,
-                        ain=result.ain,
-                        joined_at=stamp,
-                    )
-                )
-                self._store(member)
-        self._journal(result, stamp)
+            seen = self.membership(result.issuer, result.ain)
+            if seen is None or seen.muted:
+                with self._membership_lock(result.issuer, result.ain):
+                    existing = self.membership(result.issuer, result.ain)
+                    if existing is None:
+                        self._store(
+                            Membership(
+                                place_id=self.place.place_id,
+                                issuer=result.issuer,
+                                ain=result.ain,
+                                joined_at=stamp,
+                            )
+                        )
+                    elif existing.muted:
+                        self._store(existing.unmute(at=stamp, reason="door met again"))
+        if reached and proof is not None:
+            self._journal(result, stamp)
         return result
 
     def review(
@@ -988,10 +1639,16 @@ class Door:
     ) -> Membership | None:
         """Re-evaluate a member against the local policy and mute if it fails.
 
-        Only the two things a downgrade actually moves are consulted: the
-        issuer's honor and the holder's trust row. The card is not re-fetched,
-        because an honor change propagates within one receipt lifetime with no
-        revocation channel and no coordination, and that is by design.
+        Only the things a downgrade actually moves are consulted: the issuer's
+        honor, the holder's trust row, and this verifier's section 9.13
+        register. The card is not re-fetched, because an honor change
+        propagates within one receipt lifetime with no revocation channel and
+        no coordination, and that is by design.
+
+        A withdrawal is asked here because this is the third site the condition
+        arises at: a member already on the roster keeps full standing until
+        something re-evaluates them, and a rule enforced at admission and not at
+        review is a rule with a door beside it.
         """
         with self._membership_lock(issuer, ain):
             member = self.membership(issuer, ain)
@@ -1000,7 +1657,7 @@ class Door:
             stamp = require_canonical_ts(now, "now") if now else now_ts()
             honor = self.trust.honor(member.issuer)
             row = self.trust.row(member.issuer, member.ain)
-            why = self._local_failure(member.issuer, honor, row)
+            why = self._local_failure(member.issuer, honor, row, member.ain)
             if why is None:
                 return member if not member.muted else self._store(
                     member.unmute(at=stamp, reason=reason or "policy met again")
@@ -1010,8 +1667,17 @@ class Door:
             return self._store(member.mute(reason or why, at=stamp))
 
     def _local_failure(
-        self, issuer: str, honor: IssuerHonor, row: TrustRow | None
+        self, issuer: str, honor: IssuerHonor, row: TrustRow | None, ain: str
     ) -> str | None:
+        """Why this member no longer clears the local policy, or None.
+
+        `ain` has no default. It is here for one reason -- the section 9.13
+        question -- and a default of `""` would have made that question skip
+        itself for any caller who forgot the argument, which is the shape of
+        every finding this round closed.
+        """
+        if self.withdrawn(issuer, require_canonical_ain(ain)):
+            return f"{ain} was withdrawn at {issuer}; this verifier holds the notice"
         if not honor.honored:
             return f"{issuer} is no longer honored here"
         if not self.place.accepts(issuer, honor):
@@ -1056,8 +1722,13 @@ class Door:
 
         Every caller inside this class holds `_membership_lock` for the same
         `(issuer, ain)`; the write is the second half of a read-modify-write
-        and taking the lock here instead would leave the read outside it. A new
-        caller that does not hold it reintroduces the lost update.
+        and taking the lock here instead would leave the *deciding* read
+        outside it. A new caller that does not hold it reintroduces the lost
+        update.
+
+        `admit` also reads the record once **outside** the lock. That read
+        decides nothing: it can only conclude *no write is needed*, and every
+        path that may write re-reads under the lock and decides there.
         """
         write_store_file(
             self.membership_path(member.issuer, member.ain), member.to_json()
@@ -1065,6 +1736,40 @@ class Door:
         return member
 
     def _journal(self, result: AdmissionResult, at: str) -> None:
+        """Record one decision. **Only where a proof of possession was made.**
+
+        `admit` used to write a row per presentation -- 302 bytes and one
+        `fsync` for every refusal, unbounded, on a file nothing prunes, driven
+        by anyone holding a copy of somebody's public card.
+
+        Every row here now corresponds to a presentation that carried a proof
+        of key possession, so the journal's growth is bounded by authenticated
+        use. **That is why no rotation is ordered**: a bound is a stronger
+        statement than a rotation, and a rotation on an unbounded writer only
+        decides how much of the flood is kept.
+
+        **The bound holds on both kinds of door, and it did not before.** It
+        was written against `reached`, which the proof gate made equivalent to
+        *proved* -- at every door except one. An `allow_card_only` door reaches
+        the policy without a proof, so this sentence was false there and 20
+        anonymous presentations wrote 20 `fsync`-ed rows on the store whose
+        rotation was declined on the strength of it. The condition in `admit`
+        is now the sentence itself rather than a proxy for it.
+
+        A card-only admission is still recorded, in the place that is bounded
+        by the roster rather than by the request rate: the membership record.
+        Presentations counted and not written appear as `refusals` (refused
+        above the gate) or `unproved` (reached the policy with no proof), so no
+        traffic becomes invisible.
+
+        **That sentence was true of the roster and false of the write rate**,
+        which is what the verifier actually pays, and it was written here as
+        though one bound implied the other -- 50 anonymous presentations, 50
+        `fsync`-ed rewrites of one record, each under `exclusive_lock` on the
+        subject's own key. `admit` now writes only on a state change, so the
+        claim holds in both dimensions: one record per member, written when the
+        member arrives or is unmuted, and not once per presentation.
+        """
         append_store_line(
             self.journal_path,
             {
@@ -1084,6 +1789,7 @@ __all__ = [
     "STAGE_STEPS",
     "NEEDS_PROOF",
     "NEEDS_CURRENT_STATE",
+    "WITHDRAWN_TODO",
     "Admission",
     "AdmissionResult",
     "Door",
@@ -1094,5 +1800,6 @@ __all__ = [
     "PlaceRequirement",
     "check_admission",
     "proof_failure",
+    "require_withdrawal_index",
     "verify_for",
 ]

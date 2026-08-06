@@ -251,6 +251,7 @@ def _login(
         freshness=freshness or life.freshness(at),
         issuer_keys=life.issuer_key_set(at),
         trust_store=life.trust.policies() if life.trust else None,
+        withdrawn=login_mod.no_withdrawal_notices,
         now=at,
     )
 
@@ -523,7 +524,7 @@ def lifecycle(tmp_path_factory: pytest.TempPathFactory) -> Lifecycle:
         life.ain,
         "rebind",
         {
-            "method": "guardians",
+            "method": "guardian_recovery",
             "recovery_id": recovery_id,
             "generation": 2,
             "old_root_fpr": wallet.root.fingerprint,
@@ -667,7 +668,9 @@ def test_a_freshly_enrolled_holder_reads_trust_zero_rank_crew(lifecycle: Lifecyc
         key=lifecycle.verifier_key.public_key,
         expected_audience=CONSUMER_CONTEXT,
         accepted_issuers=(ISSUER,),
+        withdrawn=login_mod.no_withdrawal_notices,
         now=at,
+        deny_list=login_mod.no_replay_protection,
     )
     assert verification.trust == 0
     assert verification.rank == "crew"
@@ -682,7 +685,9 @@ def test_a_downstream_consumer_verifies_the_receipt_with_a_key_it_fixed_first(
         key=lifecycle.verifier_key.public_key,
         expected_audience=CONSUMER_CONTEXT,
         accepted_issuers=(ISSUER,),
+        withdrawn=login_mod.no_withdrawal_notices,
         now=at,
+        deny_list=login_mod.no_replay_protection,
     )
     assert verification.subject == (ISSUER, lifecycle.ain)
     assert verification.claims["device_id"] == lifecycle.second_device.fingerprint
@@ -698,7 +703,9 @@ def test_the_receipt_is_signed_by_the_verifier_and_not_by_the_card_issuer(
             key=lifecycle.issuer_key.public_key,
             expected_audience=CONSUMER_CONTEXT,
             accepted_issuers=(ISSUER,),
+            withdrawn=login_mod.no_withdrawal_notices,
             now=at,
+            deny_list=login_mod.no_replay_protection,
         )
 
 
@@ -710,7 +717,9 @@ def test_a_receipt_is_refused_at_a_service_it_does_not_name(lifecycle: Lifecycle
             key=lifecycle.verifier_key.public_key,
             expected_audience="https://elsewhere.example.test",
             accepted_issuers=(ISSUER,),
+            withdrawn=login_mod.no_withdrawal_notices,
             now=at,
+            deny_list=login_mod.no_replay_protection,
         )
 
 
@@ -758,6 +767,7 @@ def test_the_verifier_refuses_a_revoked_device_that_signs_anyway(lifecycle: Life
         nonce_store=store,
         freshness=lifecycle.freshness(at, "revoked"),
         issuer_keys=lifecycle.issuer_key_set(at),
+        withdrawn=login_mod.no_withdrawal_notices,
         now=at,
     )
     assert not result.ok

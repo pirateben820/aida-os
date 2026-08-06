@@ -534,7 +534,13 @@ def test_a_stale_proof_is_refused():
     )
     signature = issuers.sign_onion_proof(key, statement)
     with pytest.raises(ExpiryError):
-        issuers.verify_onion_proof(statement, signature, now=fx.NOW)
+        issuers.verify_onion_proof(
+            statement,
+            signature,
+            issuer=statement["issuer"],
+            nonce=statement["nonce"],
+            now=fx.NOW,
+        )
 
 
 def test_the_published_onion_proof_verifies(vector):
@@ -543,8 +549,16 @@ def test_the_published_onion_proof_verifies(vector):
     signature = published.signature
     if not isinstance(statement, dict) or signature is None:
         pytest.skip("V22 publishes no object and signature")
+    # The vector is evaluated at its own stated instant and against its own
+    # challenge, exactly as the `proved_at` argument beside it already was:
+    # `issuer` and `nonce` are REQUIRED, and the check that a *different*
+    # challenge is refused is the test above this one.
     assert issuers.verify_onion_proof(
-        statement, signature, now=statement["proved_at"]
+        statement,
+        signature,
+        issuer=statement["issuer"],
+        nonce=statement["nonce"],
+        now=statement["proved_at"],
     )
 
 

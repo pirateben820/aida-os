@@ -40,6 +40,7 @@ import pytest
 from aida_id import ain as ain_mod
 from aida_id import card as card_mod
 from aida_id import claim as claim_mod
+from aida_id.store import SWEEP_BUDGET
 from aida_id.claim import (
     CODE_BODY_LENGTH,
     CODE_ENTROPY_BITS,
@@ -1391,3 +1392,110 @@ def test_the_published_offer_ties_the_code_to_the_binding(vector):
         pytest.skip("V5 does not publish a claim code")
     assert offer_vector.object["code_id"] == code_id(published_code)
     assert offer_vector.object["generation"] == 1
+
+
+# --------------------------------------------------------------------------
+# D-10 -- the third automatic directory sweep (F-06, Ruling 15(b))
+# --------------------------------------------------------------------------
+
+
+def _count_directory_entries(monkeypatch) -> dict[str, int]:
+    """Count the directory entries every enumeration in this process yields.
+
+    The *mechanism*, not a wall clock. FIX-ORDERS-3 Part 0(2) rejected A-9's
+    original timing assertion because a ratio of elapsed times flips on cache
+    warmth, and a gate that reports a defect closed when the machine is warm is
+    not a gate. What is being asserted here is the thing that was measured:
+    how many directory entries one budgeted call makes the filesystem yield.
+    """
+    counter = {"entries": 0}
+    original = os.scandir
+
+    class Counted:
+        """`os.scandir`'s iterator, counting what it hands out.
+
+        It has to be the whole protocol -- iterator, context manager and
+        `close` -- because `pathlib.Path.glob` opens the result in a `with`
+        block, and a wrapper that only counted would have quietly measured
+        nothing on that path.
+        """
+
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            entry = next(self._inner)
+            counter["entries"] += 1
+            return entry
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return self._inner.__exit__(*exc_info)
+
+        def close(self):
+            self._inner.close()
+
+    monkeypatch.setattr(os, "scandir", lambda *a, **k: Counted(original(*a, **k)))
+    return counter
+
+
+def test_mint_code_does_not_read_every_outstanding_enrolment(tmp_path, monkeypatch):
+    """S-03's third site: `ClaimStore.sweep` re-listed the whole `accounts`
+    directory on **every** budgeted call.
+
+    `FIX-ORDERS-2` Part II Cluster B's census said there were two automatic
+    directory sweeps and that "no third sweep exists". There are **three** --
+    `login.FileNonceStore`, `receipts.FileDenyList` and this one -- and this
+    one runs inside `_refuse_if_slot_taken`, inside `mint_code`, which is an
+    entry point B-2 itself named.
+
+    B-2's twin test already bounds the *records read* at two budgets. Nothing
+    bounded the *enumeration*: `sorted(directory.glob("*.json"))` yielded and
+    sorted every entry in the store before the budget was applied, so the work
+    one caller paid grew with how many other enrolments were outstanding, which
+    is the property B-2's acceptance was stated as and did not deliver.
+
+    Measured here on the mechanism -- directory entries yielded, never elapsed
+    time, because a ratio of wall clocks flips on cache warmth and a gate that
+    reports a defect closed when the machine is warm is not a gate. Five
+    consecutive budgeted retries used to cost five full passes over the store;
+    they now cost one harvest plus a budget each.
+    """
+    outstanding = 400
+    retries = 5
+    clock = Clock()
+    channel = InMemoryChannel(kind="discord")
+    node = Issuer(
+        issuer=ISSUER,
+        issuer_key=SigningKey.generate(),
+        store=tmp_path / "issuer",
+        ledger=tmp_path / "issuer",
+        channel=channel,
+        clock=clock,
+    )
+    targets = [channel.register(str(index), f"user{index}") for index in range(outstanding)]
+    for assertion in targets:
+        node.mint_code(assertion)
+
+    # One account is retried over and over. Its own slot lapses each round, so
+    # every retry reaches the sweep instead of being refused by the
+    # outstanding-reservation rule above it, and a retry that succeeds mints a
+    # fresh slot for the next round.
+    counter = _count_directory_entries(monkeypatch)
+    for _ in range(retries):
+        clock.advance(CODE_TTL_SECONDS * 4)
+        node.mint_code(targets[0])
+    enumerated = counter["entries"]
+
+    ceiling = outstanding + retries * SWEEP_BUDGET
+    assert enumerated <= ceiling, (
+        f"{retries} mint_code retries enumerated {enumerated} directory entries"
+        f" with {outstanding} enrolments outstanding; a sweep's cost is its"
+        f" budget ({SWEEP_BUDGET}) over a harvest, not a fresh pass over the"
+        " whole directory on every call"
+    )

@@ -79,7 +79,13 @@ from .tags import TAG_ONION_PROOF, Signer, check_members, check_signer
 ONION_PROOF_SIGNER = Signer.ONION_ADDRESS_KEY
 """The only role this tag has: a v3 onion address *is* an Ed25519 public key,
 so the proof is signed by the address itself and by nothing else (D-2/N5)."""
-from .timefmt import SKEW_SECONDS, check_fresh, now_ts, require_canonical_ts
+from .timefmt import (
+    SKEW_SECONDS,
+    check_fresh,
+    now_ts,
+    require_bounded,
+    require_canonical_ts,
+)
 
 SPEC_VERSION = "aida-id/v1"
 
@@ -282,7 +288,20 @@ def parse_well_known(
     `key_id` that does not recompute from its own `public_key`, an empty `keys`
     array, an unrecognised `status`, an `issuer` that is not the one the URL
     was built from, or a body beyond the 64 KiB cap.
+
+    `max_bytes` may be tightened and not widened: the cap is what bounds the
+    parse an unauthenticated fetch charges this verifier for, and a document
+    over it is non-conforming anyway.
     """
+    require_bounded(
+        max_bytes,
+        "max_bytes",
+        MAX_DOCUMENT_BYTES,
+        why=(
+            "the cap bounds the parse an unresolved issuer charges this"
+            " verifier for, and a document over it is non-conforming"
+        ),
+    )
     locator = require_issuer(issuer)
     if isinstance(raw, Mapping):
         document = dict(raw)
@@ -531,6 +550,32 @@ class IssuerDirectory:
         self.fetcher = fetcher
         self.pins = pins
         self.keychain = keychain
+        # F-06's ceiling, one layer up from `card.verify_card`. `verify_card`
+        # refuses a `key_set_max_age_seconds` past `KEY_SET_MAX_AGE_SECONDS`;
+        # this constructor holds the number `is_stale` decides on, and it took
+        # 10**9 silently -- so the ceiling landed on the argument and not on
+        # the field the argument exists to configure. Widened, a key set
+        # resolved once is never refetched and an issuer's revocation never
+        # propagates to this verifier, which is the whole purpose of the bound.
+        require_bounded(
+            max_age_seconds,
+            "max_age_seconds",
+            KEY_SET_MAX_AGE_SECONDS,
+            why=(
+                "this is what `is_stale` decides on; widened, a cached key set"
+                " is never refetched and an issuer's revocation never reaches"
+                " this verifier"
+            ),
+        )
+        require_bounded(
+            max_bytes,
+            "max_bytes",
+            MAX_DOCUMENT_BYTES,
+            why=(
+                "a well-known document over the conformance cap is not one a"
+                " verifier may accept, so raising it buys only parse cost"
+            ),
+        )
         self.max_age_seconds = max_age_seconds
         self.max_bytes = max_bytes
         self._sets: dict[str, IssuerKeySet] = {}
@@ -1072,6 +1117,19 @@ class NonceStore:
                 f"a challenge nonce is at least {NONCE_BITS} bits, not {bits}",
                 rule="challenge nonces carry at least 128 bits of entropy",
             )
+        # `bits` has a floor because narrowing it removes entropy; `ttl_seconds`
+        # has a ceiling because widening it removes expiry. Both directions of
+        # the same rule, on one constructor, and only one of them was written.
+        require_bounded(
+            ttl_seconds,
+            "ttl_seconds",
+            NONCE_TTL_SECONDS,
+            why=(
+                "a challenge outstanding for longer than the declared lifetime"
+                " is a challenge whose expiry check cannot fire; single use"
+                " bounds how often it is answered, never for how long"
+            ),
+        )
         # One clock, and it is the store's. `now=` on `mint` and `burn` stays a
         # caller argument for the *record* being minted or burned; the bound
         # `login.NonceStore._record` measures it against belongs here (R-08).
@@ -1093,7 +1151,22 @@ class NonceStore:
         now: str | None = None,
         ttl_seconds: int | None = None,
     ) -> NonceRecord:
-        """Mint and record a single-use challenge for one purpose."""
+        """Mint and record a single-use challenge for one purpose.
+
+        A per-call `ttl_seconds` goes through the same ceiling the constructor
+        applies, because a bound that only the constructor enforces is a bound
+        one keyword walks past.
+        """
+        if ttl_seconds is not None:
+            require_bounded(
+                ttl_seconds,
+                "ttl_seconds",
+                NONCE_TTL_SECONDS,
+                why=(
+                    "a challenge outstanding for longer than the declared"
+                    " lifetime is a challenge whose expiry check cannot fire"
+                ),
+            )
         return self._inner.mint(
             audience=audience,
             purpose=require_purpose(purpose),
@@ -1167,20 +1240,64 @@ def verify_onion_proof(
     now: str | None = None,
     tolerance_seconds: int = SKEW_SECONDS,
 ) -> bool:
-    """True if the proof verifies under the key its own address encodes.
+    """True if the proof verifies under the key its own address encodes, and
+    answers the challenge this verifier minted, for the locator it asked about.
 
     No fetch of the hidden service's content is involved, and none would be
     evidence: serving a nonce at a well-known path proves write access to a
     document root, which a hosting provider also has.
+
+    **`issuer` and `nonce` are REQUIRED, and omitting either raises.** They kept
+    a `None` default so the omission is reported as the deployment error it is
+    rather than as a `TypeError`, exactly as `login.verify_response`'s
+    `withdrawn` and `login.verify_receipt`'s `accepted_issuers` do. There is no
+    conforming call without them: charter section 8.2.2 makes the proof an
+    answer to a single-use nonce the verifier minted and recorded with purpose
+    `onion_proof`, and section 3.1 registers the tag on that basis. With `nonce`
+    omitted the single-use check did not run and a proof captured from any
+    earlier exchange verified forever; with `issuer` omitted the proof was not
+    bound to the locator it was requested for. A signature that verifies is not
+    a proof of anything until it is tied to a challenge and an addressee, and an
+    omitted argument MUST NOT be the thing that unties it.
+
+    `check_onion_ownership` is the driver: it mints, burns and passes both.
+
+    `tolerance_seconds` is the freshness grace on `proved_at` and has a
+    ceiling. The argument that made `nonce` REQUIRED applies to it unchanged:
+    a proof is an answer to a challenge minted a moment ago, and a caller who
+    can widen the grace to ten years has removed by keyword the freshness the
+    single-use nonce was made REQUIRED to establish.
     """
+    require_bounded(
+        tolerance_seconds,
+        "tolerance_seconds",
+        SKEW_SECONDS,
+        why=(
+            "it is the freshness grace on proved_at; widened, a proof signed"
+            " years ago satisfies a challenge minted a moment ago"
+        ),
+    )
     check_members(TAG_ONION_PROOF, statement)
+    if issuer is None or nonce is None:
+        missing = " and ".join(
+            name
+            for name, value in (("issuer", issuer), ("nonce", nonce))
+            if value is None
+        )
+        raise PolicyError(
+            f"an onion ownership proof is verified against the challenge this"
+            f" verifier minted and the locator it asked about; {missing} was not"
+            " supplied. Drive the proof through check_onion_ownership, which"
+            " burns the nonce and passes both",
+            rule=_SINGLE_USE,
+        )
     locator = validate_onion_address(statement["issuer"])
-    if issuer is not None and locator != require_issuer(issuer):
+    if locator != require_issuer(issuer):
         raise PolicyError(
             f"the proof names {locator}, not the {issuer} it was requested for",
             rule=_SIGNATURE_PROOF,
         )
-    if nonce is not None and statement["nonce"] != nonce:
+    if statement["nonce"] != nonce:
         raise PolicyError(
             "the proof answers a different challenge than the one minted",
             rule=_SINGLE_USE,
@@ -1217,7 +1334,24 @@ def check_onion_ownership(
     now: str | None = None,
     tolerance_seconds: int = SKEW_SECONDS,
 ) -> str:
-    """Burn the challenge, verify the proof, and return the proved locator."""
+    """Burn the challenge, verify the proof, and return the proved locator.
+
+    `tolerance_seconds` is bounded **here** as well as inside
+    `verify_onion_proof`, and not only forwarded, because the burn below is
+    irreversible: a value that is going to be refused must be refused before it
+    can consume a single-use nonce. Same rule as `verify_receipt` bounding its
+    skew before any tolerance is applied to anything.
+    """
+    require_bounded(
+        tolerance_seconds,
+        "tolerance_seconds",
+        SKEW_SECONDS,
+        why=(
+            "it is the freshness grace on the proof, and the burn below is"
+            " irreversible, so an out-of-range value must not spend a nonce on"
+            " its way to being refused"
+        ),
+    )
     check_members(TAG_ONION_PROOF, statement)
     record = store.burn(
         statement["nonce"], purpose=PURPOSE_ONION_PROOF, now=now

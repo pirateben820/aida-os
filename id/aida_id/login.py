@@ -33,6 +33,7 @@ restating -- there is one canonical card-verification order and it lives there.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import secrets
@@ -64,7 +65,9 @@ from .card import (
 from .errors import AidaIdError, EncodingError, ExpiryError, PolicyError, SignatureError
 from .jcs import canonicalize
 from .receipts import (
+    DENY_TOLERANCE_SECONDS,
     DecodedReceipt,
+    DeniedReceipt,
     DenyList,
     MAX_RECEIPT_TTL_SECONDS,
     RECOMMENDED_RECEIPT_TTL_SECONDS,
@@ -72,18 +75,27 @@ from .receipts import (
     check_claims,
     decode_receipt,
     encode_receipt,
+    past_acceptance,
     rank_for_trust,
     receipt_claims,
+    require_acceptance_tolerance,
     token_digest,
 )
 from .store import (
+    KEEP_NOTHING,
     MINT_GRACE_SECONDS,
+    QUARANTINE_SUFFIX,
     STORE_ROOT_ENV_VARS,
     StoreLayout,
     SweepPolicy,
+    bucket_path,
     digest_name,
     entry_is_older_than,
-    sweep_expiring_directory,
+    live_buckets,
+    locate_in_buckets,
+    purge_live_buckets,
+    purge_quarantined,
+    sweep_expiring_buckets,
 )
 from .tags import (
     TAG_LOGIN,
@@ -106,6 +118,7 @@ from .timefmt import (
     format_ts,
     now_ts,
     parse_ts,
+    require_bounded,
     require_canonical_ts,
 )
 
@@ -149,10 +162,119 @@ _NO_TRIAL = (
 _ACCEPTED_ISSUERS = "a consumer binds the accepted issuer values per audience"
 _DECIDING_INPUTS = "a verdict requires the deciding inputs"
 _SWEEP = "a store with a TTL enforces it without an operator's help"
+
+_UNBUDGETED: int = 1 << 30
+"""What an operator's full walk passes where the mint path passes a budget.
+
+`SweepPolicy` refuses a budget below 1 and repairs nothing, so "unbudgeted" is
+spelled as a bound no store can reach rather than as a zero that some later
+edit silently corrects. It is not a constant anybody tunes."""
 _STAMPED_NOW = (
     "a caller may stamp its own record, never an instant the wall clock"
     " disagrees with"
 )
+_WITHDRAWN = (
+    "charter section 9.13: a verifier holding a valid withdrawal notice for"
+    " (issuer, ain) MUST NOT complete a login for that pair thereafter"
+)
+
+WithdrawalIndex = Callable[[str, str], bool]
+"""True when this verifier holds a valid §9.13 withdrawal notice for `(issuer,
+ain)`. The intended provider is `ledger.PinStore.is_withdrawn`, which is where
+a verified notice is recorded; anything answering the pair is accepted, because
+this module does not own where a deployment keeps its notices.
+
+**A verifier that holds no notices states so, and that is a configured state
+rather than an omission** -- `no_withdrawal_notices` is that statement, and
+`verify_response` REFUSES the argument's absence. The earlier reading of this
+paragraph recorded the defect instead of closing it: *a deployment that does
+hold notices and forgets to wire this argument gets the old behaviour with no
+error.* Recording a defect is not closing one, and §9.13's login rule is a
+normative MUST, so the remedy is the one `verify_receipt` already applies to
+`accepted_issuers` a hundred lines below -- keep the `None` default so the
+omission is reported as the deployment error it is, and make `None` raise."""
+
+
+# `require_bounded` is imported from `timefmt` and re-exported here. It was
+# defined in this module and again in `card`, which is the asymmetric-sibling
+# shape one function below refuses in `MemoryDenyList`. One copy now, below
+# every module that needs it.
+
+
+def no_withdrawal_notices(_issuer: str, _ain: str) -> bool:
+    """The explicit "this verifier holds no §9.13 notices" answer.
+
+    A named function rather than a `None` default and rather than an anonymous
+    lambda at each call site, so that a deployment's answer to §9.13 is a thing
+    a reader of that deployment's code can *see*. Passing it is a decision;
+    omitting the argument is not, and is refused.
+    """
+    return False
+
+_NO_REPLAY = (
+    "single use is a property of the store that remembers the presentation,"
+    " never of the flag; a consumer that keeps no such store states so"
+)
+
+
+class _NoReplayProtection(DenyList):
+    """The explicit "this consumer keeps no replay record" answer.
+
+    `verify_receipt(deny_list=None, single_use=False)` ran **no replay check at
+    all and nothing said so**: the most permissive handling of a bearer token
+    arrived by omitting a keyword. That is the shape this function already
+    refuses one argument up, on `accepted_issuers`, and that `verify_response`
+    refuses on `freshness`, `trust_store` and `withdrawn` -- and the last round
+    could not close it here only because the reachable call sites were in
+    another module.
+
+    A consumer that genuinely keeps none passes this. It is a real `DenyList`,
+    so nothing downstream branches on a sentinel: `is_denied` answers False,
+    which is the honest answer for a store holding nothing. The two write paths
+    raise, because a caller reaching them has asked this object to remember
+    something and it cannot -- and `verify_receipt` refuses the pairing with
+    `single_use=True` before it gets that far, with the better message.
+
+    **What passing it costs, said where the caller can read it.** A receipt is
+    then replayable until `expires_at + DENY_TOLERANCE_SECONDS` by anyone who
+    obtains the token, and an explicit `deny` has nowhere to be recorded. That
+    is a legitimate configuration for a consumer whose own audience is
+    idempotent; it is not a default.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:  # pragma: no cover - a debugging affordance
+        return "login.no_replay_protection"
+
+    def deny(
+        self, token: str, expires_at: str, *, now: str | None = None
+    ) -> DeniedReceipt:
+        raise PolicyError(
+            "this consumer declared that it keeps no replay record, so there is"
+            " nowhere to record a revocation; configure a DenyList instead",
+            rule=_NO_REPLAY,
+        )
+
+    def is_denied(self, token: str, now: str | None = None) -> bool:
+        return False
+
+    def claim_once(
+        self, token: str, expires_at: str, *, now: str | None = None
+    ) -> bool:
+        raise PolicyError(
+            "this consumer declared that it keeps no replay record, so a token"
+            " cannot be claimed once; configure a DenyList instead",
+            rule=_NO_REPLAY,
+        )
+
+    def purge(self, now: str | None = None) -> int:
+        return 0
+
+
+no_replay_protection = _NoReplayProtection()
+"""See `_NoReplayProtection`. The statement a receipt consumer makes when it
+keeps no record of what it has already accepted."""
 
 _CLAIM_ATTEMPTS = 8
 _CLAIM_BACKOFF_SECONDS = 0.005
@@ -213,54 +335,17 @@ now published in `store`, so the deny list, the nonce store and the lock share
 one implementation instead of three. The alias is kept so no call site here
 moves; there is no second copy of the rule."""
 
-def _stamp_expiry(path: Path, expires_at: str) -> None:
-    """Set `path`'s mtime to its own `expires_at`, capped by this store's clock.
-
-    This is what makes the mint-path sweep free: the expiry of a record is
-    readable from the directory entry, so a sweep never opens, reads or parses
-    one. The stamp is housekeeping metadata and nothing verifies against it --
-    `burn` still returns the record and the caller still checks
-    `NonceRecord.expired` against its own clock -- so a filesystem that rounds
-    or refuses the timestamp costs one delayed sweep and nothing else. Best
-    effort by construction: a mint that succeeded must not fail on its stamp.
-
-    **The cap is the other half of R-08.** `issued_at` is a public parameter of
-    `mint` and of `challenge`, so `expires_at` can be derived from a value the
-    caller chose; a challenge stamped ten years out is not a clock difference,
-    and left alone it would occupy the store for ten years and stay redeemable
-    for ten years, which is the one thing `CHALLENGE_TTL_SECONDS` exists to
-    stop. No caller-supplied instant may buy a record more housekeeping life
-    than the TTL measured on the store's own clock. Nothing inside the record
-    is rewritten -- the stored JSON still says exactly what the caller stamped,
-    and normalizing a value inside a stored object is not what this is.
-    """
-    try:
-        ceiling = time.time() + CHALLENGE_TTL_SECONDS
-        stamp = min(parse_ts(expires_at).timestamp(), ceiling)
-        os.utime(path, (stamp, stamp))
-    except (OSError, ValueError, OverflowError, AidaIdError):
-        return
-
-
-def _expiry_from_stamp(path: Path) -> str | None:
-    """The record's `expires_at`, recovered from the directory entry alone.
-
-    None -- "not determined, so decide nothing against it" -- for an entry
-    within `MINT_GRACE_SECONDS` of now in either direction. A record is created
-    with `O_CREAT` and only stamped once it is written, so during that window
-    its mtime is the creation instant, and reading that as an expiry would let
-    one caller's housekeeping delete another caller's live nonce. An entry that
-    genuinely expires inside the grace is swept a few seconds later instead,
-    which costs nothing: expiry is enforced at `burn` time against the caller's
-    own clock, never by the sweep.
-    """
-    try:
-        stamp = path.stat().st_mtime
-    except OSError:
-        return None
-    if abs(time.time() - stamp) <= MINT_GRACE_SECONDS:
-        return None
-    return format_ts(datetime.fromtimestamp(stamp, timezone.utc))
+# `_stamp_expiry` and `_expiry_from_stamp` were deleted with the flat layout
+# (Ruling 10(a)). They made the mint-path sweep free by writing each record's
+# `expires_at` into its own mtime so that a sweep could decide from the
+# directory entry without opening anything. The bucket layout does the same job
+# in the path, which is strictly better: a path is not rewritten by a restore,
+# a backup or a `touch`, and it cannot be capped, rounded or refused by a
+# filesystem. Keeping the stamp as well would leave two sources of truth for one
+# record's expiry, and a mtime that means "expiry" in a store where the path
+# already means expiry is the second answer this package keeps having to remove.
+# The mtime now means what a mtime means, which is what `entry_is_older_than`
+# and the leftover grace both read it as.
 
 
 _UNREADABLE_RECORD = (OSError, ValueError, KeyError, TypeError, AidaIdError)
@@ -313,7 +398,15 @@ class NonceRecord:
         )
 
     def expired(self, now: str, tolerance_seconds: int = 0) -> bool:
-        """True if `expires_at` has passed by more than the tolerance."""
+        """True if `expires_at` has passed by more than the tolerance.
+
+        `tolerance_seconds` is bounded by the package's declared clock skew, for
+        the reason every acceptance tolerance in this package is: a public knob
+        that widens a window without limit is the expiry check removed rather
+        than relaxed, and this one decides whether a challenge is still
+        outstanding.
+        """
+        require_acceptance_tolerance(tolerance_seconds, "tolerance_seconds")
         return duration_seconds(self.expires_at, now) > tolerance_seconds
 
 
@@ -455,8 +548,16 @@ class NonceStore:
         ttl_seconds: int,
         nonce: str | None,
     ) -> NonceRecord:
+        # **One reading of this store's clock, used for both decisions below.**
+        # `issued` defaulted from `self.now()` and the drift bound then read
+        # `self.now()` a second time, so the value being judged and the value it
+        # was judged against came from two samples. Sub-second here rather than
+        # U-01's hours -- but it is the same shape, and a mint straddling a
+        # second was comparing a stamp against a clock it had not been taken
+        # from. One operation, one instant.
+        reference = self.now()
         issued = (
-            require_canonical_ts(issued_at, "issued_at") if issued_at else self.now()
+            require_canonical_ts(issued_at, "issued_at") if issued_at else reference
         )
         # R-08, second half. `issued_at` is a public parameter of `mint` and of
         # `challenge()`, and until now nothing bounded it against the wall
@@ -466,7 +567,7 @@ class NonceStore:
         # (`_sweep`) fixes who gets to delete other people's records; this fixes
         # what a caller may stamp on its own. A challenge ten years out is not a
         # clock difference, so the ordinary skew tolerance is the bound.
-        drift = duration_seconds(self.now(), issued)
+        drift = duration_seconds(reference, issued)
         if abs(drift) > SKEW_SECONDS:
             raise PolicyError(
                 f"issued_at {issued} is {drift}s from this verifier's clock,"
@@ -621,8 +722,38 @@ class FileNonceStore(NonceStore):
     def __repr__(self) -> str:
         return f"FileNonceStore({os.fspath(self.root)!r})"
 
+    def _record_name(self, nonce: str) -> str:
+        return f"{digest_name(nonce)}.json"
+
+    def _found(self, nonce: str) -> Path | None:
+        """The record for `nonce` wherever it actually is, or None.
+
+        Consults every live bucket under both names a record can wear -- its
+        own and the name a sweep set it aside under -- at a bounded number of
+        `stat` calls, and never enumerates the store. Two buckets, here:
+        `CHALLENGE_TTL_SECONDS` is two minutes and a bucket window is an hour.
+        """
+        name = self._record_name(nonce)
+        return locate_in_buckets(
+            self.root,
+            (name, name + QUARANTINE_SUFFIX),
+            now=self.now(),
+            max_ttl_seconds=CHALLENGE_TTL_SECONDS,
+        )
+
     def path_for(self, nonce: str) -> Path:
-        return self.root / f"{digest_name(nonce)}.json"
+        """Where the record for `nonce` is, or where one minted now would go.
+
+        A record's bucket is a function of its `expires_at`, which a caller
+        holding only the nonce does not have, so this looks and falls back to
+        the bucket a mint against this store's clock would land in. The fallback
+        is a *location*, never an answer: `burn` goes through `_found`, which
+        reports absence as absence.
+        """
+        found = self._found(nonce)
+        if found is not None and not found.name.endswith(QUARANTINE_SUFFIX):
+            return found
+        return self.root / live_buckets(self.now(), 0)[0] / self._record_name(nonce)
 
     def mint(
         self,
@@ -642,8 +773,16 @@ class FileNonceStore(NonceStore):
             ttl_seconds=ttl_seconds,
             nonce=nonce,
         )
-        path = self.path_for(record.nonce)
+        path = bucket_path(self.root, self._record_name(record.nonce), record.expires_at)
         self._sweep(keep=path)
+        # **The cross-bucket check is what preserves single use.** The exclusive
+        # create below is atomic within one bucket; one nonce minted twice under
+        # two different `expires_at` values names two buckets, and without this
+        # the second create would succeed and one nonce would be outstanding
+        # twice. A set-aside record counts: it is a mint this store recorded and
+        # could not re-read, and letting the create win over it un-burns it.
+        if self._found(record.nonce) is not None:
+            raise PolicyError("that nonce is already outstanding", rule=_SINGLE_USE)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -658,13 +797,17 @@ class FileNonceStore(NonceStore):
             raise PolicyError(f"could not mint into {path}: {exc}", rule=_FAIL_CLOSED) from exc
         finally:
             os.close(handle)
-        _stamp_expiry(path, record.expires_at)
         return record
 
     def burn(self, nonce: str) -> NonceRecord | None:
         if not isinstance(nonce, str) or not nonce:
             return None
-        path = self.path_for(nonce)
+        path = self._found(nonce)
+        if path is None or path.name.endswith(QUARANTINE_SUFFIX):
+            # A set-aside record is a mint this store could not re-read. It is
+            # not burnable -- there is nothing to return -- and it stays where
+            # it is so that a re-mint of the same nonce still loses.
+            return None
         claimed = path.with_name(f"{path.name}.{secrets.token_hex(8)}.burned")
         if not _claim(path, claimed):
             return None
@@ -698,31 +841,28 @@ class FileNonceStore(NonceStore):
         `LEFTOVER_GRACE_SECONDS` is swept: by then no caller is still reading
         it, and the leak this closes is measured in hours, not milliseconds.
 
-        **Two graces cover a leftover and they do not conflict**, which is the
+        **Two passes reach a leftover and they do not conflict**, which is the
         kind of thing that reads as a defect until someone works it out, so it
         is worked out here once. `LEFTOVER_GRACE_SECONDS` (60 s) is this
-        method's rule. The mint-path sweep has its own, because a rename
-        preserves an mtime: a `.burned` file carries the stamp `_stamp_expiry`
-        put on the record, so `_expiry_from_stamp` reads it as an ordinary
-        expiring entry and the shared sweep leaves it alone until it is both
-        expired and outside `MINT_GRACE_SECONDS`. For a live nonce that stamp
-        is in the future, so no burn in flight is ever a candidate. The only
-        leftover the mint path can reach before this method would is one whose
-        nonce had *already expired* when it was burned, where losing the race
-        turns `burn`'s answer from "expired" into "not outstanding" -- two
-        refusals, and the caller is refused either way. Adding `.burned` to
-        the shared sweep's ignore list was considered and rejected: it would
-        make the automatic path blind to exactly the leak this method's first
-        paragraph exists to close.
+        method's rule, and it is measured on the file's own mtime, which since
+        Ruling 10(a) means what a mtime means -- the record is no longer stamped
+        with its expiry, because the bucket in its path carries that now. The
+        mint-path sweep reaches a leftover by a different route: `.burned` is
+        deliberately **not** in `store._NOT_A_RECORD_SUFFIXES`, so a leftover
+        goes when its whole bucket window has passed, unread and with everything
+        else in that bucket. A burn in flight is therefore never a candidate
+        there either -- its bucket is live by construction, since the nonce it
+        names has not expired -- and the automatic path is not blind to the leak
+        this method's first paragraph exists to close.
 
-        The expiring half is `store.sweep_expiring_directory`, the one such
-        sweep in the tree -- this module no longer walks a store directory and
-        decides expiry on its own, which is how the deny list and the nonce
-        store ended up with two different answers to "may I delete a record I
-        cannot read". Unlike the mint path this is the operator's call, so it
-        is unbudgeted (two windows the size of the directory cover it whatever
-        the resume cursor held) and it reads each record rather than trusting
-        the stamped mtime. It still never raises.
+        The expiring half is `store.sweep_expiring_buckets` for the past buckets
+        and `store.purge_live_buckets` for the rest -- this module walks no store
+        directory and decides no expiry on its own, which is how the deny list
+        and the nonce store ended up with two different answers to "may I delete
+        a record I cannot read". Unlike the mint path this is the operator's
+        call, so it is unbudgeted and it reads each live record rather than
+        trusting the layout for the window that has not closed yet. It still
+        never raises.
         """
         reference = require_canonical_ts(now, "now") if now else self.now()
         gone = 0
@@ -730,41 +870,67 @@ class FileNonceStore(NonceStore):
             if not _older_than(path, LEFTOVER_GRACE_SECONDS):
                 continue
             gone += _drop(path)
-        policy = SweepPolicy(budget=max(self._entry_count(), 1))
-        for _ in range(2):
-            dropped, examined = sweep_expiring_directory(
-                self.root, expiry_of=self._stated_expiry, now=reference, policy=policy
-            )
-            gone += dropped
-            if examined == 0:
-                break
-        return gone
-
-    def _entry_count(self) -> int:
-        try:
-            with os.scandir(self.root) as entries:
-                return sum(1 for _ in entries)
-        except OSError:
-            return 0
+        # The whole-bucket half: unbudgeted, reads nothing, same primitive the
+        # mint path uses. `SweepPolicy` refuses a budget below 1 and repairs
+        # nothing, so "no budget" is a bound no store can reach, never a zero.
+        dropped, _examined = sweep_expiring_buckets(
+            self.root,
+            now=reference,
+            max_ttl_seconds=CHALLENGE_TTL_SECONDS,
+            # An operator's full walk protects nothing, and says so.
+            keep=KEEP_NOTHING,
+            policy=SweepPolicy(budget=_UNBUDGETED),
+        )
+        gone += dropped
+        # The live-bucket half, and the only place the set-aside rule still has
+        # work to do. A record in a wholly-past bucket expired by its own layout
+        # and went above, unread; one in a **live** bucket may have expired
+        # inside the current window, and that is a claim about a record, so it
+        # is read. The rule for what may then be removed is
+        # `store.purge_live_buckets` and is not restated here -- this module
+        # keeps no copy of it, which is how the deny list and the nonce store
+        # stopped having two different answers to "may I delete a record I
+        # cannot read". `.burned` is skipped because it belongs to the leftover
+        # pass above, on its own sixty-second grace: a burn in flight is exactly
+        # that file, and removing it makes the burning caller lose the record it
+        # just won.
+        gone += purge_live_buckets(
+            self.root,
+            expiry_of=self._stated_expiry,
+            now=reference,
+            max_ttl_seconds=CHALLENGE_TTL_SECONDS,
+            skip=lambda path: path.name.endswith(".burned"),
+        )
+        # S-07 / D-11. A record a pass could not read is set aside as
+        # `<digest>.json.quarantine`, and `.quarantine` is excluded from every
+        # sweep in the package -- so until `purge_quarantined` existed, nothing
+        # in the package could ever reach one again. The `.burned` family is
+        # collected above on its own 60 s grace; this reaches the record family,
+        # and the staging file of a writer that died, on the horizon past which
+        # no receipt an entry could name is still valid.
+        return gone + purge_quarantined(
+            self.root, older_than_seconds=MAX_RECEIPT_TTL_SECONDS
+        )
 
     @staticmethod
     def _stated_expiry(path: Path) -> str:
         """The `expires_at` the stored record itself states.
 
-        The operator's reading, as opposed to `_expiry_from_stamp`'s: it opens
-        the record, so it is accurate even for a file whose mtime was rewritten
-        by a restore or a backup, and it is why `purge` still costs one read
-        per entry where a mint costs none. Every failure -- unreadable, not an
-        object, missing member, malformed instant -- propagates into the shared
-        sweep, which treats it as "expiry not determined" and declines to
-        delete. A record is created and only then written, so a file this
-        cannot parse may simply be a mint in progress.
+        The operator's reading, as opposed to the layout's: it opens the record,
+        so it is accurate for the one window the layout cannot decide -- the
+        bucket that has not closed yet, where a record may have expired inside
+        it -- and it is why `purge` costs one read per live entry where a mint
+        costs none. Every failure -- unreadable, not an object, missing member,
+        malformed instant -- propagates into `store.purge_live_buckets`, which
+        treats it as "expiry not determined" and declines to delete. A record is
+        created and only then written, so a file this cannot parse may simply be
+        a mint in progress.
         """
         return NonceRecord.from_json(
             json.loads(path.read_text(encoding="utf-8"))
         ).expires_at
 
-    def _sweep(self, *, keep: Path | None = None) -> None:
+    def _sweep(self, *, keep: Path) -> None:
         """Sweep once every `purge_every` mints, against this machine's clock.
 
         **The reference is `now_ts()` and never a caller-supplied value.** The
@@ -789,18 +955,42 @@ class FileNonceStore(NonceStore):
             due = self._minted % self._purge_every == 0
         if not due:
             return
-        sweep_expiring_directory(
+        sweep_expiring_buckets(
             self.root,
-            expiry_of=_expiry_from_stamp,
             now=self.now(),
+            max_ttl_seconds=CHALLENGE_TTL_SECONDS,
             keep=keep,
             policy=self._sweep_policy,
         )
 
     def _leftovers(self) -> Iterator[Path]:
+        """Every abandoned consumption record, under both names it can wear.
+
+        A leftover is `<digest>.json.<hex>.burned`, and `.burned` is **not** in
+        `store._NOT_A_RECORD_SUFFIXES`, so the mint-path sweep examines one
+        like any other entry -- deliberately, because ignoring it would make
+        the automatic pass blind to exactly the leak `purge` exists to close.
+        The consequence is that a leftover the sweep cannot date is renamed to
+        `<digest>.json.<hex>.burned.quarantine`, and from that moment the
+        `*.burned` glob missed it while the shared sweep skipped `.quarantine`:
+        an entry no pass in the package could reach, accumulating on an
+        unauthenticated path. Both names are collected here (S-07 / D-11).
+
+        A quarantined leftover is *already-consumed* evidence, so removing it
+        outside the grace un-spends nothing -- which is what distinguishes it
+        from a quarantined deny-list entry, where the record is the whole
+        proof that a single-use token was presented and deleting it hands the
+        presenter a second presentation.
+        """
         if not self.root.exists():
             return iter(())
-        return self.root.glob("*.burned")
+        # `rglob` rather than `glob`: a record lives in `root/<bucket>/` since
+        # Ruling 10(a), and its leftover is renamed beside it. A `glob` here
+        # would have found nothing at all and reported a clean store.
+        return itertools.chain(
+            self.root.rglob("*.burned"),
+            self.root.rglob(f"*.burned{QUARANTINE_SUFFIX}"),
+        )
 
 
 def challenge(
@@ -1126,6 +1316,12 @@ class LoginResult:
     audience: str | None = None
     nonce: NonceRecord | None = None
     freshness: Freshness | None = None
+    withdrawn: bool = False
+    """True when this login was refused because §9.13's notice covers the pair.
+
+    It is a member rather than a string match on `detail`, so a caller can act
+    on the one refusal that is neither an attack nor a misconfiguration: the
+    subject exercised a lawful erasure and this verifier is obeying it."""
 
     @property
     def ok(self) -> bool:
@@ -1176,6 +1372,12 @@ class LoginResult:
         # error and no test failure. An ImportError is the alarm.
         if self.outcome is Outcome.UNEVALUATED:
             raise PolicyError(detail, rule=_DECIDING_INPUTS)
+        # §9.13 before the trust-store rule below it: both refusals are
+        # `UNHONORED` -- a store was consulted and said no -- and an operator
+        # reading "the issuer trust store defaults to deny" against a lawful
+        # erasure would debug the wrong thing entirely.
+        if self.withdrawn:
+            raise PolicyError(detail, rule=_WITHDRAWN)
         if self.outcome is Outcome.UNHONORED:
             raise PolicyError(detail, rule="the issuer trust store defaults to deny")
         if self.outcome is Outcome.UNSUPPORTED_VERSION:
@@ -1199,6 +1401,7 @@ def verify_response(
     issuer_keys: IssuerKeySet | IssuerResolver | None = None,
     trust_store: Mapping[str, IssuerPolicy] | None = None,
     card_resolver: Callable[[str, str], Mapping[str, Any] | None] | None = None,
+    withdrawn: WithdrawalIndex | None = None,
     now: str | None = None,
     purpose: str = PURPOSE_LOGIN,
     skew_seconds: int = SKEW_SECONDS,
@@ -1222,15 +1425,92 @@ def verify_response(
     the recovery protocol exists to prevent. A missing source is a deployment
     error and raises rather than quietly passing.
 
+    `withdrawn` is charter §9.13's pin rule, at the one place a login can obey
+    it, and it is **REQUIRED**: omitting it raises, exactly as a missing
+    `freshness` source does, because the check it would remove is a normative
+    MUST and an omitted argument MUST NOT silently remove a check. A verifier
+    that holds no notices passes `no_withdrawal_notices`, which is a configured
+    answer and stays distinguishable from having configured nothing. A verifier
+    holding a valid withdrawal notice for `(issuer, ain)` MUST
+    NOT complete a login for that pair, and the refusal is `UNHONORED` -- a
+    store was consulted and said no -- rather than `INVALID`, because the card
+    is exactly what it claims and every signature on it verifies. It is asked
+    at the top of step 4, before the card is resolved and before any signature
+    work, so an erased subject costs a verifier nothing: the pair comes from
+    the presenter's own signed statement, and refusing on it asserts nothing
+    about anybody. §9.13's note applies -- refusing grants an issuer no denial
+    power it lacks, since an issuer that will not serve a chain already fails
+    step 6.
+
+    **Every numeric knob here has a ceiling, and each one names the check it
+    would otherwise remove.** `skew_seconds` got one last round with the
+    argument written out; the three declared beside it did not, and each is a
+    single keyword that turns off a check an earlier finding put here --
+    `freshness_max_age_seconds` removes step 6's generation-awareness,
+    `max_bytes` and `max_envelope_bytes` remove the parse bounds an
+    unauthenticated presenter is charged against. They go through
+    `require_bounded`, which refuses rather than clamps.
+
     Steps run in order and abort at the first failure; the nonce is burned at
     step 1 whatever happens afterwards.
     """
+    if withdrawn is None:
+        raise PolicyError(
+            "a login verifier MUST state whether it holds section 9.13"
+            " withdrawal notices; pass ledger.PinStore.is_withdrawn, or"
+            " login.no_withdrawal_notices to declare that this verifier holds"
+            " none",
+            rule=_WITHDRAWN,
+        )
+    if not callable(withdrawn):
+        raise PolicyError(
+            f"withdrawn resolves (issuer, ain) to a bool, got"
+            f" {type(withdrawn).__name__}",
+            rule=_WITHDRAWN,
+        )
     if freshness is None:
         raise PolicyError(
             "a login verifier MUST establish the current generation from a recent"
             " checkpoint or chain; there is no offline login",
             rule=_ONLINE,
         )
+    # A public knob with no ceiling is a check that a caller can widen into
+    # nothing: `skew_seconds` decides step 1's challenge expiry, step 3's
+    # signing instant and every timestamp comparison `verify_card` makes at
+    # step 7, and a large enough value removes all of them silently. It is the
+    # shape T-07 found on `stale_after`; the bound is the package's declared
+    # clock skew and it is shared with the receipt reader rather than restated.
+    require_acceptance_tolerance(skew_seconds)
+    # The three bounds declared beside it, which the same edit left open. Each
+    # is one keyword and each removes a check an earlier finding put here.
+    require_bounded(
+        freshness_max_age_seconds,
+        "freshness_max_age_seconds",
+        FRESHNESS_MAX_AGE_SECONDS,
+        why=(
+            "step 6 is generation-awareness, which this function's own docstring"
+            " calls REQUIRED; widened, a ten-year-old observation satisfies it and"
+            " a card superseded by a rebind goes on logging in"
+        ),
+    )
+    require_bounded(
+        max_bytes,
+        "max_bytes",
+        MAX_CARD_BYTES,
+        why=(
+            "a card over the conformance cap is not a card this verifier may"
+            " accept, so raising the cap buys only the parse cost F-11 bounded"
+        ),
+    )
+    require_bounded(
+        max_envelope_bytes,
+        "max_envelope_bytes",
+        MAX_ENVELOPE_BYTES,
+        why=(
+            "the envelope cap is what stops an unauthenticated presenter"
+            " choosing how much of this verifier's memory to spend"
+        ),
+    )
     reference = require_canonical_ts(now, "now") if now else now_ts()
     expected_audience = normalize_issuer(audience)
     checks: list[Check] = []
@@ -1259,6 +1539,7 @@ def verify_response(
             audience=expected_audience,
             nonce=state.get("record"),
             freshness=state.get("freshness"),
+            withdrawn=bool(state.get("withdrawn")),
         )
 
     try:
@@ -1313,6 +1594,23 @@ def verify_response(
     passed(3, "skew", f"{drift:+d}s")
 
     # 4. the subject: resolve the card and bind it to the signed bytes
+    #
+    # §9.13 first, because it is the cheapest rejection on this step and
+    # because a pair this verifier has been told was erased must not buy a
+    # card resolution, a canonicalization or a signature check. The pair is
+    # the presenter's own signed statement, so this refuses the request and
+    # asserts nothing about anyone.
+    if withdrawn(response["issuer"], response["ain"]):
+        state["withdrawn"] = True
+        state["issuer"] = response["issuer"]
+        state["ain"] = response["ain"]
+        return finish(
+            Outcome.UNHONORED,
+            4,
+            f"this verifier holds a withdrawal notice for {response['issuer']}"
+            f" / {response['ain']}; the subject's chain was lawfully erased and"
+            " its absence is not a fork",
+        )
     try:
         document = _resolve_card(parsed, response, card_resolver, trust_store)
         size = len(canonicalize(document))
@@ -1347,7 +1645,19 @@ def verify_response(
         entry = device_entry_of(document, device_id)
         if entry is None:
             return finish(Outcome.INVALID, 5, f"the card carries no device {device_id}")
-        if entry.get("revoked_at"):
+        # `entry.get("revoked_at")` was falsy for an entry that carries no such
+        # member at all, so the revocation check passed on the *absence* of the
+        # thing it checks -- F4-06's shape, one module over. Step 7's card
+        # procedure would reject that card, but this step runs before it and on
+        # a document nothing has verified yet.
+        if "revoked_at" not in entry:
+            return finish(
+                Outcome.INVALID,
+                5,
+                f"the card's entry for {device_id} carries no revoked_at member,"
+                " so whether that device is revoked cannot be decided",
+            )
+        if entry["revoked_at"]:
             return finish(
                 Outcome.INVALID,
                 5,
@@ -1496,12 +1806,21 @@ def _resolve_card(
             "the response carries no card and this verifier resolves none",
             rule="a verifier honouring more than one issuer MUST refuse a response with no card",
         )
-    honoured = (
-        [name for name, policy in trust_store.items() if policy.honor != "none"]
-        if trust_store is not None
-        else []
-    )
-    if trust_store is not None and len(honoured) != 1:
+    # The single-issuer rule is counted over the trust store, so with no trust
+    # store there was nothing to count and the rule silently did not run --
+    # a check that disappears rather than fails when its input is missing. It
+    # now refuses: `trust_store=None` already makes the login UNEVALUATED at
+    # step 7, so nothing reachable is lost, and the rule stops depending on a
+    # later step happening to be strict.
+    if trust_store is None:
+        raise PolicyError(
+            "a verifier that resolves cards out of band MUST supply its issuer"
+            " trust store; with none there is no honoured-issuer set to count"
+            " and the single-issuer rule does not run at all",
+            rule="a verifier honouring more than one issuer MUST refuse a response with no card",
+        )
+    honoured = [name for name, policy in trust_store.items() if policy.honor != "none"]
+    if len(honoured) != 1:
         raise PolicyError(
             f"this verifier honours {len(honoured)} issuers; only a single-issuer"
             " verifier may accept a response with no card",
@@ -1629,6 +1948,25 @@ class ReceiptVerification:
     digest: str
 
     @property
+    def ok(self) -> bool:
+        """Whether this is a verification that passed. Symmetric with `LoginResult.ok`.
+
+        **It is always True, and it exists precisely because it is.**
+        `verify_receipt` raises rather than returning a failed verification, so
+        an instance of this type only exists when it passed -- which is correct,
+        and which made `door.proof_failure` safe for the wrong reason: its
+        `LoginResult` branch asked `if not proof.ok` and its
+        `ReceiptVerification` branch asked nothing, because there was nothing to
+        ask. Safety resting on a neighbouring module's choice of failure mode is
+        the asymmetric-sibling shape that produced R-01, R-02 and R-05, and the
+        cheapest way to stop resting on it is to give the two siblings the same
+        question. If this type ever gains a failing form, every caller that asks
+        `proof.ok` starts refusing it without a second edit, which is the whole
+        point; a caller that had to know which sibling it held would not.
+        """
+        return True
+
+    @property
     def subject(self) -> tuple[str, str]:
         """The pair `(issuer, ain)`; authorization is never on the AIN alone."""
         return self.claims["issuer"], self.claims["ain"]
@@ -1649,6 +1987,7 @@ def verify_receipt(
     expected_audience: str,
     accepted_issuers: Sequence[str] | None = None,
     deny_list: DenyList | None = None,
+    withdrawn: WithdrawalIndex | None = None,
     single_use: bool = False,
     now: str | None = None,
     skew_seconds: int = SKEW_SECONDS,
@@ -1676,12 +2015,53 @@ def verify_receipt(
     been minted. `()` is a configured answer -- accept no issuer at all -- and
     stays distinguishable from having configured nothing.
 
+    **`skew_seconds` is the acceptance tolerance, and it is bounded by what a
+    deny list retains.** A receipt is admitted until `expires_at +
+    skew_seconds`; `receipts.DENY_TOLERANCE_SECONDS` is how long past its own
+    expiry a deny-list entry is kept, and every expiry decision in that module
+    derives from it. The two used to be written down separately, 300 seconds
+    apart, and the gap was a spent single-use receipt presentable a second time
+    and an explicit revocation that lapsed while the token was still good. They
+    are now one rule: this function asks `receipts.past_acceptance`, and a
+    `skew_seconds` wider than the store keeps is refused rather than quietly
+    reopening the gap by configuration.
+
     `single_use=True` REQUIRES a `deny_list`. Single use is a property of the
     store that remembers the presentation, not of the flag: with no store there
     is nowhere to record that the token was seen, so the flag asking for the
     strictest handling would otherwise get the most permissive -- the same
     receipt accepted an unbounded number of times, silently. An omitted
     argument MUST NOT remove the check the caller just asked for.
+
+    **And `deny_list` is REQUIRED whether or not that flag is set**, which is
+    the other half of the same sentence and was missing. With `single_use=False`
+    and no store, *no replay check ran and nothing said so*: a bearer token was
+    honoured an unbounded number of times because a keyword was absent, which is
+    precisely the state `accepted_issuers` is refused in three paragraphs above
+    and `withdrawn` is refused in one function up. `no_replay_protection` is the
+    explicit "this consumer keeps none" answer, it is a configured state rather
+    than an omission, and it stays distinguishable from having configured
+    nothing.
+
+    **`withdrawn` is charter section 9.13, and this was the last site in the
+    package that had not heard of it.** The MUST is *a verifier holding a valid
+    withdrawal notice for `(issuer, ain)` MUST NOT complete a login for that
+    pair*; a consumer honouring a bearer token minted for that pair before the
+    notice arrived is the same act under a different function name, and the
+    window is `MAX_RECEIPT_TTL_SECONDS` -- up to twenty-four hours of a
+    withdrawal that has already taken effect on every new login. `verify_response`
+    implemented the rule exactly right and was the only place in the package
+    that had heard of it, which is what "a rule enforced at one call site is
+    advice" means in practice.
+
+    It is REQUIRED on the same discipline as `accepted_issuers` and
+    `deny_list`: `None` raises rather than skipping the check, and a consumer
+    that holds no notices passes `no_withdrawal_notices`, which is a configured
+    answer a reader of that deployment's code can see. The question is asked
+    **after** the signature verifies, so the pair it is asked about is one this
+    verifier's own key attested rather than one a presenter chose, and before
+    the deny-list write, so a withdrawn subject's presentation is refused
+    without spending a single-use record.
 
     Raises on every rejection; a caller that wants the uniform wire error
     catches `AidaIdError` and returns it.
@@ -1692,12 +2072,38 @@ def verify_receipt(
             " pass the configured sequence, or () to accept none",
             rule=_ACCEPTED_ISSUERS,
         )
-    if single_use and deny_list is None:
+    if deny_list is None:
+        raise PolicyError(
+            "a receipt consumer MUST state where a presentation is recorded;"
+            " pass a receipts.DenyList, or login.no_replay_protection to declare"
+            " that this consumer keeps none",
+            rule=_NO_REPLAY,
+        )
+    if withdrawn is None:
+        raise PolicyError(
+            "a receipt consumer MUST state whether it holds section 9.13"
+            " withdrawal notices; pass ledger.PinStore.is_withdrawn, or"
+            " login.no_withdrawal_notices to declare that this consumer holds"
+            " none",
+            rule=_WITHDRAWN,
+        )
+    if not callable(withdrawn):
+        raise PolicyError(
+            f"withdrawn resolves (issuer, ain) to a bool, got"
+            f" {type(withdrawn).__name__}",
+            rule=_WITHDRAWN,
+        )
+    if single_use and deny_list is no_replay_protection:
         raise PolicyError(
             "single_use=True requires a deny_list to record the presentation in;"
-            " without one the receipt is replayable without limit",
+            " this consumer declared that it keeps none, so the strictest"
+            " handling would silently get the most permissive",
             rule=_SINGLE_USE,
         )
+    # Bounded here, before any tolerance is applied to anything, so an
+    # out-of-range value cannot decide the `issued_at` comparison below on its
+    # way to being refused by the `expires_at` one.
+    require_acceptance_tolerance(skew_seconds)
     reference = require_canonical_ts(now, "now") if now else now_ts()
     audience = normalize_issuer(expected_audience)
     decoded: DecodedReceipt = decode_receipt(token)
@@ -1731,21 +2137,41 @@ def verify_receipt(
             f" +/-{skew_seconds}s",
             rule="clock skew tolerance",
         )
-    if duration_seconds(claims["expires_at"], reference) > skew_seconds:
+    if past_acceptance(claims["expires_at"], reference, skew_seconds):
         raise ExpiryError(
             f"the receipt expired at {claims['expires_at']}", rule="the receipt TTL"
         )
+    # Charter section 9.13, asked on the pair this verifier's own signature
+    # just attested and before any deny-list record is written: a refusal here
+    # MUST NOT spend the single-use presentation of a token the subject is no
+    # longer entitled to use anyway.
+    if withdrawn(claims["issuer"], claims["ain"]):
+        raise PolicyError(
+            f"this consumer holds a withdrawal notice for {claims['ain']} at"
+            f" {claims['issuer']}",
+            rule=_WITHDRAWN,
+        )
     digest = token_digest(token)
-    if deny_list is not None:
-        if single_use:
-            if not deny_list.claim_once(token, claims["expires_at"]):
-                raise PolicyError(
-                    "this receipt has already been presented", rule="the replay deny-list"
-                )
-        elif deny_list.is_denied(token, reference):
+    # `reference`, not the store's own clock. Every decision in this call is
+    # taken at one instant: the acceptance window above, the deny-list read
+    # below, and the retention bound the write applies. They were taken at
+    # two, and two clocks inside one call is the shape T-01 was -- and the
+    # shape U-01 found again in the one half of `FileDenyList` this argument
+    # did not reach.
+    #
+    # No `is not None` guard: the store is REQUIRED, and a consumer that keeps
+    # none passes `no_replay_protection`, whose `is_denied` answers False. The
+    # branch that skipped the check entirely is gone, so there is no longer a
+    # path through this function on which no replay question is asked.
+    if single_use:
+        if not deny_list.claim_once(token, claims["expires_at"], now=reference):
             raise PolicyError(
-                "this receipt is on the deny-list", rule="the replay deny-list"
+                "this receipt has already been presented", rule="the replay deny-list"
             )
+    elif deny_list.is_denied(token, reference):
+        raise PolicyError(
+            "this receipt is on the deny-list", rule="the replay deny-list"
+        )
     return ReceiptVerification(
         claims=claims, payload=decoded.payload, signature=decoded.signature, digest=digest
     )
@@ -1761,6 +2187,7 @@ __all__ = [
     "CHALLENGE_TTL_SECONDS",
     "ENVELOPE_MEMBERS",
     "FRESHNESS_MAX_AGE_SECONDS",
+    "require_bounded",
     "LOGIN_STEPS",
     "MAX_ENVELOPE_BYTES",
     "MAX_RECEIPT_TTL_SECONDS",
@@ -1774,6 +2201,7 @@ __all__ = [
     "FileNonceStore",
     "Freshness",
     "FreshnessSource",
+    "WithdrawalIndex",
     "LoginResult",
     "MemoryNonceStore",
     "NonceRecord",
@@ -1785,6 +2213,8 @@ __all__ = [
     "login_object",
     "mint_receipt",
     "new_nonce",
+    "no_replay_protection",
+    "no_withdrawal_notices",
     "rank_for_trust",
     "receipt_for",
     "receipt_signing_bytes",

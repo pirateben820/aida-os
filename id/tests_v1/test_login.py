@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from datetime import timedelta
 
@@ -43,6 +44,8 @@ from aida_id.errors import (
     PolicyError,
     SignatureError,
 )
+from aida_id import receipts as receipts_mod
+from aida_id import store as store_mod
 from aida_id.jcs import canonicalize
 from aida_id.login import (
     CHALLENGE_MEMBERS,
@@ -58,6 +61,7 @@ from aida_id.login import (
     freshness_from_chain,
     login_object,
     mint_receipt,
+    no_withdrawal_notices,
     receipt_for,
     receipt_signing_bytes,
     require_nonce,
@@ -252,6 +256,11 @@ def verify(store, key_set, trust_store, fresh):
             "trust_store": trust_store,
             "freshness": fresh,
             "now": NOW,
+            # §9.13's index is a REQUIRED deciding input, so this fixture states
+            # the configured answer for a verifier that holds no notices rather
+            # than omitting it. Omitting it is a deployment error and is pinned
+            # by `test_a_login_verifier_must_state_whether_it_holds_notices`.
+            "withdrawn": lambda _issuer, _ain: False,
         }
         options.update(overrides)
         return verify_response(envelope, **options)
@@ -756,7 +765,9 @@ def test_a_receipt_round_trips(card, device_key, store, verify, verifier_key):
         key=verifier_key.public_key,
         expected_audience=AUDIENCE,
         accepted_issuers=(ISSUER,),
+        withdrawn=no_withdrawal_notices,
         now=NOW,
+        deny_list=login_mod.no_replay_protection,
     )
     assert set(checked.claims) == set(RECEIPT_CLAIMS)
     assert checked.subject == (ISSUER, card["payload"]["ain"])
@@ -866,7 +877,9 @@ def test_an_expired_receipt_is_refused(verifier_key, ain):
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             now=NOW,
+            deny_list=login_mod.no_replay_protection,
         )
 
 
@@ -886,7 +899,9 @@ def test_a_receipt_scoped_to_another_audience_is_refused(verifier_key, ain):
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             now=NOW,
+            deny_list=login_mod.no_replay_protection,
         )
 
 
@@ -906,7 +921,9 @@ def test_an_unaccepted_card_issuer_is_refused_per_audience(verifier_key, ain):
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=("https://other.example.org",),
+            withdrawn=no_withdrawal_notices,
             now=NOW,
+            deny_list=login_mod.no_replay_protection,
         )
 
 
@@ -931,7 +948,9 @@ def test_the_prefix_segment_is_a_parse_time_gate(token, verifier_key):
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             now=NOW,
+            deny_list=login_mod.no_replay_protection,
         )
 
 
@@ -947,7 +966,9 @@ def test_a_tampered_payload_segment_is_refused(token, verifier_key):
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             now=NOW,
+            deny_list=login_mod.no_replay_protection,
         )
 
 
@@ -960,7 +981,9 @@ def test_a_tampered_signature_segment_is_refused(token, verifier_key):
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             now=NOW,
+            deny_list=login_mod.no_replay_protection,
         )
 
 
@@ -971,7 +994,9 @@ def test_a_receipt_verified_under_the_wrong_key_is_refused(token):
             key=keys.SigningKey.generate().public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             now=NOW,
+            deny_list=login_mod.no_replay_protection,
         )
 
 
@@ -995,6 +1020,7 @@ def test_a_receipt_replay_is_caught_by_the_deny_list(token, verifier_key):
         key=verifier_key.public_key,
         expected_audience=AUDIENCE,
         accepted_issuers=(ISSUER,),
+        withdrawn=no_withdrawal_notices,
         deny_list=deny_list,
         single_use=True,
         now=NOW,
@@ -1006,6 +1032,7 @@ def test_a_receipt_replay_is_caught_by_the_deny_list(token, verifier_key):
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             deny_list=deny_list,
             single_use=True,
             now=NOW,
@@ -1020,6 +1047,7 @@ def test_a_discarded_receipt_can_be_denied_explicitly(token, verifier_key):
         key=verifier_key.public_key,
         expected_audience=AUDIENCE,
         accepted_issuers=(ISSUER,),
+        withdrawn=no_withdrawal_notices,
         deny_list=deny_list,
         now=NOW,
     )
@@ -1030,6 +1058,7 @@ def test_a_discarded_receipt_can_be_denied_explicitly(token, verifier_key):
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             deny_list=deny_list,
             now=NOW,
         )
@@ -1047,6 +1076,7 @@ def test_a_file_deny_list_lives_under_its_configured_root(tmp_path, token, verif
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             deny_list=deny_list,
             now=NOW,
         )
@@ -1084,7 +1114,9 @@ def test_a_receipt_is_not_verified_without_an_accepted_issuer_set(token, verifie
     """
     with pytest.raises(PolicyError) as refused:
         verify_receipt(
-            token, key=verifier_key.public_key, expected_audience=AUDIENCE, now=NOW
+            token, key=verifier_key.public_key, expected_audience=AUDIENCE, now=NOW,
+            deny_list=login_mod.no_replay_protection,
+            withdrawn=no_withdrawal_notices,
         )
     assert "pass the configured sequence" in str(refused.value)
 
@@ -1097,7 +1129,9 @@ def test_an_empty_accepted_issuer_set_denies_every_issuer(token, verifier_key):
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(),
+            withdrawn=no_withdrawal_notices,
             now=NOW,
+            deny_list=login_mod.no_replay_protection,
         )
     assert ISSUER in str(refused.value)
     assert "pass the configured sequence" not in str(refused.value)
@@ -1111,6 +1145,10 @@ def test_single_use_without_a_deny_list_is_refused(token, verifier_key):
     be ignored in silence -- so the caller who asked for one presentation got
     an unbounded number of them. Same shape as D-1: an omitted argument removed
     the check the caller had just requested.
+
+    Since `deny_list` itself became REQUIRED (U-02's neighbour), "no store" is
+    spelled `no_replay_protection` and this test says it in those terms; the
+    pairing it pins is unchanged, and it is now the *only* way to reach it.
     """
     with pytest.raises(PolicyError) as refused:
         verify_receipt(
@@ -1118,8 +1156,10 @@ def test_single_use_without_a_deny_list_is_refused(token, verifier_key):
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             single_use=True,
             now=NOW,
+            deny_list=login_mod.no_replay_protection,
         )
     assert "requires a deny_list" in str(refused.value)
 
@@ -1135,6 +1175,7 @@ def test_single_use_with_a_deny_list_admits_exactly_one_presentation(
         key=verifier_key.public_key,
         expected_audience=AUDIENCE,
         accepted_issuers=(ISSUER,),
+        withdrawn=no_withdrawal_notices,
         deny_list=deny,
         single_use=True,
         now=NOW,
@@ -1146,6 +1187,7 @@ def test_single_use_with_a_deny_list_admits_exactly_one_presentation(
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             deny_list=deny,
             single_use=True,
             now=NOW,
@@ -1226,14 +1268,29 @@ def test_the_nonce_store_sweeps_expired_records_on_mint(tmp_path):
     the caller's `issued_at` decided what got deleted, so one request stamped
     ahead cancelled every other outstanding challenge. Nothing about the
     property under test changes -- one sweep still has to drop all five.
+
+    **Rewritten again for the bucket layout (Ruling 10(a)), and the `glob`
+    becomes an `rglob` because a record now lives at `root/<bucket>/`.** A
+    root-level `glob` would find nothing and report a clean store, which is a
+    test passing for the wrong reason -- the failure mode this project calls
+    decoration. The store's own clock is advanced past the records' bucket
+    rather than their expiry being nudged by thirty seconds, because the write
+    path drops **wholly-past buckets** and reads no record: an entry that
+    expired inside the current window is dropped when its window closes. That
+    is the ruling's own consequence and the reason it is asserted here rather
+    than worked around; the residual it leaves is disk, not liveness, since a
+    stale record is still refused at `burn` against the caller's clock.
     """
-    store = FileNonceStore(tmp_path / "nonces", purge_every=6)
-    stale = format_ts(parse_ts(now_ts()) - timedelta(seconds=30))
+    ticking = {"now": now_ts()}
+    store = FileNonceStore(
+        tmp_path / "nonces", purge_every=6, clock=lambda: ticking["now"]
+    )
     for _ in range(5):
-        store.mint(audience=ISSUER, issued_at=stale, ttl_seconds=1)
-    assert len(list((tmp_path / "nonces").glob("*.json"))) == 5
+        store.mint(audience=ISSUER, ttl_seconds=1)
+    assert len(list((tmp_path / "nonces").rglob("*.json"))) == 5
+    ticking["now"] = format_ts(parse_ts(ticking["now"]) + timedelta(hours=2))
     store.mint(audience=ISSUER, ttl_seconds=1)
-    remaining = list((tmp_path / "nonces").glob("*.json"))
+    remaining = list((tmp_path / "nonces").rglob("*.json"))
     assert len(remaining) == 1, f"{len(remaining)} expired nonce records are still on disk"
 
 
@@ -1257,13 +1314,32 @@ def test_an_abandoned_burned_nonce_leftover_is_swept(tmp_path):
     `purge` used to glob `*.json` and never see the leftovers at all, so a
     single failed unlink -- routine on Windows with a concurrent reader --
     left a file nothing would ever remove.
+
+    **Both passes that remove one are asserted, because the bucket layout moved
+    which pass gets there first.** The mint-path sweep drops a leftover when its
+    bucket's window has wholly passed -- `.burned` is deliberately not in
+    `store._NOT_A_RECORD_SUFFIXES`, so it goes with the bucket -- and the
+    operator's `purge` collects one on its own sixty-second grace wherever it
+    is. Neither is "eventually somebody notices": the first is automatic and
+    bounded by one bucket window, and asserting only it would leave the second
+    unexercised, which is how a guarantee stops being one.
     """
-    store = FileNonceStore(tmp_path / "nonces")
-    minted = store.mint(audience=ISSUER, issued_at=now_ts(), ttl_seconds=1)
+    ticking = {"now": now_ts()}
+    store = FileNonceStore(tmp_path / "nonces", clock=lambda: ticking["now"])
+    minted = store.mint(audience=ISSUER, ttl_seconds=1)
     stale = _leftover(store, minted.nonce, age_seconds=3600)
     assert stale.exists()
-    store.mint(audience=ISSUER, issued_at=now_ts(), ttl_seconds=1)
+
+    ticking["now"] = format_ts(parse_ts(ticking["now"]) + timedelta(hours=2))
+    store.mint(audience=ISSUER, ttl_seconds=1)
     assert not stale.exists(), "an abandoned nonce leftover survived the next mint"
+
+    # And the operator's pass reaches one whose bucket is still live.
+    fresh = store.mint(audience=ISSUER, ttl_seconds=1)
+    lingering = _leftover(store, fresh.nonce, age_seconds=3600)
+    assert lingering.exists()
+    store.purge()
+    assert not lingering.exists(), "purge did not collect an abandoned leftover"
 
 
 def test_a_leftover_from_a_burn_in_flight_is_not_swept(tmp_path):
@@ -1309,12 +1385,24 @@ def test_a_concurrent_mint_never_steals_a_nonce_from_a_burn(tmp_path):
 
 
 def test_an_expired_deny_entry_stops_denying(tmp_path, token):
-    """D-3. `is_denied` reads `expires_at`, which otherwise has no reader but purge."""
+    """D-3. `is_denied` reads `expires_at`, which otherwise has no reader but purge.
+
+    **The boundary is the acceptance boundary, not `expires_at`** (F4-01/T-01).
+    `verify_receipt` accepts a token until `expires_at + SKEW_SECONDS`, so an
+    entry dropped at `expires_at` is forgotten while its token is still being
+    accepted. The entry stops denying one second after the last instant any
+    reader will admit the receipt, and not before.
+    """
     deny_list = FileDenyList(tmp_path / "receipts")
     claims = decode_receipt(token).claims
+    expires = parse_ts(claims["expires_at"])
     assert deny_list.claim_once(token, claims["expires_at"])
     assert deny_list.is_denied(token, now=NOW)
-    lapsed = format_ts(parse_ts(claims["expires_at"]) + timedelta(seconds=1))
+    still_accepted = format_ts(expires + timedelta(seconds=SKEW_SECONDS))
+    assert deny_list.is_denied(token, now=still_accepted), (
+        "the entry was forgotten while verify_receipt still accepts the token"
+    )
+    lapsed = format_ts(expires + timedelta(seconds=SKEW_SECONDS + 1))
     assert not deny_list.is_denied(token, now=lapsed)
     assert not deny_list.path_for(token).exists()
 
@@ -1331,7 +1419,9 @@ def test_an_oversized_receipt_is_rejected_before_it_is_decoded(verifier_key):
             key=verifier_key.public_key,
             expected_audience=AUDIENCE,
             accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
             now=NOW,
+            deny_list=login_mod.no_replay_protection,
         )
     elapsed = time.monotonic() - started
     assert elapsed < 0.05, f"rejecting a 4 MB token took {elapsed:.3f}s"
@@ -1419,7 +1509,9 @@ def test_the_published_receipt_token_round_trips(vector):
         key=published.verifying_key,
         expected_audience=published.object["audience"],
         accepted_issuers=(published.object["issuer"],),
+        withdrawn=no_withdrawal_notices,
         now=published.object["issued_at"],
+        deny_list=login_mod.no_replay_protection,
     ).claims == published.object
 
 
@@ -1501,6 +1593,15 @@ def test_a_quarantined_deny_entry_still_refuses_the_receipt(
     the grace is renamed rather than removed -- which frees its digest name, so
     the exclusive create that enforces single use would succeed again. A
     quarantined presentation is still a presentation.
+
+    **Converted for the bucket layout (Ruling 10(a)), not weakened.** The
+    write-path sweep no longer reads a record at all -- that is the whole point
+    of putting the expiry in the path -- so it is no longer the pass that can
+    find an entry unreadable, and the set-aside rule moved to the pass that does
+    read: the operator's `purge`, over the live buckets. Every outcome this test
+    was written to pin is asserted unchanged, and the write-path sweep is
+    additionally asserted **not** to delete the entry it cannot read, which is
+    the property that used to depend on quarantining happening there.
     """
     import os as _os
     import time as _time
@@ -1516,7 +1617,10 @@ def test_a_quarantined_deny_entry_still_refuses_the_receipt(
     old = _time.time() - 3600
     _os.utime(entry, (old, old))
 
-    deny.claim_once(other, expires)  # sweeps, and quarantines the unreadable one
+    deny.claim_once(other, expires)  # the write-path sweep: reads nothing
+    assert entry.exists(), "the write-path sweep removed an entry it never read"
+
+    deny.purge()  # the pass that reads, and therefore the pass that sets aside
 
     assert not entry.exists(), "an unreadable entry outside the grace is set aside"
     assert entry.with_name(entry.name + QUARANTINE_SUFFIX).exists(), (
@@ -1662,3 +1766,748 @@ def test_an_unevaluated_login_raises_a_policy_error(ain):
     assert not hasattr(login_mod, "_UNEVALUATED"), (
         "the module still resolves the outcome by name with a silent default"
     )
+
+
+# --------------------------------------------------------------------------
+# D-11 -- a quarantined leftover is still reachable (S-07, with A-11)
+# --------------------------------------------------------------------------
+
+
+def test_a_quarantined_burned_nonce_is_reachable(tmp_path):
+    """S-07's class, one directory over from the deny list's.
+
+    `burn` consumes by renaming a record to `<digest>.json.<hex>.burned` and
+    unlinking that; a failed unlink -- routine on Windows with a concurrent
+    reader -- leaves the leftover behind, and `purge` exists to collect it.
+
+    But `.burned` is not in `store._NOT_A_RECORD_SUFFIXES`, so the mint-path
+    sweep examines a leftover like any other entry, and a leftover it cannot
+    date is *quarantined*: it becomes `<digest>.json.<hex>.burned.quarantine`.
+    `purge` globbed `*.burned` and the shared sweep skips `.quarantine`, so
+    from that moment **no pass in the package could ever see it again** -- a
+    file that accumulates forever on an unauthenticated path, which is the
+    same root cause A-11 found in the deny list and is folded here rather than
+    counted twice.
+
+    Watched failing before the glob moved: the entry survived `purge()`.
+    """
+    store = FileNonceStore(tmp_path / "nonces")
+    store.root.mkdir(parents=True, exist_ok=True)
+
+    live = store.root / f"{'a' * 64}.json.deadbeef.burned"
+    live.write_text("{}", encoding="utf-8")
+    set_aside = store.root / f"{'b' * 64}.json.deadbeef.burned{QUARANTINE_SUFFIX}"
+    set_aside.write_text("{}", encoding="utf-8")
+
+    # Both are well outside the leftover grace, so neither is a burn in flight.
+    old = time.time() - login_mod.LEFTOVER_GRACE_SECONDS * 10
+    for path in (live, set_aside):
+        os.utime(path, (old, old))
+
+    gone = store.purge()
+
+    assert not live.exists(), "purge left an ordinary leftover behind"
+    assert not set_aside.exists(), (
+        "a leftover the sweep set aside is invisible to every pass in the"
+        " package: purge globs *.burned and the shared sweep skips .quarantine"
+    )
+    assert gone >= 2
+
+
+# --------------------------------------------------------------------------
+# D-12 -- the login half of section 9.13's pin rule (with B-8)
+# --------------------------------------------------------------------------
+
+
+def test_a_login_for_a_withdrawn_ain_is_refused(card, device_key, store, verify):
+    """Charter v1.6 §9.13: a verifier holding a valid withdrawal notice for
+    `(issuer, ain)` **MUST NOT complete a login for that pair thereafter**.
+
+    A per-AIN chain has one writer, one signer and one host, so an erasure is
+    trivially possible and v1 simply never said it was permitted -- with the
+    consequence that a lawful erasure and a truncation attack are the same
+    event on the wire. §9.13's notice is what tells the two apart, and a
+    verifier that keeps authenticating the erased subject has read the notice
+    and done nothing with it.
+
+    The refusal is **distinguishable**: not `INVALID` -- the card is exactly
+    what it claims and every signature on it verifies -- and not a signature
+    failure. It is `UNHONORED`, which is this package's outcome for *a store
+    was consulted and said no*, and `raise_for_status` names §9.13 rather than
+    the trust store. §9.13's own note applies: refusing grants an issuer no
+    denial power it lacks, because an issuer that will not serve a chain
+    already fails the generation-freshness check.
+
+    Watched failing before `withdrawn` existed: `verify_response` took no such
+    argument, so the test could not be written at all.
+    """
+    subject = card["payload"]["ain"]
+    issued = challenge(audience=AUDIENCE, store=store, issued_at=NOW)
+    envelope = respond(
+        device_key, card=card, nonce=issued.nonce, audience=AUDIENCE, signed_at=NOW
+    )
+
+    seen: list[tuple[str, str]] = []
+
+    def withdrawn(issuer: str, ain: str) -> bool:
+        seen.append((issuer, ain))
+        return (issuer, ain) == (ISSUER, subject)
+
+    result = verify(envelope, withdrawn=withdrawn)
+
+    assert not result.ok
+    assert result.outcome is Outcome.UNHONORED
+    assert result.outcome is not Outcome.INVALID
+    assert result.withdrawn is True
+    assert seen == [(ISSUER, subject)]
+    assert result.wire_error == "rejected"
+    with pytest.raises(PolicyError) as refused:
+        result.raise_for_status()
+    assert "9.13" in refused.value.rule
+    assert not isinstance(refused.value, SignatureError)
+
+    # A notice for a *different* pair does not touch this one, and a verifier
+    # that holds none is unchanged.
+    issued = challenge(audience=AUDIENCE, store=store, issued_at=NOW)
+    envelope = respond(
+        device_key, card=card, nonce=issued.nonce, audience=AUDIENCE, signed_at=NOW
+    )
+    assert verify(envelope, withdrawn=lambda _issuer, _ain: False).ok
+
+
+def test_a_withdrawal_index_that_is_not_callable_is_a_deployment_error(
+    card, device_key, store, verify
+):
+    """Standing rule 1: an omitted or malformed argument weakens no check.
+
+    A `withdrawn` that is not callable would otherwise be silently ignored,
+    and the check it silently removes is a normative MUST.
+    """
+    issued = challenge(audience=AUDIENCE, store=store, issued_at=NOW)
+    envelope = respond(
+        device_key, card=card, nonce=issued.nonce, audience=AUDIENCE, signed_at=NOW
+    )
+    with pytest.raises(PolicyError):
+        verify(envelope, withdrawn={"withdrawn": True})
+
+
+def test_purge_clears_a_deny_entry_the_write_path_set_aside(tmp_path, verifier_key, ain):
+    """S-07 / D-11, the deny-list half, in the file this cluster owns.
+
+    The write-path sweep sets an unreadable entry aside under
+    `<digest>.json.quarantine` rather than deleting it, because a deny-list
+    entry is a *presented receipt* and deleting it un-spends a single-use
+    token. `.quarantine` is then excluded from every sweep in the package --
+    correctly, since quarantining a quarantine file would rename it forever --
+    and until now nothing else reached it either. The store could not heal
+    itself and the only recovery was a human with a shell, which is the exact
+    sentence R-03 used about the defect that produced the quarantine rule.
+
+    `store.purge_quarantined` is the reader, and `purge()` is where an operator
+    already asks for the accurate answer. The horizon is stated by the caller
+    and is `MAX_RECEIPT_TTL_SECONDS`: past it no receipt the entry could name
+    is still valid, so removing it un-spends nothing.
+
+    Watched failing before `purge` called it: the entry survived every purge.
+    """
+    root = tmp_path / "deny"
+    deny = FileDenyList(root)
+    token = _deny_token(verifier_key, ain)
+    assert deny.claim_once(token, _an_hour_out()) is True
+
+    set_aside = deny.quarantine_path_for(token)
+    deny.path_for(token).rename(set_aside)
+    # Past the *acceptance* horizon, not merely past the TTL: a quarantined
+    # entry is a presented receipt, and a receipt is admitted until
+    # `expires_at + SKEW_SECONDS`, so the horizon this pass may reclaim on is
+    # the retention horizon and not the shorter one (F4-01's class, applied to
+    # the one sweep that removes evidence rather than expiry).
+    old = time.time() - (MAX_RECEIPT_TTL_SECONDS + 2 * SKEW_SECONDS + 600)
+    os.utime(set_aside, (old, old))
+
+    gone = deny.purge()
+
+    assert not set_aside.exists(), (
+        "a deny entry the write-path sweep set aside is reachable by no pass in"
+        " the package; the store cannot heal itself"
+    )
+    assert gone >= 1
+
+
+# ---------------------------------------------------------------------------
+# round four: one acceptance window, and every deny-list decision derived
+# from it (T-01 / F4-01, T-05, T-04 / F4-02)
+#
+# `verify_receipt` admits a receipt until `expires_at + SKEW_SECONDS`. Every
+# test below states that boundary in those terms rather than in terms of a
+# constant the implementation happens to name, so the two cannot drift apart
+# again by one module being edited and the other not. Each was watched failing
+# against the tree that reported 1062 passed.
+# ---------------------------------------------------------------------------
+
+
+def _hour_start():
+    """The top of the current wall-clock hour, as a datetime.
+
+    The bucket layout truncates to `BUCKET_WINDOW_SECONDS` (one hour), so a
+    test about a bucket boundary has to know where the boundary is. Pinning it
+    is what stops the assertion flipping on the hour, which is the standard
+    FIX-ORDERS-3 rule 0 applies to a clock-dependent gate.
+    """
+    return parse_ts(now_ts()).replace(minute=0, second=0, microsecond=0)
+
+
+def _receipt_at(verifier_key, ain, issued_at: str, ttl_seconds: int = 900) -> str:
+    return mint_receipt(
+        verifier_key,
+        ain=ain,
+        issuer=ISSUER,
+        audience=AUDIENCE,
+        device_id=keys.SigningKey.generate().fingerprint,
+        stage="verified",
+        issued_at=issued_at,
+        ttl_seconds=ttl_seconds,
+    )
+
+
+def test_a_spent_receipt_does_not_replay_across_a_bucket_boundary(
+    tmp_path, verifier_key, ain, monkeypatch
+):
+    """T-01 / F4-01, the critical. A single-use receipt is presentable twice.
+
+    Two horizons that have to agree did not. `verify_receipt` accepts a token
+    until `expires_at + SKEW_SECONDS`; the deny list bucketed its entry by
+    `expires_at` alone, and `store.live_buckets` starts at the bucket
+    containing `now` and never looks back. So the moment the wall clock crosses
+    into the next bucket window the store cannot find the entry it wrote, and
+    the write-path sweep -- which one ordinary later presentation runs --
+    deletes it outright.
+
+    Measured against the unrepaired tree, end to end through `verify_receipt`
+    with `single_use=True`: presentation 1 at :59:10 ok, one unrelated login at
+    :00:01, presentation 2 of the **same** token at :00:01 also ok.
+    """
+    base = _hour_start()
+
+    def at(seconds: int) -> str:
+        return format_ts(base + timedelta(seconds=seconds))
+
+    token = _receipt_at(verifier_key, ain, at(3599 - 900))  # expires at :59:59
+    deny = FileDenyList(tmp_path / "deny")
+    options = dict(
+        withdrawn=no_withdrawal_notices,
+        key=verifier_key.public_key,
+        expected_audience=AUDIENCE,
+        accepted_issuers=(ISSUER,),
+        deny_list=deny,
+        single_use=True,
+    )
+
+    monkeypatch.setattr(receipts_mod, "now_ts", lambda: at(3550))
+    assert verify_receipt(token, now=at(3550), **options).ok
+
+    # The clock crosses the hour. The receipt is two seconds past its own
+    # expiry, which `verify_receipt` accepts because the tolerance is 300 s --
+    # so this is a live presentation of an already-spent token.
+    monkeypatch.setattr(receipts_mod, "now_ts", lambda: at(3601))
+    verify_receipt(_receipt_at(verifier_key, ain, at(3601)), now=at(3601), **options)
+    with pytest.raises(PolicyError) as replayed:
+        verify_receipt(token, now=at(3601), **options)
+    assert "already been presented" in str(replayed.value)
+
+
+def test_an_explicit_revocation_does_not_lapse_at_a_bucket_boundary(
+    tmp_path, verifier_key, ain, monkeypatch
+):
+    """T-01's second form, which needs no sweep, no other traffic and no race.
+
+    An operator revokes a still-valid receipt with `deny`. The entry refuses
+    correctly until the hour turns, and then `is_denied` simply cannot see the
+    bucket any more -- so the revocation lapses while the token is still inside
+    the window every reader admits it in.
+    """
+    base = _hour_start()
+
+    def at(seconds: int) -> str:
+        return format_ts(base + timedelta(seconds=seconds))
+
+    token = _receipt_at(verifier_key, ain, at(3599 - 900))
+    deny = FileDenyList(tmp_path / "deny")
+    options = dict(
+        withdrawn=no_withdrawal_notices,
+        key=verifier_key.public_key,
+        expected_audience=AUDIENCE,
+        accepted_issuers=(ISSUER,),
+        deny_list=deny,
+    )
+
+    monkeypatch.setattr(receipts_mod, "now_ts", lambda: at(3550))
+    assert verify_receipt(token, now=at(3550), **options).ok
+    deny.deny(token, at(3599))
+    with pytest.raises(PolicyError):
+        verify_receipt(token, now=at(3555), **options)
+
+    monkeypatch.setattr(receipts_mod, "now_ts", lambda: at(3601))
+    with pytest.raises(PolicyError) as refused:
+        verify_receipt(token, now=at(3601), **options)
+    assert "deny-list" in str(refused.value)
+
+
+def test_a_memory_deny_list_keeps_a_spent_entry_for_the_whole_window(
+    token, verifier_key
+):
+    """F4-01 sites 4 and 5. `MemoryDenyList` is what the suite and a
+    single-node deployment use, and both its `is_denied` and its `purge` took
+    the strict `expires_at` boundary while the only reader took a 300-second
+    one.
+
+    Measured against the unrepaired tree: `purge` at `expires_at + 10` removed
+    the claimed entry and the receipt was accepted again at `expires_at + 299`.
+    """
+    deny = MemoryDenyList()
+    expires = parse_ts(decode_receipt(token).claims["expires_at"])
+    options = dict(
+        withdrawn=no_withdrawal_notices,
+        key=verifier_key.public_key,
+        expected_audience=AUDIENCE,
+        accepted_issuers=(ISSUER,),
+        deny_list=deny,
+        single_use=True,
+    )
+    assert verify_receipt(token, now=NOW, **options).ok
+
+    inside = format_ts(expires + timedelta(seconds=SKEW_SECONDS - 1))
+    assert deny.purge(inside) == 0, (
+        "a purge inside the acceptance window un-spent a single-use receipt"
+    )
+    with pytest.raises(PolicyError):
+        verify_receipt(token, now=inside, **options)
+
+    # Past the acceptance boundary the entry has no reader left and goes.
+    beyond = format_ts(expires + timedelta(seconds=SKEW_SECONDS + 1))
+    assert deny.purge(beyond) == 1
+
+
+def test_a_deny_entry_survives_an_operator_purge_inside_the_window(tmp_path, token):
+    """F4-01 site 2. `store.purge_live_buckets` decides on the record's own
+    `expires_at` with no tolerance, so an operator's `purge` -- the pass that
+    reads each record -- drops an entry whose token is still admitted. It needs
+    no bucket boundary at all.
+    """
+    deny = FileDenyList(tmp_path / "deny")
+    claims = decode_receipt(token).claims
+    expires = parse_ts(claims["expires_at"])
+    assert deny.claim_once(token, claims["expires_at"]) is True
+
+    inside = format_ts(expires + timedelta(seconds=SKEW_SECONDS - 1))
+    assert deny.purge(inside) == 0, "an operator purge un-spent a live receipt"
+    assert deny.is_denied(token, inside) is True
+    assert deny.claim_once(token, claims["expires_at"]) is False
+
+    beyond = format_ts(expires + timedelta(seconds=SKEW_SECONDS + 1))
+    assert deny.is_denied(token, beyond) is False
+
+
+def test_the_deny_list_retention_window_is_the_acceptance_window(
+    tmp_path, verifier_key, ain, monkeypatch
+):
+    """The rule, stated once as a property rather than at each of five sites.
+
+    The last instant `verify_receipt` admits a receipt and the last instant the
+    deny list is obliged to remember it are the same instant. The defect was
+    two correct-looking boundaries, written down in two modules, 300 seconds
+    apart; this fails if either side moves without the other.
+
+    Pinned to the hour so the whole 300 s window is crossed at a bucket
+    boundary, which is where the two boundaries actually disagreed. Against the
+    unrepaired tree the last-accepted presentation was admitted a second time.
+    """
+    base = _hour_start()
+
+    def at(seconds: int) -> str:
+        return format_ts(base + timedelta(seconds=seconds))
+
+    token = _receipt_at(verifier_key, ain, at(3599 - 900))  # expires at :59:59
+    deny = FileDenyList(tmp_path / "deny")
+    options = dict(
+        withdrawn=no_withdrawal_notices,
+        key=verifier_key.public_key,
+        expected_audience=AUDIENCE,
+        accepted_issuers=(ISSUER,),
+        deny_list=deny,
+        single_use=True,
+    )
+    monkeypatch.setattr(receipts_mod, "now_ts", lambda: at(3000))
+    assert verify_receipt(token, now=at(3000), **options).ok
+
+    # 3599 + 300 is the last instant any reader admits this receipt, and it is
+    # one bucket window on from where the entry was written. The store's own
+    # obligation is asserted directly, because the exclusive create masks the
+    # question whenever the file happens to survive: `is_denied` is the reader
+    # that has to answer it from the record.
+    monkeypatch.setattr(receipts_mod, "now_ts", lambda: at(3899))
+    assert deny.is_denied(token, at(3899)) is True, (
+        "the deny list forgot a presentation while its only reader still"
+        " accepts the token"
+    )
+
+    monkeypatch.setattr(receipts_mod, "now_ts", lambda: at(3900))
+    assert deny.is_denied(token, at(3900)) is False
+    with pytest.raises(ExpiryError):
+        verify_receipt(token, now=at(3900), **options)
+
+
+def test_an_acceptance_tolerance_wider_than_the_store_keeps_is_refused(
+    token, verifier_key
+):
+    """The same rule from the caller's side. A `skew_seconds` wider than the
+    deny list retains would reopen the gap by configuration -- the acceptance
+    window would again outlive the record of the presentation, silently.
+    """
+    with pytest.raises(PolicyError) as refused:
+        verify_receipt(
+            token,
+            key=verifier_key.public_key,
+            expected_audience=AUDIENCE,
+            accepted_issuers=(ISSUER,),
+            withdrawn=no_withdrawal_notices,
+            now=NOW,
+            skew_seconds=SKEW_SECONDS + 1,
+            deny_list=login_mod.no_replay_protection,
+        )
+    assert "tolerance" in str(refused.value)
+
+
+def test_a_deny_entry_is_never_written_where_no_reader_looks(
+    tmp_path, token, verifier_key, ain, monkeypatch
+):
+    """T-05. The same disagreement at the far edge.
+
+    An entry whose bucket is past the last bucket a reader consults satisfies
+    none of the three passes: `is_denied` reports not-denied -- the revocation
+    is a silent no-op -- and neither the write-path sweep nor `purge()` can
+    ever reclaim its directory.
+
+    Two halves. An expiry a conforming receipt can actually reach (issued at
+    the maximum forward skew with a full TTL) MUST be readable; one beyond that
+    MUST be refused rather than written where nothing looks.
+    """
+    base = _hour_start()
+    # :56:40, so that `now + 24 h` and `now + 300 s + 24 h` fall in different
+    # bucket windows. Nothing here is out of range for a conforming receipt.
+    pinned = format_ts(base + timedelta(seconds=3400))
+    monkeypatch.setattr(receipts_mod, "now_ts", lambda: pinned)
+
+    deny = FileDenyList(tmp_path / "deny")
+    reachable = format_ts(
+        base + timedelta(seconds=3400 + SKEW_SECONDS + MAX_RECEIPT_TTL_SECONDS)
+    )
+    deny.deny(token, reachable)
+    assert deny.is_denied(token, pinned) is True, (
+        "an entry this store just wrote is invisible to its own reader, so the"
+        " token it names is not denied at all"
+    )
+
+    beyond = format_ts(
+        base + timedelta(seconds=3401 + SKEW_SECONDS + MAX_RECEIPT_TTL_SECONDS)
+    )
+    other = _receipt_at(verifier_key, ain, pinned)
+    with pytest.raises(ExpiryError):
+        deny.deny(other, beyond)
+    with pytest.raises(ExpiryError):
+        deny.claim_once(other, beyond)
+
+
+def test_a_login_verifier_must_state_whether_it_holds_notices(
+    card, device_key, store, key_set, trust_store, fresh
+):
+    """T-04 / F4-02. Charter section 9.13's login MUST was behind an argument
+    that defaulted to off, so a deployment that records withdrawal notices and
+    forgets one keyword completes logins for an erased subject with no error.
+
+    This is the shape the package has closed three times -- `freshness`,
+    `accepted_issuers`, `trust_store` -- and the remedy is the one written out
+    in full a hundred lines away: keep the `None` default so the omission is
+    reported as the deployment error it is, and make `None` raise, with an
+    explicit "this verifier holds none" the caller passes instead.
+    """
+    subject = card["payload"]["ain"]
+    options = dict(
+        audience=AUDIENCE,
+        nonce_store=store,
+        issuer_keys=key_set,
+        trust_store=trust_store,
+        freshness=fresh,
+        now=NOW,
+    )
+
+    def envelope() -> dict:
+        issued = challenge(audience=AUDIENCE, store=store, issued_at=NOW)
+        return respond(
+            device_key, card=card, nonce=issued.nonce, audience=AUDIENCE, signed_at=NOW
+        )
+
+    with pytest.raises(PolicyError) as refused:
+        verify_response(envelope(), **options)
+    assert "9.13" in refused.value.rule
+    assert "no_withdrawal_notices" in str(refused.value)
+    assert "is_withdrawn" in str(refused.value)
+
+    # The two configured answers both work, and stay distinguishable.
+    assert verify_response(
+        envelope(), withdrawn=login_mod.no_withdrawal_notices, **options
+    ).ok
+    refused_login = verify_response(
+        envelope(),
+        withdrawn=lambda issuer, ain: (issuer, ain) == (ISSUER, subject),
+        **options,
+    )
+    assert refused_login.outcome is Outcome.UNHONORED
+    assert refused_login.withdrawn is True
+
+
+# ---------------------------------------------------------------------------
+# the sweep for the class: a check that disappears rather than fails when its
+# input is missing. Three more sites in this cluster's own two files.
+# ---------------------------------------------------------------------------
+
+
+def test_a_login_skew_tolerance_with_no_ceiling_is_refused(card, device_key, store, verify):
+    """`skew_seconds` decides step 1's challenge expiry, step 3's signing
+    instant and every timestamp comparison the card procedure makes at step 7.
+    With no ceiling on the keyword a caller removes all of them at once and
+    nothing says so -- T-07's shape (`stale_after` got a public knob and no
+    floor) on the login path.
+    """
+    issued = challenge(audience=AUDIENCE, store=store, issued_at=NOW)
+    envelope = respond(
+        device_key, card=card, nonce=issued.nonce, audience=AUDIENCE, signed_at=NOW
+    )
+    with pytest.raises(PolicyError) as refused:
+        verify(envelope, skew_seconds=10**9)
+    assert "tolerance" in str(refused.value)
+
+
+def test_a_card_resolving_verifier_with_no_trust_store_is_refused(
+    card, device_key, store, key_set, fresh
+):
+    """The single-issuer rule for a response that carries no card is counted
+    over the trust store, so with no trust store there was nothing to count and
+    the rule silently did not run at all. An omitted input MUST make the check
+    fail, not vanish.
+    """
+    issued = challenge(audience=AUDIENCE, store=store, issued_at=NOW)
+    envelope = respond(
+        device_key,
+        card=card,
+        nonce=issued.nonce,
+        audience=AUDIENCE,
+        signed_at=NOW,
+        include_card=False,
+    )
+    result = verify_response(
+        envelope,
+        audience=AUDIENCE,
+        nonce_store=store,
+        issuer_keys=key_set,
+        trust_store=None,
+        freshness=fresh,
+        withdrawn=login_mod.no_withdrawal_notices,
+        card_resolver=lambda _issuer, _ain: card,
+        now=NOW,
+    )
+    assert not result.ok
+    assert result.failure.step == 4
+    assert "trust store" in result.failure.detail
+
+
+def test_a_device_entry_with_no_revoked_at_member_is_refused(
+    card, device_key, store, verify
+):
+    """F4-06's shape, one module over: the revocation check read
+    `entry.get("revoked_at")`, so an entry carrying **no such member** was
+    falsy and passed the check that member exists to decide. An ownership or
+    status proof MUST NOT be satisfied by the absence of the thing it proves.
+    """
+    stripped = json.loads(json.dumps(card))
+    del stripped["payload"]["devices"][0]["revoked_at"]
+    issued = challenge(audience=AUDIENCE, store=store, issued_at=NOW)
+    envelope = respond(
+        device_key, card=card, nonce=issued.nonce, audience=AUDIENCE, signed_at=NOW
+    )
+    envelope["card"] = stripped
+
+    result = verify(envelope)
+
+    assert not result.ok
+    assert result.failure.step == 5
+    assert "revoked_at" in result.failure.detail
+
+
+# ---------------------------------------------------------------------------
+# round five: one clock per operation, and a public bound that cannot be
+# widened into nothing (U-01, U-02, and the two sites the last round reported
+# and could not reach across a module boundary)
+# ---------------------------------------------------------------------------
+
+
+def test_the_deny_list_sweeps_against_the_clock_its_writer_used(
+    tmp_path, verifier_key, ain
+):
+    """U-01, the critical. `deny`, `claim_once`, `is_denied` and `purge` all
+    decide against the `now` they are handed; `_sweep` -- the pass that
+    **deletes** -- called `now_ts()` itself. So whenever a caller's instant lags
+    this host's far enough that the entry's own bucket is wholly past on the
+    host's reading, the next unrelated write drops the record unread and the
+    reader still inside the acceptance window cannot find it.
+
+    Measured against the unrepaired tree with the caller lagging the host by two
+    hours: a spent single-use token was accepted a second time, and an explicit
+    revocation lapsed after one unrelated `deny`.
+    """
+    host = now_ts()
+    caller = format_ts(parse_ts(host) - timedelta(seconds=7200))
+    deny = FileDenyList(tmp_path / "deny")
+    options = dict(
+        withdrawn=no_withdrawal_notices,
+        key=verifier_key.public_key,
+        expected_audience=AUDIENCE,
+        accepted_issuers=(ISSUER,),
+        deny_list=deny,
+        single_use=True,
+    )
+
+    spent = _receipt_at(verifier_key, ain, caller)
+    assert verify_receipt(spent, now=caller, **options).ok
+
+    # One ordinary later presentation of a *different* token. This is the only
+    # other traffic the defect needs: it drives the write-path sweep.
+    other = _receipt_at(verifier_key, ain, format_ts(parse_ts(caller) + timedelta(seconds=1)))
+    assert verify_receipt(other, now=caller, **options).ok
+
+    with pytest.raises(PolicyError) as replayed:
+        verify_receipt(spent, now=caller, **options)
+    assert "already been presented" in str(replayed.value)
+
+    # The explicit-revocation form, which needs no receipt reader at all.
+    revoked = _receipt_at(verifier_key, ain, caller, ttl_seconds=600)
+    claims = decode_receipt(revoked).claims
+    deny.deny(revoked, claims["expires_at"], now=caller)
+    assert deny.is_denied(revoked, caller) is True
+    unrelated = _receipt_at(verifier_key, ain, caller, ttl_seconds=601)
+    deny.deny(unrelated, decode_receipt(unrelated).claims["expires_at"], now=caller)
+    assert deny.is_denied(revoked, caller) is True, (
+        "one unrelated write swept a live revocation away on a clock its writer"
+        " never used"
+    )
+
+
+def test_the_deny_lists_reporting_helpers_answer_on_the_callers_clock(
+    tmp_path, verifier_key, ain
+):
+    """U-01's tail. `path_for` and `quarantine_path_for` fell back to
+    `live_buckets(now_ts(), 0)[0]`, so an operator asking where a record is got
+    an answer computed on a clock the writer never used. They decide nothing,
+    which is why this is the tail and not the head, but they are the same root
+    and move in the same edit.
+    """
+    host = now_ts()
+    caller = format_ts(parse_ts(host) - timedelta(seconds=7200))
+    deny = FileDenyList(tmp_path / "deny")
+    token = _receipt_at(verifier_key, ain, caller)
+
+    reported = deny.path_for(token, now=caller)
+    assert reported.parent.name == store_mod.live_buckets(caller, 0)[0]
+    quarantined = deny.quarantine_path_for(token, now=caller)
+    assert quarantined.parent.name == store_mod.live_buckets(caller, 0)[0]
+
+
+def test_a_verifier_cannot_widen_a_staleness_check_into_nothing(
+    card, device_key, store, verify
+):
+    """U-02, the critical. `verify_response`'s `skew_seconds` got a ceiling last
+    round with the reasoning written out; `freshness_max_age_seconds`, declared
+    on the **next line**, did not. Widened it removes generation-awareness --
+    the check the same function's docstring calls REQUIRED, because a verifier
+    with no recent chain observation cannot tell a live card from one superseded
+    by a rebind.
+
+    Measured against the unrepaired tree: a ten-year-old freshness observation
+    was `INVALID` at the default and `VALID` at `freshness_max_age_seconds=10**9`.
+    """
+    issued = challenge(audience=AUDIENCE, store=store, issued_at=NOW)
+    envelope = respond(
+        device_key, card=card, nonce=issued.nonce, audience=AUDIENCE, signed_at=NOW
+    )
+    with pytest.raises(PolicyError) as refused:
+        verify(envelope, freshness_max_age_seconds=10**9)
+    assert "freshness_max_age_seconds" in str(refused.value)
+    assert str(login_mod.FRESHNESS_MAX_AGE_SECONDS) in str(refused.value)
+
+    # The ceiling itself is a configured answer and still verifies.
+    issued = challenge(audience=AUDIENCE, store=store, issued_at=NOW)
+    envelope = respond(
+        device_key, card=card, nonce=issued.nonce, audience=AUDIENCE, signed_at=NOW
+    )
+    assert verify(
+        envelope, freshness_max_age_seconds=login_mod.FRESHNESS_MAX_AGE_SECONDS
+    ).ok
+
+
+def test_a_login_size_cap_cannot_be_widened_past_the_conformance_cap(
+    card, device_key, store, verify
+):
+    """The same sweep, on the two byte caps `verify_response` forwards. A card
+    over `MAX_CARD_BYTES` is non-conforming, so a keyword that raises the cap
+    buys a verifier nothing but the parse cost F-11 bounded.
+    """
+    issued = challenge(audience=AUDIENCE, store=store, issued_at=NOW)
+    envelope = respond(
+        device_key, card=card, nonce=issued.nonce, audience=AUDIENCE, signed_at=NOW
+    )
+    with pytest.raises(PolicyError):
+        verify(envelope, max_bytes=10**9)
+    with pytest.raises(PolicyError):
+        verify(envelope, max_envelope_bytes=10**9)
+
+
+def test_a_receipt_consumer_states_that_it_keeps_no_replay_record(
+    token, verifier_key, tmp_path
+):
+    """U-02's neighbour, and the site the last round reported and could not
+    change. `verify_receipt(deny_list=None, single_use=False)` ran **no replay
+    check at all** and nothing said so: the most permissive handling arrived by
+    omitting a keyword, which is exactly the shape `withdrawn` and
+    `accepted_issuers` are refused in on the same two functions.
+    """
+    options = dict(
+        withdrawn=no_withdrawal_notices,
+        key=verifier_key.public_key,
+        expected_audience=AUDIENCE,
+        accepted_issuers=(ISSUER,),
+        now=NOW,
+    )
+    with pytest.raises(PolicyError) as refused:
+        verify_receipt(token, **options)
+    assert "no_replay_protection" in str(refused.value)
+
+    # The explicit statement is a configured answer and stays distinguishable
+    # from having configured nothing.
+    assert verify_receipt(
+        token, deny_list=login_mod.no_replay_protection, **options
+    ).ok
+    assert verify_receipt(
+        token, deny_list=login_mod.no_replay_protection, **options
+    ).ok
+
+    # And it cannot be combined with the flag that needs a store.
+    with pytest.raises(PolicyError):
+        verify_receipt(
+            token,
+            deny_list=login_mod.no_replay_protection,
+            single_use=True,
+            **options,
+        )
+    assert verify_receipt(
+        token, deny_list=FileDenyList(tmp_path / "deny"), single_use=True, **options
+    ).ok
