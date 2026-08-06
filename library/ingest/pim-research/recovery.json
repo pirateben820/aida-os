@@ -1,0 +1,502 @@
+{
+  "topic": "pim-recovery",
+  "source_file": "C:/Users/pirat/Desktop/paper/research/06-recovery-mnemonics-social.md",
+  "pages": [
+    {
+      "space": "agents/claude",
+      "slug": "references/recovery-mnemonics-and-social-recovery-notes",
+      "type": "Reference",
+      "title": "Recovery, mnemonics and social recovery - source notes",
+      "description": "The source material behind the PIM recovery design: BIP-39 and SLIP-10 parameters, SLIP-39/Shamir structure, production delay-and-veto numbers, and the key-rebind analogues.",
+      "body": "Source notes captured 2026-08-05 for the recovery section of the AIDA identity / PIM paper.\nEverything below is a condensed record of what the cited sources actually say, kept so that\nre-verifying the Answer pages built on it means re-reading this page and diffing against the\nsources, not re-crawling the web.\n\nAnswers built on these notes: [how a BIP-39 phrase becomes a seed](/agents/claude/answers/how-bip39-turns-entropy-into-a-seed),\n[24 words vs 12](/agents/claude/answers/why-the-recovery-phrase-is-24-words-not-12),\n[deriving the Ed25519 root key](/agents/claude/answers/deriving-an-ed25519-root-key-from-a-bip39-seed),\n[why guardians sign instead of holding Shamir shares](/agents/claude/answers/why-guardians-sign-instead-of-holding-shamir-shares),\n[what a guardian signs](/agents/claude/answers/what-a-guardian-signs-to-approve-a-recovery),\n[why the delay is 72 hours](/agents/claude/answers/why-the-recovery-delay-is-72-hours),\n[who can cancel a recovery](/agents/claude/answers/who-can-cancel-an-in-flight-recovery),\n[why a channel claim can never rebind](/agents/claude/answers/why-a-channel-claim-can-never-rebind-an-ain),\n[how a verifier detects a rebind](/agents/claude/answers/how-a-verifier-detects-a-rebound-identity).\n\n## 1. BIP-39 parameters\n\nEntropy `ENT` may be 128, 160, 192, 224 or 256 bits. The checksum length is `CS = ENT / 32`\nbits, taken as the leading `CS` bits of `SHA-256(entropy)`, appended to the entropy. The\nresult `ENT + CS` is always a multiple of 11 and is cut into 11-bit groups, each an index\n0-2047 into a wordlist of exactly 2048 words.\n\n| ENT | CS | ENT+CS | Words |\n|---|---|---|---|\n| 128 | 4 | 132 | 12 |\n| 160 | 5 | 165 | 15 |\n| 192 | 6 | 198 | 18 |\n| 224 | 7 | 231 | 21 |\n| 256 | 8 | 264 | 24 |\n\nWordlist requirements per spec: 2048 words, sorted, unambiguous within the first four\nletters, similar-looking and similar-sounding words avoided, UTF-8 NFKD normalised.\n\nMnemonic to seed, per spec section \"From mnemonic to seed\":\n\n```\nseed = PBKDF2-HMAC-SHA512(\n         password = mnemonic sentence, UTF-8 NFKD,\n         salt     = \"mnemonic\" + passphrase, UTF-8 NFKD,\n         c        = 2048,\n         dkLen    = 64 bytes)\n```\n\nThe seed is curve-agnostic - BIP-39 stops here. The ecosystem default consumer is BIP-32/44\nover secp256k1, which is not our curve.\n\n## 2. SLIP-10 (ed25519) and the alternative\n\nSLIP-10 generalises BIP-32-style derivation to NIST P-256, ed25519 and curve25519. For\ned25519 it states three restrictions in plain terms: private keys are no longer scalars\nmultiplying the group generator (the hash of the private key is the multiplier); the scheme\nuses the produced hashes directly as private keys; public-key derivation is not supported, so\nonly hardened derivation from a private parent to a private child exists. These are deliberate,\nnot an omission - the BIP-32 \"derive child public keys without the private key\" trick is not\nsafely constructible on ed25519 the way it is on secp256k1.\n\nThe alternative is ed25519-bip32 (Khovratovich/Law, used by Cardano's Byron/Icarus wallets),\nwhich does support non-hardened public derivation, at the cost of 32-byte extended private\nkeys and chain-code handling tuned to preserve that property. More moving parts, less widely\nimplemented outside Cardano.\n\nSLIP-10 ed25519 has reference implementations (Trezor's `python-slip10`) and is in production\nuse by Solana, Stellar and Cardano legacy paths.\n\n## 3. SLIP-39 structure and Shamir's construction\n\nSLIP-39 is two-level, not flat: the *encrypted* master secret (EMS, see below) is split `GT`-of-`G` into group shares\n(`1 <= GT <= G <= 16`), and each group share is independently split `Ti`-of-`Ni` into member\nshares. Flat `T`-of-`N` is the degenerate `G = 1` case.\n\nSharing is per-byte over GF(256) with Rijndael's irreducible polynomial `x^8 + x^4 + x^3 + x + 1`\n- the AES field. Each byte of the shared secret gets its own degree-`(T-1)` polynomial `f`, and\nthe share with index `x` carries `f(x)`. SLIP-39 fixes two of the points rather than leaving\nthem all free: `f(255)` encodes the shared secret and `f(254)` encodes a digest of it, so\ncombining shares both reconstructs the secret and verifies that it was reconstructed correctly.\nRecovery is Lagrange interpolation in GF(256) over any `T` shares.\n\nEncoding is a 10-bit-word mnemonic against a 1024-word list (distinct from BIP-39's 2048-word\nlist). The data part of a share carries, in order: a **15-bit** random identifier shared by all\nshares of one secret, a **1-bit** extendable backup flag `ext`, a **4-bit** iteration exponent\n`e`, then five **4-bit** fields - group index, group threshold, group count, member index and\nmember threshold - then the padded share value (130 bits at 128-bit security, 260 bits at\n256-bit), then a **30-bit RS1024 Reed-Solomon checksum**. The checksum's customisation string is\n`\"shamir\"` when `ext = 0` and `\"shamir_extendable\"` when `ext = 1`.\n\nThe identifier doubles as the KDF salt only in the non-extendable case: with `ext = 0` the salt\nprefix is `\"shamir\" || id`, and with `ext = 1` it is empty.\n\nRS1024 **guarantees** detection of any error affecting at most three words. The \"less than 1 in\n10^9\" figure is the residual chance of failing to detect errors affecting *more* than three\nwords - it is not a false-negative rate on the three-word case, which has none.\n\nThe master secret is encrypted in a 4-round Feistel network whose round function is\n`PBKDF2(PRF = HMAC-SHA256, Password = i || passphrase, Salt = salt_prefix || R,\niterations = 2500 << e, dkLen = n/2 bytes)`. At the default exponent `e = 0` that is **2500\niterations per round and 10000 in total**; the iteration exponent field's own definition gives\nthe total as `10000 * 2^e`.\n\nShamir 1979 is the underlying construction: split a secret `D` into `n` pieces so any `k`\nreconstruct it by interpolating the unique degree-`(k-1)` polynomial through `k` points, while\nany `k-1` pieces reveal nothing at all - information-theoretic, not computational, secrecy.\nThat property is real and is what makes SSS attractive in the abstract.\n\n## 4. Delay-and-veto in production\n\n**Vitalik Buterin, 2021.** A single everyday signing key, plus a guardian set a majority of\nwhich can change that signing key. Crucially the delay applies to *guardian-set changes* as\nwell as to recovery, which closes the obvious bypass: take over the account, quietly swap in\nattacker-controlled guardians, then recover \"legitimately\". Guardians may be the holder's own\nother devices or paper mnemonics, friends and family, or institutions that sign after\nconfirming a phone number or email; they need not know each other or be publicly known. The\npost is blunt that plain mnemonic backups do nothing against theft. It also proposes a vault:\nassets move in freely but move out only after a one-week delay, during which the signing key\nor the guardians can cancel - veto by the still-working credential. Its collusion defence is\nexplicitly social, not cryptographic: a diverse guardian set from different circles, ideally\nincluding one institutional guardian, so that a majority cannot quietly find each other.\n\n**Argent.** Majority-of-guardians threshold, a 48-hour security delay before the new owner key\ntakes effect, owner-cancel during the window, and no address change or fund movement as part\nof recovery - only the signing key changes. *Provenance caveat: these Argent\nnumbers are secondhand, taken from search-indexed excerpts of Argent's support article rather\nthan from the article itself, which was not retrievable on 2026-08-05. Treat them as\ncorroboration, not as load-bearing figures, and confirm against Argent's own documentation\nbefore quoting.*\n\n**ERC-4337 guardian pattern**, per the Security Alliance wallet-security framework: users\ndesignate guardians with a threshold (five guardians, threshold three, is the stock example)\nwho sign to execute a recovery transaction. Signature/multisig approvals from the guardians'\nown keys - not secret shares.\n\n**Apple.** Account recovery may take several days or longer; the user is emailed a\nconfirmation with the date and time access is expected back. Community reports put the common\nrange at roughly 72 hours to two weeks depending on account signals, sometimes shortened by a\nverification code or payment-card confirmation. Notably, use of the account by the legitimate\nsigned-in owner cancels the recovery request automatically - activity is itself a veto.\n\n**Google.** Recovery requests are delayed from hours to days depending on risk factors, and\nthe delay is *longer* for accounts with stronger existing security (2-Step Verification set\nup). Recovery contact info is used to notify the owner so they have time to deny the request.\nSeparately, sensitive actions taken without full verification are blocked for a 7-day period\nduring which the account remains usable but sensitive information cannot be changed.\n\nThe Google inversion is the interesting one: the stronger an account's normal authentication,\nthe more suspicious it is that normal authentication is not being used, so the bypass path is\nthrottled harder rather than more easily for well-protected accounts.\n\n## 5. Rebind analogues\n\n**Keybase sigchains.** A username is defined by a hash chain rooted at an \"eldest key\". Losing\nall keys means a *reset*: a new sigchain starts under a new eldest key for the same username,\nreplacing the old chain, and any encryption keys attached to the old chain are detached.\nClients begin playback at the most recent link whose `eldest_kid` matches the Merkle tree, so\nonly the current generation is authoritative, and the reset is public and dated. This is the\nclosest real-world analogue to AIN + root key: `eldest_kid` maps to our root pubkey, a reset\nto our rebind, the Merkle-anchored sigchain to our per-AIN ledger.\n\n**Signal safety numbers.** A changed identity key is surfaced to the counterparty, not\nsilently re-trusted; where the safety number had been verified, sending a new message requires\nmanual re-approval. The lesson: a rebind must be loud to counterparties, not only to the\nidentity's owner.\n\n**W3C DID Core v1.0.** Draws exactly the distinction we need: ordinary key rotation is the DID\nowner publishing a new public key signed with the previous one, whereas methods for recovering\ncontrol when private material is lost are a separate mechanism, listed as including social\nrecovery, multi-signature, Shamir sharing or pre-rotated keys. Formal confirmation that\nrotation and loss-recovery are different mechanisms because the old key's signature is exactly\nwhat is unavailable - and that social recovery and Shamir sharing are alternatives at that\nfork, not a package.\n\n## Shelf life\n\nAn explicit recheck date of 2027-08-05 is set on this page rather than a shelf-life class.\nSections 1-3 and 5's DID material are finalised standards and a 1979 paper - they will not\nmove. Sections 4 and 5 quote living vendor support pages (Argent, Apple, Google, Signal,\nKeybase), which do move, and those are the parts a re-verification should diff first.\n\n## Not settled by these notes\n\n- The SLIP-10 derivation path constant for AIDA identity is **not assigned**. `m/8301'/0'` has been floated as a shape, explicitly marked as\n  needing a real value picked once and then frozen.\n- The 24-word normative minimum, the precise veto-actor list, and the rebind event schema are\n  *recommendations*, not yet ratified in `docs/pim/recovery.md`.\n- The Argent 48-hour figure was not fetched directly (see section 4).\n\nWorked from `C:/Users/pirat/Desktop/paper/research/06-recovery-mnemonics-social.md`.",
+      "tags": [
+        "identity",
+        "crypto",
+        "recovery",
+        "pim",
+        "bip39",
+        "slip39",
+        "guardians",
+        "reference"
+      ],
+      "shelf_life": "concept",
+      "stale_after": "2027-08-05",
+      "sources": [
+        {
+          "resource": "https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki",
+          "title": "BIP-0039: Mnemonic code for generating deterministic keys",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/satoshilabs/slips/blob/master/slip-0010.md",
+          "title": "SLIP-0010: Universal private key derivation from master private key",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/satoshilabs/slips/blob/master/slip-0039.md",
+          "title": "SLIP-0039: Shamir's Secret-Sharing for Mnemonic Codes",
+          "last_modified": null
+        },
+        {
+          "resource": "https://dl.acm.org/doi/10.1145/359168.359176",
+          "title": "A. Shamir, How to Share a Secret, CACM 22(11), 612-613",
+          "last_modified": "1979-11-01"
+        },
+        {
+          "resource": "https://vitalik.eth.limo/general/2021/01/11/recovery.html",
+          "title": "Vitalik Buterin, Why we need wide adoption of social recovery wallets",
+          "last_modified": "2021-01-11"
+        },
+        {
+          "resource": "https://support.argent.xyz/hc/en-us/articles/360007338877-How-to-recover-my-wallet-with-guardians-onchain-complete-guide",
+          "title": "Argent Support: How to recover my wallet with guardians (onchain)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://frameworks.securityalliance.org/wallet-security/account-abstraction/",
+          "title": "Security Alliance: Account Abstraction wallet-security framework (ERC-4337 guardian pattern)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://support.apple.com/en-us/118574",
+          "title": "Apple Support: How to use account recovery",
+          "last_modified": null
+        },
+        {
+          "resource": "https://support.google.com/accounts/answer/9412469",
+          "title": "Google Account Help: Why your account recovery request is delayed",
+          "last_modified": null
+        },
+        {
+          "resource": "https://support.google.com/accounts/answer/7162782",
+          "title": "Google Account Help: Verify it's you when you complete a sensitive action",
+          "last_modified": null
+        },
+        {
+          "resource": "https://keybase.io/docs/sigchain",
+          "title": "Keybase Book: Sigchain",
+          "last_modified": null
+        },
+        {
+          "resource": "https://support.signal.org/hc/en-us/articles/360007060632-What-is-a-safety-number-and-why-do-I-see-that-it-changed",
+          "title": "Signal Support: What is a safety number and why do I see that it changed?",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/did-1.0/",
+          "title": "W3C, Decentralized Identifiers (DIDs) v1.0, W3C Recommendation",
+          "last_modified": "2022-07-19"
+        }
+      ],
+      "questions": [
+        "what are the source notes for the PIM recovery design?",
+        "where did the recovery research come from?",
+        "bip-39 and slip-39 raw notes"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/how-bip39-turns-entropy-into-a-seed",
+      "type": "Answer",
+      "title": "How a BIP-39 phrase encodes entropy and becomes a 64-byte seed",
+      "description": "The exact BIP-39 parameters: entropy sizes, the SHA-256 checksum rule, 11-bit word indices, and the PBKDF2 step.",
+      "body": "BIP-39 is two mechanical steps: entropy becomes words, then words become a seed.\n\n## Entropy to words\n\nAllowed entropy `ENT` is 128, 160, 192, 224 or 256 bits. Checksum length is `CS = ENT / 32`\nbits, and those bits are the **leading `CS` bits of `SHA-256(entropy)`**. The checksum is\nappended to the entropy, so the total `ENT + CS` is always a multiple of 11. The bitstream is\ncut into 11-bit groups, each group an index 0-2047 into a wordlist of exactly 2048 words\n(2^11). The ordered words are the mnemonic.\n\n| ENT (bits) | CS (bits) | ENT+CS | Word count |\n|---|---|---|---|\n| 128 | 4 | 132 | 12 |\n| 160 | 5 | 165 | 15 |\n| 192 | 6 | 198 | 18 |\n| 224 | 7 | 231 | 21 |\n| 256 | 8 | 264 | 24 |\n\nThe wordlist is required to be sorted, unambiguous within the first four letters (so a\nrecovery UI can autocomplete and a written phrase can be truncated), free of similar-looking\nand similar-sounding pairs, and UTF-8 **NFKD** normalised.\n\n## Words to seed\n\n```\nseed = PBKDF2-HMAC-SHA512(\n         password = mnemonic sentence, UTF-8 NFKD,\n         salt     = \"mnemonic\" + passphrase, UTF-8 NFKD,\n         iterations = 2048,\n         dkLen      = 64 bytes)\n```\n\nThe passphrase is optional; with none, the salt is the literal string `mnemonic`. The\niteration count is 2048 and the PRF is HMAC-SHA512, producing 512 bits.\n\nTwo things follow that catch people out:\n\n- **The checksum is not validated by the seed step.** A phrase with a wrong word still\n  produces *a* seed. Validation is a separate check of the `CS` bits, and a wallet must do it\n  deliberately.\n- **The seed is curve-agnostic.** BIP-39 stops at 64 bytes. It says nothing about Ed25519, and\n  the ecosystem default consumer of that seed is BIP-32/BIP-44 over secp256k1, which is not\n  our curve. Turning this seed into our root key is a separate scheme - see\n  [deriving an Ed25519 root key from a BIP-39 seed](/agents/claude/answers/deriving-an-ed25519-root-key-from-a-bip39-seed).\n\nFor why we mandate the 24-word tier, see\n[why the recovery phrase is 24 words and not 12](/agents/claude/answers/why-the-recovery-phrase-is-24-words-not-12).",
+      "tags": [
+        "identity",
+        "crypto",
+        "bip39",
+        "recovery",
+        "pim"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki",
+          "title": "BIP-0039: Mnemonic code for generating deterministic keys",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/recovery-mnemonics-and-social-recovery-notes",
+          "title": "Recovery, mnemonics and social recovery - source notes",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "how does BIP-39 work?",
+        "what does a seed phrase actually encode?",
+        "how do you get from a mnemonic to a seed?",
+        "how many PBKDF2 iterations does bip39 use?",
+        "what is the checksum in a bip39 phrase?",
+        "why 2048 words in the bip39 wordlist?",
+        "bip39 entropy to seed exact parameters"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-the-recovery-phrase-is-24-words-not-12",
+      "type": "Answer",
+      "title": "Why the recovery phrase should be 24 words and not 12",
+      "description": "The argument for mandating the 256-bit BIP-39 tier for the AIN root key, and why it is not a brute-force argument.",
+      "body": "Because the AIN is permanent and the phrase is its only offline backup. The extra twelve\nwords cost one inconvenience, once; the failure they guard against is unrecoverable.\n\n**Status: this is a research recommendation, not yet ratified.** `docs/pim/recovery.md`\nspecifies a BIP-39 phrase without pinning the tier. The recommendation is that the paper make\n256-bit entropy / 24 words a normative minimum for the root identity key, not a UI option, and\nthat the 12-word tier not be offered for it at all.\n\n## The reasoning, stated honestly\n\nIt is **not** a brute-force argument. 128-bit entropy (12 words) is already far beyond any\nfeasible search, and nobody is going to guess a 12-word phrase. Claiming otherwise would be\noverclaiming. The real attack surface on a phrase is theft or observation of the phrase\nitself - a photo, a cloud note, a person in the room - and word count does nothing about that\neither.\n\nThe argument is asymmetry of cost:\n\n- **The AIN has no expiry and no re-issuance.** There is no \"close the account and open a new\n  one\". The only path to a new root key for an existing AIN is full guardian recovery, which\n  is deliberately slow, social and public - see\n  [what a guardian signs](/agents/claude/answers/what-a-guardian-signs-to-approve-a-recovery).\n- **The cost of 24 words is one-time and small**: twelve more words to write down once. There\n  is no ongoing cost - no larger keys, no slower derivation, no bigger cards.\n- **The cost of being wrong is permanent** and applies to the identity's whole history: rank,\n  trust score, everything staked on the AIN.\n\nWhen one side of a trade is a one-time inconvenience and the other is permanent and\ncatastrophic, you take the inconvenience. That is also where the hardware wallet ecosystem\nlanded: 24 words is the standard \"maximum security\" tier and 12 words the convenience tier.\n\nThe exact parameters of both tiers are in\n[how a BIP-39 phrase encodes entropy](/agents/claude/answers/how-bip39-turns-entropy-into-a-seed):\n24 words is `ENT = 256`, `CS = 8`, 264 bits over 24 groups of 11.\n\n**What the phrase does not restore:** the root key, and only the root key. Not message\nhistory - there is no message backup at launch, per `crypto.md` and `recovery.md`. That\nnon-goal belongs in the spec text and in the onboarding UI, because a user who believes their\nphrase restores their chats will find out at the worst moment.",
+      "tags": [
+        "identity",
+        "crypto",
+        "bip39",
+        "recovery",
+        "pim",
+        "decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki",
+          "title": "BIP-0039: Mnemonic code for generating deterministic keys",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/recovery-mnemonics-and-social-recovery-notes",
+          "title": "Recovery, mnemonics and social recovery - source notes",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "is 12 words enough?",
+        "why 24 words and not 12?",
+        "how long should the recovery phrase be?",
+        "do we need 256-bit entropy for the seed phrase?",
+        "can users pick a shorter recovery phrase?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/deriving-an-ed25519-root-key-from-a-bip39-seed",
+      "type": "Answer",
+      "title": "Deriving the Ed25519 root key from a BIP-39 seed: SLIP-10, hardened only",
+      "description": "Why SLIP-10 ed25519 is the right derivation scheme for the root key rather than ed25519-bip32, and what is still undecided.",
+      "body": "Use **SLIP-10, ed25519 profile, hardened-only**, at a single fixed path. BIP-39 hands over a\n64-byte seed and stops; it says nothing about curves. Something has to turn that seed into an\nEd25519 keypair, and there are exactly two real options.\n\n## SLIP-10 (ed25519)\n\nSLIP-10 generalises BIP-32-style HD derivation to NIST P-256, ed25519 and curve25519. Its\ned25519 profile carries three restrictions, stated deliberately in the spec:\n\n1. Private keys are no longer multipliers for the group generator - the *hash* of the private\n   key is the multiplier.\n2. The produced hashes are used directly as private keys.\n3. **Public-key derivation is not supported.** Only hardened derivation, private parent to\n   private child.\n\nRestriction 3 is not an oversight. The BIP-32 trick of deriving child *public* keys without\nthe parent private key is not safely constructible on ed25519 the way it is on secp256k1, so\nSLIP-10 declines to pretend otherwise.\n\n## ed25519-bip32, and why not\n\nThe alternative (Khovratovich/Law, used by Cardano's Byron and Icarus wallets) *does* support\nnon-hardened public derivation on ed25519, at the price of 32-byte extended private keys and\nchain-code handling tuned to preserve that property. More structure, more to get wrong, and\nlittle implementation outside the Cardano ecosystem.\n\n## Why the restriction costs us nothing\n\nWe never need public derivation. We derive **exactly one** root key from the seed, inside the\nwallet, where the seed is present by definition. Device subkeys are not derived from the root\nat all - they are independently generated Ed25519/X25519 keypairs that the root key **signs**\n(per `crypto.md`: the root signs a device's X25519 key rather than being converted or\nsubdivided). So the one feature ed25519-bip32 buys is a feature our design has no place to\nuse.\n\nSLIP-10 is also the better-supported choice: a reference implementation from Trezor\n(`python-slip10`) and production ed25519 use in Solana, Stellar and Cardano's legacy paths.\n\n## Open: the path constant is not assigned\n\nThe derivation path must be a **fixed, hardened, frozen-for-life-of-format constant** so the\nsame phrase always reproduces the same root key. We are not a coin, so a BIP-44\n`m/44'/coin'/0'/0'` path is only an analogy; a shape like `m/8301'/0'` has been floated, with the number\nexplicitly marked as needing to be picked once and then frozen. **It has not been\npicked.** Do not ship a wallet against a placeholder - every phrase issued under a path that\nlater changes is a phrase that no longer restores its own key.\n\nRelated: [how a BIP-39 phrase becomes a seed](/agents/claude/answers/how-bip39-turns-entropy-into-a-seed),\nand [why guardians sign instead of holding Shamir shares](/agents/claude/answers/why-guardians-sign-instead-of-holding-shamir-shares)\nfor the other half of the \"do not build bespoke crypto\" line.",
+      "tags": [
+        "identity",
+        "crypto",
+        "bip39",
+        "slip10",
+        "ed25519",
+        "recovery",
+        "pim"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://github.com/satoshilabs/slips/blob/master/slip-0010.md",
+          "title": "SLIP-0010: Universal private key derivation from master private key",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki",
+          "title": "BIP-0039: Mnemonic code for generating deterministic keys",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/recovery-mnemonics-and-social-recovery-notes",
+          "title": "Recovery, mnemonics and social recovery - source notes",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "how do we get an ed25519 key out of a bip39 seed?",
+        "slip-10 or ed25519-bip32?",
+        "what derivation path do we use for the root key?",
+        "why can't you derive ed25519 public keys like bip32?",
+        "is bip39 tied to bitcoin's curve?",
+        "will my recovery phrase work in another wallet?",
+        "is my seed phrase the same as a bitcoin one?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-guardians-sign-instead-of-holding-shamir-shares",
+      "type": "Answer",
+      "title": "Why guardians sign a statement instead of holding Shamir shares",
+      "description": "The decision to use k-of-n Ed25519 signatures for social recovery rather than real secret sharing, and what that gives up.",
+      "body": "**No, we do not implement secret sharing.** Guardians approve a recovery by signing a\nstatement with keys they already have. Shamir Secret Sharing is real, correct and elegant, and\nit is the wrong tool for this particular job.\n\n## What SSS would actually force on us\n\nTo use real secret sharing among guardians, something has to *be* shared. Ed25519 private keys\nare not safely Lagrange-interpolable as raw scalars - that is precisely why SLIP-39 shares a\ngeneric \"master secret\" that is then fed through key derivation rather than sharing a curve\nscalar directly. In practice that means an **encrypted copy of the root key has to exist\nsomewhere**, with the wrapping key being what gets split. Four consequences follow:\n\n1. **A permanent escrowed ciphertext.** Something must store a blob that, combined with `k`\n   shares, fully recovers the identity. That attack surface does not exist in the phrase-only\n   or signature-based designs, and it contradicts the wallet's own invariant that servers\n   never see private keys.\n2. **A reconstruction event.** `k` shares must physically or digitally come together at one\n   point to be interpolated. Whatever runs that step transiently holds the whole secret in the\n   clear and must be trusted not to log, cache or leak it. It is the single scariest moment in\n   the scheme and it exists only because of the scheme.\n3. **No audit trail.** A share is an informationless blob. A guardian holding one cannot know\n   or later prove *what* they approved - it encodes no AIN, no new key, no timestamp. But\n   `recovery.md` already commits to a ledger event naming the guardians who approved. SSS\n   would need a second, bolted-on attestation protocol just to produce that record, at which\n   point the sharing layer is doing less work than it appears to.\n4. **Changing the guardian set means re-splitting and redistributing every share.** More\n   custom logic.\n\nAnd it means a second finite-field implementation to audit. SSS has a long history of broken\nimplementations leaking information through non-uniform coefficient choice, timing, or\nmalformed-share handling. The project's standing rule - key agreement comes from libraries\nother people already attack for a living - applies to secret-sharing maths as much as to\nratchets.\n\n## What signatures give instead\n\nEvery guardian is already a PIM identity with an AIN, a root key and device keys (guardians\nare restricted to Captain rank and above, so this is a given). \"Approve a recovery\" becomes:\nsign a canonical rebind statement with your own existing key. The node counts valid signatures\nagainst the AIN's registered guardian list. Details in\n[what a guardian signs to approve a recovery](/agents/claude/answers/what-a-guardian-signs-to-approve-a-recovery).\n\nThis wins on every axis that matters here:\n\n- **No new primitive.** Ed25519 signature verification, the one thing the system already does\n  end to end.\n- **No escrowed secret, ever.** Nothing that decrypts the identity sits anywhere.\n- **No reconstruction event.** No moment where a whole secret exists somewhere it did not\n  exist a second before. The residual threat - can an attacker get `k` guardians to sign a bad\n  statement - is exactly the threat SSS also reduces to at the guardian-compromise level. SSS\n  buys nothing there and adds reconstruction risk on top.\n- **The audit trail falls out for free.** Each signature *is* the \"guardian X approved\" record.\n- **It reuses the login verification path** (device to root to AIN), so it is materially less\n  new code.\n\n## What we give up\n\nSSS's information-theoretic guarantee that any `k-1` shares reveal nothing about the secret.\nWe do not want that property here. `recovery.md` deliberately makes the rotation a permanent\npublic ledger record so that a stolen identity leaves a trail naming everyone who helped.\nHiding who participated would work *against* a decision already made.\n\n## This is also where the industry landed\n\nArgent's guardian model and the wider ERC-4337 guardian pattern are signature/multisig\napprovals from guardians' own wallets - a quorum signs a recovery transaction - not real\nsecret sharing distributed among independent guardians.\n\n## Where SLIP-39 is still the right answer\n\nA different job, kept distinct: a single user splitting **their own** recovery phrase into\nshares **they alone hold** - three safety-deposit boxes, say - with no other party's\ncooperation wanted. That is a self-custody backup feature, optional and orthogonal, and can be\nadded later without touching the guardian protocol.",
+      "tags": [
+        "identity",
+        "crypto",
+        "recovery",
+        "pim",
+        "guardians",
+        "shamir",
+        "decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://github.com/satoshilabs/slips/blob/master/slip-0039.md",
+          "title": "SLIP-0039: Shamir's Secret-Sharing for Mnemonic Codes",
+          "last_modified": null
+        },
+        {
+          "resource": "https://dl.acm.org/doi/10.1145/359168.359176",
+          "title": "A. Shamir, How to Share a Secret, CACM 22(11), 612-613",
+          "last_modified": "1979-11-01"
+        },
+        {
+          "resource": "https://support.argent.xyz/hc/en-us/articles/360007338877-How-to-recover-my-wallet-with-guardians-onchain-complete-guide",
+          "title": "Argent Support: How to recover my wallet with guardians (onchain)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://frameworks.securityalliance.org/wallet-security/account-abstraction/",
+          "title": "Security Alliance: Account Abstraction wallet-security framework (ERC-4337 guardian pattern)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/recovery-mnemonics-and-social-recovery-notes",
+          "title": "Recovery, mnemonics and social recovery - source notes",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "do we need to write our own secret sharing?",
+        "why not shamir secret sharing for guardians?",
+        "should guardians hold shares of the key?",
+        "is slip-39 what we use for social recovery?",
+        "what's wrong with splitting the private key?",
+        "shamir vs signatures for social recovery"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-a-guardian-signs-to-approve-a-recovery",
+      "type": "Answer",
+      "title": "What a guardian actually signs to approve a recovery",
+      "description": "The canonical rebind statement, who may sign it, and how the node counts approvals.",
+      "body": "A guardian signs one canonical **rebind statement** with a key they already have:\n\n```\n(AIN, old_root_fingerprint, new_root_pubkey, nonce, timestamp)\n```\n\nsigned with the guardian's **own root or device key**, using the same Ed25519 signature\nmachinery already used for login and for signing a device subkey. No new primitive, no shares,\nno secret to reconstruct - see\n[why guardians sign instead of holding Shamir shares](/agents/claude/answers/why-guardians-sign-instead-of-holding-shamir-shares).\n\n## What the node does\n\n1. Collect signatures over the statement.\n2. Verify each against the signer's own key chain (device to root to AIN) - the same\n   verification path as login.\n3. Count only signatures from AINs on **this AIN's registered guardian list**.\n4. When `k` valid distinct signatures are in *and* the delay has elapsed with no cancellation,\n   write the `rebind` ledger event.\n\nEach accepted signature is stored in the event as `(guardian_ain, signature)`. That list is\nboth the authorisation and the audit record; nothing else has to be built to produce\n\"guardian X approved recovery of AIN Y to new key Z at time T\".\n\n## Who may be a guardian\n\nAn existing PIM identity ranked Captain or above (per `recovery.md`) - which is what makes the\nsignature approach possible at all: a guardian must already have a key to sign with.\n\n## Choosing k and n\n\nDefault 3-of-5. `k` and `n` are chosen at claim time and changed later **only by a\nroot-key-signed event while the root key is still healthy** - the same mechanism and the same\ncode path as adding or removing a device, not a second one. This matters for more than tidiness:\nit is what stops \"take over the account, quietly swap in attacker-controlled guardians, then\nrecover legitimately\", which is the bypass Vitalik's design closes by putting guardian-set\nchanges behind the delay too.\n\nThe nonce and timestamp in the statement bind a signature to one specific recovery attempt, so\nan approval collected for an earlier, cancelled attempt cannot be replayed into a later one.\n\nRelated: [why the delay is 72 hours](/agents/claude/answers/why-the-recovery-delay-is-72-hours),\n[who can cancel an in-flight recovery](/agents/claude/answers/who-can-cancel-an-in-flight-recovery).",
+      "tags": [
+        "identity",
+        "crypto",
+        "recovery",
+        "pim",
+        "guardians",
+        "ed25519"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://frameworks.securityalliance.org/wallet-security/account-abstraction/",
+          "title": "Security Alliance: Account Abstraction wallet-security framework (ERC-4337 guardian pattern)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://support.argent.xyz/hc/en-us/articles/360007338877-How-to-recover-my-wallet-with-guardians-onchain-complete-guide",
+          "title": "Argent Support: How to recover my wallet with guardians (onchain)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://vitalik.eth.limo/general/2021/01/11/recovery.html",
+          "title": "Vitalik Buterin, Why we need wide adoption of social recovery wallets",
+          "last_modified": "2021-01-11"
+        },
+        {
+          "resource": "alex://agents/claude/references/recovery-mnemonics-and-social-recovery-notes",
+          "title": "Recovery, mnemonics and social recovery - source notes",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "what does a guardian actually sign?",
+        "how does k-of-n approval work for recovery?",
+        "what is the rebind statement?",
+        "how many guardians do you need?",
+        "can you change your guardians later?",
+        "how does the node know a guardian approved?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-the-recovery-delay-is-72-hours",
+      "type": "Answer",
+      "title": "Why the recovery delay is 72 hours",
+      "description": "Where the 72-hour figure sits against production practice, and why it is flat rather than risk-scaled.",
+      "body": "72 hours between a recovery request being fully approved and the new root key taking effect.\nThe number is already decided in `docs/pim/recovery.md`; what this page settles is that it is\ndefensible and why it is flat.\n\n## The band it sits in\n\n| System | Delay before a recovery takes effect |\n|---|---|\n| Argent (guardian recovery) | 48 hours, owner can cancel during the window *(secondhand, see the note below)* |\n| Apple account recovery | several days; commonly reported around 72 hours to two weeks depending on account signals |\n| Google account recovery | hours to days, scaled by risk; 7 days for sensitive actions taken without full verification |\n| Vitalik's vault pattern | 1 week to move assets out, cancellable during the window |\n\n72 hours sits comfortably inside that band - longer than the fastest production guardian\nwallet, shorter than the slowest platform recovery.\n\n*The Argent figure is secondhand. It comes from search-indexed excerpts of Argent's support\narticle rather than from the article itself, so it is corroboration for the shape of the band\nand not a number the design rests on. Do not quote 48 hours as an Argent-sourced fact without\nconfirming it against Argent's own documentation. The Apple, Google and Buterin figures come\nfrom the pages cited above.*\n\n## Why flat, and not scaled by risk\n\nGoogle's delay gets *longer* for accounts with stronger existing security - more 2-Step\nVerification means a longer forced wait on recovery. That reads backwards at first and is\ncorrect on reflection: the stronger an account's normal authentication is, the more suspicious\nit is that normal authentication is not being used, so the bypass path should be throttled\nharder for well-protected accounts, not made easier.\n\nOur flat 72 hours is a **deliberate simplification, not an oversight**, and the paper should\nsay so rather than let a reviewer find it. The obvious future refinement is to scale the delay\nwith AIN rank or trust score: a high-rank identity losing its root key legitimately can\ntolerate a longer wait far more easily than it can tolerate an easier forgery path. Flagged as\na v2 candidate, not required for v1.\n\n## What the delay is for\n\nIt is not cryptographic. The delay exists to create a window in which the legitimate owner can\nnotice and object - which is why it is inseparable from the loud notification the moment the\nwindow opens and from the veto. See\n[who can cancel an in-flight recovery](/agents/claude/answers/who-can-cancel-an-in-flight-recovery).\n\nTwo further points worth carrying into the paper:\n\n- **The delay must also cover guardian-set changes**, not only recovery itself. Otherwise the\n  bypass is: take over the account, quietly swap in attacker-controlled guardians, wait, then\n  \"recover\" legitimately. Our design closes this by requiring a root-key-signed event to change\n  guardians, which is unavailable to an attacker who does not have the root key - see\n  [what a guardian signs](/agents/claude/answers/what-a-guardian-signs-to-approve-a-recovery).\n- **The collusion defence is social, not cryptographic.** With a majority threshold, an\n  attacker needs a majority of guardians to find each other and agree, without any of them\n  tipping off the owner. Guardian diversity across social circles - ideally including one\n  institutional guardian - is the actual control. State that plainly rather than overclaiming\n  a cryptographic guarantee.",
+      "tags": [
+        "identity",
+        "recovery",
+        "pim",
+        "guardians",
+        "delay",
+        "decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://vitalik.eth.limo/general/2021/01/11/recovery.html",
+          "title": "Vitalik Buterin, Why we need wide adoption of social recovery wallets",
+          "last_modified": "2021-01-11"
+        },
+        {
+          "resource": "https://support.apple.com/en-us/118574",
+          "title": "Apple Support: How to use account recovery",
+          "last_modified": null
+        },
+        {
+          "resource": "https://support.google.com/accounts/answer/9412469",
+          "title": "Google Account Help: Why your account recovery request is delayed",
+          "last_modified": null
+        },
+        {
+          "resource": "https://support.google.com/accounts/answer/7162782",
+          "title": "Google Account Help: Verify it's you when you complete a sensitive action",
+          "last_modified": null
+        },
+        {
+          "resource": "https://support.argent.xyz/hc/en-us/articles/360007338877-How-to-recover-my-wallet-with-guardians-onchain-complete-guide",
+          "title": "Argent Support: How to recover my wallet with guardians (onchain)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/recovery-mnemonics-and-social-recovery-notes",
+          "title": "Recovery, mnemonics and social recovery - source notes",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "why is the recovery delay 72 hours?",
+        "how long should recovery take?",
+        "is 72 hours too long to wait?",
+        "what delay do other wallets use for social recovery?",
+        "should the delay depend on the account?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/who-can-cancel-an-in-flight-recovery",
+      "type": "Answer",
+      "title": "Who can cancel an in-flight recovery",
+      "description": "The proposed precise veto-actor list for the 72-hour window, and the notification fan-out that makes it usable.",
+      "body": "**Recommended, and currently a named gap.** `recovery.md` says a still-working device can\nveto a recovery. That phrase is not precise enough to implement. The recommendation is to\nenumerate the veto actors exactly:\n\n1. **Any currently-registered device on the AIN**, signing with its existing device key.\n2. **Any single guardian** on the AIN's approved guardian list - one is enough, no threshold.\n\nEither may act at any point before `effective_at`. Either produces a `rebind_cancelled` ledger\nevent carrying `cancelled_by` (the device key or the guardian AIN) and `cancelled_at`, mirroring\nthe audit-trail principle of the rebind event itself.\n\n## Why the widest reasonable set\n\nThe load-bearing safety property in every production design surveyed is that **the\nnot-yet-lost credential can always kill an in-flight recovery**:\n\n- Vitalik's vault: during the withdrawal delay, the signing key *or* the guardians can cancel.\n- Argent: the original owner can cancel during the security delay if the recovery was\n  unauthorised.\n- Apple: use of the account by the legitimate signed-in owner **cancels the recovery request\n  automatically** - activity is itself a veto.\n- Google: recovery contact info exists so the owner is notified and has time to deny.\n\nIf that property is what protects users, it should be exercisable by everyone plausibly in a\nposition to notice, not by a narrowly defined \"original device\" that may be the one thing that\nwas lost.\n\n## The veto is worthless without the notice\n\nThe instant the window opens, notify **every currently-registered device on the AIN and every\nguardian on the approved list** - including guardians who are not part of this particular\nattempt. A guardian who was not asked to sign is exactly the person best placed to notice that\nsomething is wrong. This mirrors the notify-and-let-the-owner-intervene pattern that Apple and\nGoogle both run.\n\nA single guardian veto is deliberately asymmetric with the `k`-of-`n` needed to approve:\napproving a rebind is dangerous, stopping one is not. False cancellations cost a legitimate\nuser a repeat attempt; false approvals cost them their identity.\n\nRelated: [why the delay is 72 hours](/agents/claude/answers/why-the-recovery-delay-is-72-hours),\n[what a guardian signs](/agents/claude/answers/what-a-guardian-signs-to-approve-a-recovery).",
+      "tags": [
+        "identity",
+        "recovery",
+        "pim",
+        "guardians",
+        "veto"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://vitalik.eth.limo/general/2021/01/11/recovery.html",
+          "title": "Vitalik Buterin, Why we need wide adoption of social recovery wallets",
+          "last_modified": "2021-01-11"
+        },
+        {
+          "resource": "https://support.apple.com/en-us/118574",
+          "title": "Apple Support: How to use account recovery",
+          "last_modified": null
+        },
+        {
+          "resource": "https://support.google.com/accounts/answer/9412469",
+          "title": "Google Account Help: Why your account recovery request is delayed",
+          "last_modified": null
+        },
+        {
+          "resource": "https://support.argent.xyz/hc/en-us/articles/360007338877-How-to-recover-my-wallet-with-guardians-onchain-complete-guide",
+          "title": "Argent Support: How to recover my wallet with guardians (onchain)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/recovery-mnemonics-and-social-recovery-notes",
+          "title": "Recovery, mnemonics and social recovery - source notes",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "who can stop a recovery?",
+        "can I cancel a recovery someone started on my account?",
+        "who gets notified when a recovery starts?",
+        "can one guardian block a recovery?",
+        "what happens if someone tries to steal my identity?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-a-channel-claim-can-never-rebind-an-ain",
+      "type": "Answer",
+      "title": "Why a Discord claim can never rebind an existing AIN",
+      "description": "The security invariant separating enrollment from recovery, and how to enforce it structurally rather than by policy.",
+      "body": "A claim over an enrollment channel - a Discord DM with a single-use code - proves control of\nan **external, low-assurance account** at one moment. That is a fine bar for bootstrapping a\nbrand-new AIN, where nothing of value is yet staked. It is categorically the wrong bar for\nreplacing the root key of an AIN that already carries rank, trust score and history.\n\n## Three reasons, concretely\n\n1. **Channel accounts are the most commonly compromised credential class on the internet** -\n   SIM-swap-adjacent takeover, session-token theft, platform-side recovery abuse. Far cheaper\n   to attack than getting `k` independent guardians, each a vetted PIM identity, to co-sign a\n   statement.\n2. **It would silently create a second root of trust.** The channel-agnostic design treats a\n   channel as a pluggable bootstrapping surface, not an authority. If a channel could rebind,\n   then whoever controls that channel - *including the platform operator*, via subpoena or via\n   the platform's own account recovery - could reassign any AIN claimed through it. That\n   functionally makes the channel operator the private key holder for those identities, which\n   is the exact opposite of \"servers never see private keys\".\n3. **It collapses the delay-and-veto story.** The whole recovery path is slow and loud\n   precisely because it is dangerous. DM a code and instantly rebind reintroduces the fast,\n   quiet takeover path that guardians and the delay exist to close.\n\nThis is also the distinction W3C DID Core draws formally: ordinary rotation is the old key\nsigning the new one, and loss recovery is *necessarily a different mechanism* because that\nsignature is exactly what is missing. Enrollment is neither.\n\n## Enforce it structurally, not by policy\n\n\"A claim can never rebind\" is a security invariant, not a UX default, so it must not live only\nin the happy path of a state machine. Recommended:\n\n- **Disjoint code paths with disjoint evidence types.** The claim protocol and the rebind\n  protocol are separate handlers with separate authorisation checks at the storage layer.\n- **The claim payload has no field for superseding a root key.** You cannot express the\n  dangerous thing in the claim message at all.\n- **The claim verifier is structurally incapable of writing anything but a new AIN's first\n  root key.** Not \"refuses to\" - has no path to.\n- **Only the guardian-recovery verifier can write a `rebind` event for an existing AIN**, and\n  only on `k` valid guardian signatures plus an elapsed delay.\n- **`method` is a controlled vocabulary** on the rebind event, fixed to `guardian_recovery` for\n  this path. No enrollment code path may populate it, and it can never take a value like\n  `channel_claim`.\n\n## What the code does today\n\nThis is the rule the design commits to, not a description of the shipped system. The current\nenrolment path enforces it with a single registry file rather than structurally: deleting or\ncorrupting the node's `citizens.json` lets the same channel account claim the same AIN again\nunder a **different** root key, with no rotation event recorded anywhere. See\n[what stops an AIN being rebound to a different root key](/agents/claude/answers/what-stops-an-ain-being-rebound-to-a-new-key)\nfor the measured behaviour, and treat the structural enforcement above as work still to do.\n\nRelated: [what a guardian signs](/agents/claude/answers/what-a-guardian-signs-to-approve-a-recovery),\n[how a verifier detects a rebound identity](/agents/claude/answers/how-a-verifier-detects-a-rebound-identity).",
+      "tags": [
+        "identity",
+        "recovery",
+        "pim",
+        "security",
+        "discord",
+        "rebind"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://www.w3.org/TR/did-1.0/",
+          "title": "W3C, Decentralized Identifiers (DIDs) v1.0, W3C Recommendation",
+          "last_modified": "2022-07-19"
+        },
+        {
+          "resource": "alex://agents/claude/references/recovery-mnemonics-and-social-recovery-notes",
+          "title": "Recovery, mnemonics and social recovery - source notes",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "can someone take over my identity through discord?",
+        "why can't a discord claim reset my key?",
+        "what stops the platform operator from stealing an identity?",
+        "is enrollment the same as recovery?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/how-a-verifier-detects-a-rebound-identity",
+      "type": "Answer",
+      "title": "How a verifier detects that an identity's root key was replaced",
+      "description": "The per-AIN generation counter, the no-indefinite-pinning rule, and the friction a verifier must show after a rebind.",
+      "body": "After a recovery, the AIN points at a **new** root public key with no signature from the old\none connecting them - that is the premise of recovery, not a flaw in it. Guardian consensus\nplus the delay stand in for the missing signature. Which means a verifier cannot rely on key\ncontinuity and needs an explicit mechanism instead.\n\n## Generation counter\n\nEvery card and receipt carries not just the current root pubkey but a monotonic **`generation`**\nnumber, incremented by exactly 1 per successful rebind and by nothing else. A verifier rejects\nor flags any card whose generation does not match the ledger's latest for that AIN.\n\nThis is lifted from Keybase's `eldest_kid` pattern: a Keybase username is a sigchain rooted at\nan eldest key, and an account reset starts an entirely new sigchain under a new eldest key for\nthe same username, detaching the old encryption keys. Clients begin playback at the most recent\nlink whose eldest key matches the Merkle tree, so **only the current generation is\nauthoritative** and the reset is public and dated. `eldest_kid` maps to our root pubkey, a\nreset to our rebind, the Merkle-anchored sigchain to our per-AIN ledger.\n\n## Never pin a root key indefinitely\n\nAlways resolve the AIN to its current state rather than trusting a cached root fingerprint\nforever. This is the DID resolution model - re-resolve the document, do not pin a key for life.\nA client-side trust cache is a convenience, never an authority.\n\n## Show the change; do not swallow it\n\nA verifier that had prior trust state cached for an AIN must surface an explicit \"this identity\nwas rebound\" notice rather than silently accepting the new key. Signal is the model: a changed\nidentity key is surfaced to the counterparty, and where the safety number had been *verified*,\nsending a new message requires manual re-approval. The rebind must be loud to counterparties,\nnot only to the identity's owner - the counterparty is the one being impersonated if the rebind\nwas hostile.\n\n## The record a verifier reads\n\nThe rebind ledger event is designed to be self-explaining, so a third party can audit *why* it\nhappened with no out-of-band context:\n\n| Field | Meaning |\n|---|---|\n| `ain` | The identity |\n| `generation` | Monotonic, +1 per rebind |\n| `old_root_fingerprint` | The superseded key, referenced not re-embedded |\n| `new_root_pubkey` | What the AIN now resolves to |\n| `method` | Controlled vocabulary, fixed to `guardian_recovery` |\n| `guardians[]` | `(guardian_ain, signature)` pairs, `k` of them required and present |\n| `requested_at`, `effective_at` | `effective_at = requested_at + 72h` absent cancellation |\n\nwith a companion `rebind_cancelled` event carrying `cancelled_by` and `cancelled_at`.\n\n*This schema is a recommendation, not yet ratified in `docs/pim/recovery.md`.*\n\nRelated: [why a channel claim can never rebind an AIN](/agents/claude/answers/why-a-channel-claim-can-never-rebind-an-ain),\n[why the delay is 72 hours](/agents/claude/answers/why-the-recovery-delay-is-72-hours).",
+      "tags": [
+        "identity",
+        "recovery",
+        "pim",
+        "rebind",
+        "ledger",
+        "verification"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://keybase.io/docs/sigchain",
+          "title": "Keybase Book: Sigchain",
+          "last_modified": null
+        },
+        {
+          "resource": "https://support.signal.org/hc/en-us/articles/360007060632-What-is-a-safety-number-and-why-do-I-see-that-it-changed",
+          "title": "Signal Support: What is a safety number and why do I see that it changed?",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/did-1.0/",
+          "title": "W3C, Decentralized Identifiers (DIDs) v1.0, W3C Recommendation",
+          "last_modified": "2022-07-19"
+        },
+        {
+          "resource": "alex://agents/claude/references/recovery-mnemonics-and-social-recovery-notes",
+          "title": "Recovery, mnemonics and social recovery - source notes",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "how do you know an identity's key changed?",
+        "what happens to old cards after a recovery?",
+        "what is the generation counter for?",
+        "should a verifier trust a cached root key?",
+        "how do other systems handle key resets?"
+      ]
+    }
+  ]
+}

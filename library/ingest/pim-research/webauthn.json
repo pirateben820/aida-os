@@ -1,0 +1,542 @@
+{
+  "topic": "webauthn-challenge-response",
+  "source_file": "C:/Users/pirat/Desktop/paper/research/04-webauthn-challenge-response-tokens.md",
+  "pages": [
+    {
+      "space": "agents/claude",
+      "slug": "references/challenge-response-and-token-formats",
+      "type": "Reference",
+      "title": "Challenge-response, domain separation and token formats — source notes",
+      "description": "The specification sections behind the AIDA/PIM login design: WebAuthn L3, CTAP 2.1, NIST SP 800-63B, RFC 8032, RFC 7519/8725, PASETO v4, Biscuit and macaroons.",
+      "body": "Source notes for the challenge-response / domain-separation / token-format research done\nfor the AIDA/PIM login protocol. Everything an Answer page in this set asserts is written\nout here with its section number, so re-verifying an Answer means re-reading one specification\nsection, not the whole field.\n\n## 1. WebAuthn — how the challenge is generated and bound\n\nW3C Web Authentication Level 3 (a Recommendation) puts challenge generation on the\nRelying Party (RP) server. The challenge is sent to the client inside\n`PublicKeyCredentialCreationOptions` (registration) or `PublicKeyCredentialRequestOptions`\n(authentication).\n\n- §5.8.1 *CollectedClientData* and §7.2 *Verifying an Authentication Assertion* are the two\n  sections that matter.\n- §13.4.3 *Cryptographic Challenges* is the normative section, and it **does pin a minimum\n  length**: \"In order to prevent replay attacks, the challenges MUST contain enough entropy\n  to make guessing them infeasible. Challenges SHOULD therefore be at least 16 bytes long.\"\n  The MUST is unquantified; the 16-byte figure is SHOULD-level. The spec's sample code uses a\n  32-byte challenge. This is the most directly applicable floor for a browser login challenge\n  — stronger than NIST's 64 bits (§2 below), which is a SHALL but is written for a different\n  authenticator class.\n- §13.4.3 also bounds challenge **lifetime**: challenges \"SHOULD be valid for a duration\n  similar to the upper limit of the recommended range and default for a WebAuthn ceremony\n  timeout\", and §15.1 *Recommended Range for Ceremony Timeouts* gives that range as\n  300000–600000 ms with a recommended default of 300000 ms (5 minutes). So WebAuthn does state\n  a challenge-lifetime figure — an upper bound sized for human ceremony completion, not a\n  security floor.\n- §7.2 requires the RP to check that `C.challenge` equals the base64url encoding of the\n  challenge it issued — which implies the RP keeps server-side state. §13.4.3 adds that the RP\n  \"SHOULD store the challenge temporarily until the operation is complete\", which is where\n  single-use consumption comes from; neither section states delete-on-first-use as an explicit\n  rule, so that part remains the RP's own policy.\n\n### `CollectedClientData` (§5.8.1)\n\n| Field | Meaning |\n|---|---|\n| `type` | `\"webauthn.create\"` (registration) or `\"webauthn.get\"` (authentication) |\n| `challenge` | base64url of the RP-issued challenge |\n| `origin` | origin of the calling web application, as observed by the **browser** — not supplied by the page |\n| `crossOrigin` (optional) | set when the request came from a cross-origin iframe |\n| `topOrigin` (optional) | top-level document origin when `crossOrigin` is true |\n\nThis JSON is hashed, and the hash is what the authenticator signs — CTAP 2.1 `clientDataHash`\n(§6.1/§6.2). The load-bearing detail is that `origin` is populated by the user agent from the\npage's real origin, so a hostile page cannot lie about which site it is.\n\n## 2. NIST SP 800-63B — the nonce numbers\n\nNIST SP 800-63B (Digital Identity Guidelines — Authentication and Lifecycle Management),\nrevision 3 as published in the `usnistgov/800-63-3` repository, states the same requirement\ntwice: §5.1.7.1/§5.1.7.2 (Single-Factor Cryptographic Device) and §5.1.9.1 (Multi-Factor\nCryptographic Device). Note the context — these sections are about challenge-response with a\ncryptographic *device* authenticator, not about a browser login ceremony, which is why the\nweaker number sits under the stronger keyword.\n\n- Challenge nonce **SHALL be at least 64 bits** in length.\n- It **SHALL** be either unique over the authenticator's lifetime, or statistically unique —\n  i.e. generated with an approved random bit generator.\n- §5.2.8 states the general principle: protocols using nonces or challenges to prove\n  freshness are resistant to replay.\n\nNIST states no challenge TTL at all.\n\n## 3. Relay / mafia fraud — the attack a bare nonce does not stop\n\nAn adversary sitting between a genuine prover and a genuine verifier, forwarding messages\nverbatim in both directions so each side believes it is talking to the other. Formalised by\nBeth & Desmedt at CRYPTO '90 as the *chess grandmaster problem*: a player with no skill\ndraws or wins two simultaneous games against grandmasters by relaying each one's moves to\nthe other and presenting them as their own.\n\nA plain \"sign whatever nonce you are handed\" scheme has exactly this shape. It proves the\nsigner holds the private key that signed *a* nonce. It does not prove the signer intended to\nauthenticate *to this verifier, now, for this purpose*.\n\nApplied to the AIDA/PIM design as it stood: a hostile node requests a login nonce from the\nreal node, presents that same nonce to the victim's wallet as its own challenge, and replays\nthe resulting signature to the real node — authenticating as the victim without ever holding\nthe victim's key.\n\nThis is the same underlying reason U2F/CTAP1 baked `keyHandle` + `appId` into every signed\nassertion (predecessor to WebAuthn's RP ID + origin), and the reason WebAuthn's `origin` field\nexists at all.\n\nCISA's 2022 guidance names FIDO/WebAuthn and PKI-based authentication as the only two MFA\ncategories it classifies as phishing-resistant, specifically because the credential is\ncryptographically bound to the origin and cannot be relayed through an adversary-in-the-middle\nproxy the way OTP codes and push approvals can.\n\nTLS is not a defence here. TLS protects wallet↔node in transit; it does nothing about a\n*node* that legitimately received a challenge and forwards it onward. The binding has to live\ninside the signed bytes, because the signature is the artefact that travels to a third party.\n\n## 4. Domain separation\n\n### RFC 8032 (EdDSA)\n\nDefines `Ed25519ctx`, a variant taking an explicit **context string** (octet string, length\n≤ 255) as input to the hash:\n\n```\nHASH(x) = SHA-512(dom2(flag, context) || x)\n```\n\nThe RFC's stated purpose for contexts: separating uses of a key between different protocols\n(which it notes is very hard to do reliably otherwise) and between different uses within the\nsame protocol. RFC 8032 also confirms the same keypair is safe across Ed25519 / Ed25519ctx /\nEd25519ph precisely *because* the context and prehash flags are folded into what gets hashed.\nThe safety comes from the domain tag, not from using different keys.\n\n### You do not need library-level context support\n\nMost Ed25519 implementations — including libsodium/PyNaCl's default `crypto_sign` — expose\nplain Ed25519 only. Prepending the domain string to the message before calling plain `sign()`\nachieves the same effect and is the more portable approach. WebAuthn, PASETO and Biscuit all\ndo it this way; none of them relies on a signature-scheme-level context parameter, all three\nfold the domain tag into the signed bytes at the application layer.\n\n### Prior art for \"prefix the message\"\n\n- **WebAuthn**: the `type` field in `clientDataJSON` — `\"webauthn.create\"` vs `\"webauthn.get\"`\n  — means a signature produced during registration can never be replayed as an authentication\n  assertion, though the same authenticator key made both.\n- **PASETO**: the version+purpose header (e.g. `v4.public.`) is the first field folded into\n  Pre-Authentication Encoding before signing, and verifiers are required to reject a message\n  that does not begin with it. The header is cryptographically bound, not a label.\n- **Filecoin FIPs discussion #387** — a real type-confusion incident, not a theoretical one.\n  A signed payment-channel voucher from user A could be resubmitted to an unrelated\n  `ConsensusFault` method, which decoded the same bytes as a block header and used it to slash\n  user A. The adopted fix was to add a fixed-length prefix to the data before signing,\n  corresponding to the data type.\n\n## 5. JWT — RFC 7519, RFC 8725, and the 2015 disclosures\n\nJWT's structural flaw is **algorithm agility**: the `alg` field lives inside the token,\nattacker-controlled, and several major libraries trusted it blindly. Tim McLean's 2015\ndisclosure named two bugs, now codified as warnings in RFC 8725 §2.1 and §3.1–3.2:\n\n1. **`alg: none`** — libraries treated a token declaring `{\"alg\":\"none\"}` with an empty\n   signature segment as validly verified, because the verify routine branched on the\n   attacker-supplied `alg` and skipped signature checking. RFC 8725 §3.2 says libraries\n   should not generate JWTs using `none` unless explicitly requested, with mirror language\n   for consuming them.\n2. **RS256/HS256 key confusion** — a library supporting both RSA (asymmetric) and HMAC\n   (symmetric) verification, and blindly trusting the attacker-set `alg` header, can be\n   tricked into verifying an attacker-forged HS256 token *using the server's own RSA public\n   key as the HMAC secret*. RSA public keys are public, so anyone can compute a valid MAC once\n   they know what key material will be used. RFC 8725 §3.1 (Perform Algorithm Verification)\n   requires libraries to let the caller specify a supported set of algorithms, and forbids\n   using any other.\n\nRFC 8725 also reinforces two requirements this research needs elsewhere:\n\n- §3.9 *Use and Validate Audience* — reject a JWT whose `aud` does not match.\n- §3.11 *Use Explicit Typing* — use the `typ` header to prevent one kind of JWT being confused\n  for another. RFC 8725's own recommended fix is the general domain-separation principle\n  from §4 above.\n\n## 6. PASETO v4\n\nFormat: `version.purpose.payload.footer`, all base64url, no padding — e.g. `v4.public.` for the\nasymmetric-signature purpose. **There is no algorithm field inside the token.** The\nversion+purpose string *is* the algorithm, fixed by the spec, so there is no header for an\nattacker to tamper with. Both JWT footguns above are closed by construction rather than by\nverifier discipline.\n\n`v4.public` signs over **PAE (Pre-Authentication Encoding)** of four values:\n\n| Symbol | Value |\n|---|---|\n| `h` | header (version + purpose string) |\n| `m` | payload / message |\n| `f` | footer |\n| `i` | optional *implicit assertion* — data that must match at verify time but is never transmitted with the token (e.g. a database row id the token is scoped to) |\n\nThose four are packed with PAE, then `sig = crypto_sign_detached(message=PAE_output,\nprivate_key=sk)`. Verification requires the message to begin with `v4.public.` or throw.\n\nRegistered claims: `iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`, with RFC 3339 timestamps.\nThe claims document is explicit that time offsets confer no special meaning and must not be\nused for validation beyond determining the correct moment in time — the freshness logic is\nstill the verifier's job, exactly as WebAuthn leaves the challenge store to the RP.\n\n## 7. Biscuit\n\nA Biscuit token is a chain of `SignedBlock`s (protobuf). Each block holds a Datalog\nauthorization fragment, the *next* block's public key, and a signature over both by the\n*current* block's private key — a hash-chain of signatures, structurally close to the AIDA\nidentity ledger's per-AIN hash chain. Verification needs only the **root public key**.\n\nThe holder can *attenuate* a token offline — append restricting Datalog facts and rules\n(\"only readable until 5pm\", \"only from this IP\") by generating a fresh single-use keypair per\nappended block and signing the new block — without contacting the issuer. The chain\nconstruction guarantees rights can only shrink, never grow.\n\nBiscuit was built as \"macaroons' caveats plus JWT's public-key verifiability\".\n\n## 8. Macaroons\n\nBearer tokens built from a **chain of HMACs**. Each caveat (a restriction, e.g. `time < X`,\n`op = read`) is folded in by computing `HMAC(previous_MAC, caveat)`, so verifying means\nre-deriving the chain and checking the final MAC. No public-key cryptography, so minting and\nverifying are as cheap as signing a cookie, while still supporting fine-grained\nself-describing restrictions.\n\n- **First-party caveats** are checked locally by the verifying service.\n- **Third-party caveats** require a separate *discharge macaroon* obtained from another\n  service, enabling decentralized delegation chains.\n\nThe paper frames the design explicitly as bearer credentials, like web cookies, with the\ncaveat mechanism layered on to add the contextual restriction plain cookies lack.\n\nThe catch for a federated system: macaroons are a **symmetric-key** construction. Verifying\none requires holding the same secret used to mint it.\n\n## 9. WebAuthn attestation\n\nWebAuthn L3 §6.5 (*Attestation*) and §8 (*Defined Attestation Statement Formats*): when a new\ncredential keypair is created, the authenticator signs the new **credential public key** with\na separate **attestation key** — often manufacturer-provisioned and shared across a batch of\ndevices — producing evidence about *what kind of device* generated the key, not merely that a\nkey was generated.\n\nFormats: `packed`, `tpm`, `android-key`, `android-safetynet`, `fido-u2f`, `apple`, and `none`\n(no attestation, §8.7 — given up deliberately in exchange for privacy). A Relying Party can\nstate an attestation conveyance preference and check the attestation certificate against\nFIDO's metadata service to learn things like \"this is a genuine YubiKey 5\" or \"this\nauthenticator has a certified secure element\".\n\n## 10. Baseline read out of the AIDA/PIM codebase\n\nRead from the code, not the design docs, so the gap analysis is honest:\n\n- `id/identity/claim.py::redeem` verifies with `keys_mod.verify(root_public_key, code.encode(),\n  signature)` — the wallet signs the **raw claim code bytes**. No purpose tag, no audience, no\n  timestamp inside the signed payload. Freshness is enforced out of band by the claim file's\n  600-second TTL and single-use deletion.\n- `Device.signing_bytes()` in `id/identity/model.py` signs the device's own fields (id, label,\n  public key, added_at) with the root key — a bespoke byte string with no domain tag proving\n  \"this is a device-add, not something else\".\n- `id/identity/onion.py` proves its challenge by HTTP fetch over Tor rather than by signature.\n  Not comparable to login, but it is where the existing `_CHALLENGE_TTL = 600` pattern lives.\n- **Login-by-card has no implementation yet.** The research exists to specify it before code\n  is written, using the claim flow's bare-nonce-signing pattern as the anti-example.\n\n## 11. What this research did not settle\n\n- WebAuthn is the only surveyed specification that bounds a challenge lifetime, and it does so\n  as an upper bound tied to the ceremony timeout (§1). No surveyed specification pins a receipt\n  TTL or a clock-skew tolerance, and none states a single-use rule outright. Those numbers are\n  the AIDA/PIM paper's to own — see\n  [which login numbers are standardised](/agents/claude/answers/which-login-numbers-are-standardised).\n- The research did not confirm which Ed25519 API `id/identity/keys.py` actually calls. The\n  domain-separation recommendation is written so that it does not depend on the answer.\n\n## Re-verification notes\n\nSections 1–9 are readings of finalised documents (a W3C Recommendation, published RFCs, a\nNIST guideline revision, published conference papers, a fixed PASETO protocol version), so\ntheir content does not move. Section 10 is a reading of this repository at the time of writing\nand will drift as the code changes; check it against the files rather than trusting it.\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "webauthn",
+        "paseto",
+        "jwt",
+        "reference"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://www.w3.org/TR/webauthn-3/",
+          "title": "Web Authentication: An API for accessing Public Key Credentials — Level 3 (W3C)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-errata-20220621.html",
+          "title": "FIDO Client to Authenticator Protocol (CTAP) v2.1 (FIDO Alliance)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/usnistgov/800-63-3/blob/nist-pages/sp800-63b/sec5_authenticators.md",
+          "title": "NIST SP 800-63B, Digital Identity Guidelines — §5 Authenticator and Verifier Requirements",
+          "last_modified": null
+        },
+        {
+          "resource": "https://link.springer.com/content/pdf/10.1007/3-540-38424-3_12.pdf",
+          "title": "Beth & Desmedt, Identification Tokens — or: Solving the Chess Grandmaster Problem (CRYPTO '90)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.cisa.gov/news-events/alerts/2022/10/31/cisa-releases-guidance-phishing-resistant-and-numbers-matching-multifactor-authentication",
+          "title": "CISA Releases Guidance on Phishing-Resistant and Numbers Matching Multifactor Authentication",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc8032.html",
+          "title": "RFC 8032 — Edwards-Curve Digital Signature Algorithm (EdDSA)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/filecoin-project/FIPs/discussions/387",
+          "title": "Filecoin FIPs Discussion #387 — Signature Domain Separation",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc7519",
+          "title": "RFC 7519 — JSON Web Token (JWT)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/rfc8725",
+          "title": "RFC 8725 — JSON Web Token Best Current Practices",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.chosenplaintext.ca/2015/03/31/jwt-algorithm-confusion.html",
+          "title": "Tim McLean — Critical vulnerabilities in JSON Web Token libraries (2015)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/paseto-standard/paseto-spec/blob/master/docs/01-Protocol-Versions/Version4.md",
+          "title": "PASETO specification — Protocol Version 4",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/paseto-standard/paseto-spec/blob/master/docs/02-Implementation-Guide/04-Claims.md",
+          "title": "PASETO specification — Registered Claims",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/eclipse-biscuit/biscuit/blob/main/SPECIFICATIONS.md",
+          "title": "Biscuit — SPECIFICATIONS.md (Eclipse Biscuit)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://research.google/pubs/macaroons-cookies-with-contextual-caveats-for-decentralized-authorization-in-the-cloud/",
+          "title": "Birgisson et al., Macaroons: Cookies with Contextual Caveats for Decentralized Authorization in the Cloud (NDSS 2014)",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/paper/research/04-webauthn-challenge-response-tokens.md",
+          "title": "AIDA/PIM research notes 04 — challenge-response standards and receipt tokens",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": []
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/is-signing-a-bare-nonce-relay-vulnerable",
+      "type": "Answer",
+      "title": "Can an attacker relay our login challenge to a victim's wallet?",
+      "description": "Yes — signing a bare nonce proves key possession but not intent to log in to a particular server, which is a textbook relay attack.",
+      "body": "**Yes.** A login protocol where the wallet signs only the challenge bytes it was handed is\nvulnerable to a relay attack, and the fix has to live inside the signed bytes.\n\n## The attack, concretely\n\nA hostile node (`evil.example`) asks the real node for a login nonce. It presents that same\nnonce to the victim's wallet, framed as its own login challenge. The wallet signs the bare\nnonce. The signature is valid at the real node too, so the hostile node replays it there and\nis authenticated as the victim — without ever holding the victim's key.\n\n## Why a bare nonce cannot stop it\n\nA bare-nonce signature proves \"I hold the private key that signed *a* nonce\". It does not\nprove \"I hold the key **and** I intend to authenticate to *this* verifier, right now, for\n*this* purpose\". Nothing in the signed bytes distinguishes an intermediary from a principal.\n\nThis is a named and formalised attack — relay, also called *mafia fraud* — set out by Beth and\nDesmedt at CRYPTO '90 as the chess grandmaster problem: a player with no skill holds their own\nagainst two grandmasters simultaneously by relaying each one's moves to the other and\npresenting them as their own.\n\n## How the standards stop it\n\nWebAuthn puts `origin` inside `CollectedClientData` (L3 §5.8.1). That JSON is hashed and the\nhash is what the authenticator signs (CTAP 2.1 `clientDataHash`), and the RP checks the\nchallenge it stored at §7.2. The critical property is that `origin` is filled in by the\n**browser** from the page's real origin — the relying party's JavaScript cannot set it — so a\nhostile page cannot lie about which site it is. U2F/CTAP1 did the same job with `appId`.\n\nCISA classifies FIDO/WebAuthn and PKI as the only two phishing-resistant MFA categories,\nprecisely because the credential is cryptographically bound to the origin and cannot be\nproxied through an adversary in the middle the way OTP codes and push approvals can.\n\n## TLS does not fix it\n\nTLS protects the wallet↔node link in transit. It says nothing about a *node* that legitimately\nreceived a challenge and forwards it onward. The signature is the artefact that ends up on the\nwire to a third party, so the binding must be inside it.\n\n## What this means for us\n\nWe have no browser to inject a verified origin, so the wallet must supply the audience itself,\nfrom its own record of who the node is — never copied out of the challenge. See\n[what the login challenge and response must contain](/agents/claude/answers/what-the-pim-login-challenge-and-response-contain),\nand [how you stop a signature being replayed for a different purpose](/agents/claude/answers/why-signatures-need-a-purpose-tag).\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "webauthn",
+        "security"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://www.w3.org/TR/webauthn-3/",
+          "title": "Web Authentication: An API for accessing Public Key Credentials — Level 3 (W3C)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-errata-20220621.html",
+          "title": "FIDO Client to Authenticator Protocol (CTAP) v2.1 (FIDO Alliance)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://link.springer.com/content/pdf/10.1007/3-540-38424-3_12.pdf",
+          "title": "Beth & Desmedt, Identification Tokens — or: Solving the Chess Grandmaster Problem (CRYPTO '90)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.cisa.gov/news-events/alerts/2022/10/31/cisa-releases-guidance-phishing-resistant-and-numbers-matching-multifactor-authentication",
+          "title": "CISA Releases Guidance on Phishing-Resistant and Numbers Matching Multifactor Authentication",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/challenge-response-and-token-formats",
+          "title": "Challenge-response, domain separation and token formats — source notes",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "can someone relay our login challenge to a victim's wallet?",
+        "is signing a bare nonce safe?",
+        "what if an evil server forwards our challenge to someone else's wallet?",
+        "is our card login phishable?",
+        "what stops a fake server logging in as me?",
+        "do we need origin binding in the login signature?",
+        "what is a relay attack?",
+        "what is mafia fraud in authentication?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/how-big-must-a-login-challenge-nonce-be",
+      "type": "Answer",
+      "title": "How long and how random must a login challenge nonce be?",
+      "description": "At least 16 bytes (128 bits) from a CSPRNG — WebAuthn L3 says SHOULD ≥ 16 bytes, NIST SP 800-63B says SHALL ≥ 64 bits, and the stronger of the two is the number to write down.",
+      "body": "**At least 16 bytes (128 bits), generated by a cryptographically secure random bit\ngenerator, and either unique over the authenticator's lifetime or statistically unique.**\n\nTwo specifications state a floor, and they state different ones. The number to write down is\nthe stronger of the two — which is the one carried by the *weaker* keyword.\n\n## The two floors\n\n| Source | Floor | Keyword | Context it was written for |\n|---|---|---|---|\n| WebAuthn L3 §13.4.3, *Cryptographic Challenges* | **16 bytes** (128 bits) | SHOULD | A relying party issuing a login challenge to a browser — our ceremony exactly |\n| NIST SP 800-63B rev 3, §5.1.7.1 / §5.1.7.2 / §5.1.9.1 | **64 bits** (8 bytes) | SHALL | Challenge-response with a cryptographic *device* authenticator (a hardware token) |\n\nWebAuthn §13.4.3, in full: \"In order to prevent replay attacks, the challenges MUST contain\nenough entropy to make guessing them infeasible. Challenges SHOULD therefore be at least 16\nbytes long.\" The MUST is unquantified; the 16-byte figure is the SHOULD that quantifies it.\nThe spec's own sample code uses 32 bytes.\n\nNIST states \"The challenge nonce SHALL be at least 64 bits in length\" in §5.1.7.1 and\n§5.1.9.1, and §5.1.7.2 repeats it for the verifier side together with the uniqueness rule —\nthe nonce \"SHALL either be unique over the authenticator's lifetime or statistically unique\n(i.e., generated using an approved random bit generator)\". §5.2.8 gives the general\nprinciple: protocols that prove freshness with a nonce or challenge are the replay-resistant\nones.\n\n## Why the answer is 16 bytes and not 8\n\nThe binding keyword and the larger number point in opposite directions, so neither settles it\nalone:\n\n- NIST's SHALL is binding, but it binds *cryptographic device authenticators*. Our login is a\n  browser-shaped challenge-response, which is the ceremony WebAuthn describes.\n- WebAuthn's SHOULD is advisory, but it is advice about precisely this ceremony, and it is\n  twice the size.\n\nA 64-bit challenge would satisfy the standard written for a different device class while\ndeparting, silently, from the standard written for ours. Take the larger number. At 128 bits\nboth documents are satisfied at once: WebAuthn's 16-byte SHOULD exactly, and NIST's 64-bit\nSHALL with 64 bits to spare.\n\n## Practical reading\n\n16 bytes is the floor, not the target. **32 bytes (256 bits) from the platform CSPRNG**\nmatches WebAuthn's own sample code, costs nothing, and removes the question.\n\n## What is *not* settled by this\n\nNonce **length and entropy** are fixed by standards. **Single-use enforcement** and\n**clock-skew tolerance** are not. Challenge **lifetime** is a middle case: §13.4.3 also says\nchallenges \"SHOULD be valid for a duration similar to the upper limit of the recommended\nrange and default for a WebAuthn ceremony timeout\", and §15.1 puts that range at\n300000–600000 ms with a recommended default of 300000 ms (5 minutes). That is an upper bound\nsized for a human completing a browser ceremony, not a security floor. See\n[which login parameters are fixed by a standard](/agents/claude/answers/which-login-numbers-are-standardised).\n\nCitations are to WebAuthn Level 3 as published at `w3.org/TR/webauthn-3` and to SP 800-63B\nrevision 3 as published in NIST's `usnistgov/800-63-3` repository, both read 2026-08-05. A\nlater revision of either would need re-checking against the same section numbers.\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "webauthn",
+        "nist"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://github.com/usnistgov/800-63-3/blob/nist-pages/sp800-63b/sec5_authenticators.md",
+          "title": "NIST SP 800-63B, Digital Identity Guidelines — §5 Authenticator and Verifier Requirements",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/webauthn-3/",
+          "title": "Web Authentication: An API for accessing Public Key Credentials — Level 3 (W3C)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/challenge-response-and-token-formats",
+          "title": "Challenge-response, domain separation and token formats — source notes",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "how many bits should the login nonce be?",
+        "how long does a challenge nonce need to be?",
+        "is 64 bits enough for a nonce?",
+        "what does NIST say about challenge nonces?",
+        "how random does the login challenge have to be?",
+        "what size random number do we send as a challenge?",
+        "does webauthn say how big the challenge must be?",
+        "is 16 bytes enough for a challenge?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-signatures-need-a-purpose-tag",
+      "type": "Answer",
+      "title": "How do you stop one key's signature being replayed for a different purpose?",
+      "description": "Fold a fixed purpose tag into the bytes that get signed — the same fix WebAuthn, PASETO and Filecoin all arrived at, and it needs no special library.",
+      "body": "**Put a fixed, never-reused tag naming the purpose inside the bytes that get hashed and\nsigned.** Not alongside them, not in a wrapper the transport protects — inside them. This is\ncalled domain separation.\n\n## Why\n\nOne key that signs several kinds of message with no tag lets a signature made for one purpose\nbe presented as proof of another — whenever the byte encodings can be made to collide, or\nwhenever a hostile party can induce the signer to sign something shaped like the other message\nwhile it believes it is signing this one.\n\nRFC 8032 (EdDSA) defines `Ed25519ctx`, a variant that takes an explicit context string\n(octet string, length ≤ 255) into the hash:\n\n```\nHASH(x) = SHA-512(dom2(flag, context) || x)\n```\n\nThe RFC's stated purpose for contexts is separating uses of a key between different protocols\n— which it notes is very hard to do reliably otherwise — and between different uses within the\nsame protocol. It also confirms that one keypair is safe across Ed25519, Ed25519ctx and\nEd25519ph *because* the context and prehash flags are folded into what gets hashed. The safety\ncomes from the domain tag, not from using different keys.\n\n## You do not need a library that supports Ed25519ctx\n\nMost Ed25519 implementations, including libsodium and PyNaCl's default `crypto_sign`, expose\nplain Ed25519 with no context parameter. Prepend the domain string to the message and call\nplain `sign()`. That gets the same property, is more portable, and is what every major system\nbelow actually does — none of them relies on a signature-scheme-level context parameter; all\nof them fold the tag in at the application layer. No new cryptography is being invented here;\nit is one extra field in front of the message.\n\n## Prior art\n\n- **WebAuthn** — the `type` field in `clientDataJSON` is `\"webauthn.create\"` or\n  `\"webauthn.get\"`, so a signature produced during registration can never be replayed as an\n  authentication assertion, though the same authenticator key made both.\n- **PASETO** — the version+purpose header (e.g. `v4.public.`) is the first field folded into\n  Pre-Authentication Encoding before signing, and a verifier must reject a message that does\n  not begin with it. The header string is cryptographically bound, not a label.\n- **Filecoin** — a real type-confusion incident, not a hypothetical. A signed payment-channel\n  voucher from one user could be resubmitted to an unrelated `ConsensusFault` method, which\n  decoded the same bytes as a block header and used them to slash that user. The fix adopted\n  was exactly this: a fixed-length prefix on the data before signing, corresponding to the\n  data type.\n\n## For our repo\n\nThe tags AIDA/PIM should use, and where the code currently signs untagged bytes, are in\n[the AIDA/PIM domain-separation convention](/agents/claude/answers/aida-pim-domain-separation-convention).\nAdding a domain tag is not writing cryptography; the separate question of whether we build any\nof our own is answered in\n[do we write our own ratchet, or adopt one](/agents/claude/answers/why-we-do-not-write-our-own-ratchet).\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "ed25519",
+        "security"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc8032.html",
+          "title": "RFC 8032 — Edwards-Curve Digital Signature Algorithm (EdDSA)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/filecoin-project/FIPs/discussions/387",
+          "title": "Filecoin FIPs Discussion #387 — Signature Domain Separation",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/webauthn-3/",
+          "title": "Web Authentication: An API for accessing Public Key Credentials — Level 3 (W3C)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/paseto-standard/paseto-spec/blob/master/docs/01-Protocol-Versions/Version4.md",
+          "title": "PASETO specification — Protocol Version 4",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/challenge-response-and-token-formats",
+          "title": "Challenge-response, domain separation and token formats — source notes",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "why do we need a purpose tag in a signature?",
+        "what is domain separation?",
+        "do we need Ed25519ctx?",
+        "does our crypto library have to support context strings?",
+        "can a signature made for one thing be reused for another?",
+        "why can't we just sign the raw bytes?",
+        "has anyone actually been bitten by missing domain separation?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/aida-pim-domain-separation-convention",
+      "type": "Answer",
+      "title": "What domain-separation convention should every AIDA/PIM signature use?",
+      "description": "One prefix rule with a fixed purpose tag for claim, device-add, login, agreement and recovery — recommended by the research, not yet in the code.",
+      "body": "The domain-separation convention recommended for every AIDA/PIM signature. **It is not\nimplemented yet** — treat it as the convention to adopt, not as a description of the\ncurrent code.\n\n## The rule\n\n```\nsign( \"AIDA-PIM:\" || purpose_tag || \":\" || v1_encoded_fields )\n```\n\nwith distinct, never-reused purpose tags. At minimum:\n\n| Tag | Signs |\n|---|---|\n| `claim-code` | redeeming a claim code |\n| `device-add` | adding a device to an AIN |\n| `login` | proving control of an AIN to a node |\n| `agreement-sign` | signing an agreement |\n| `guardian-recovery` | guardian-assisted recovery |\n\n## Why it is needed now\n\nThe root and device keys already sign semantically different things with nothing to tell them\napart:\n\n- `id/identity/claim.py::redeem` verifies `keys_mod.verify(root_public_key, code.encode(),\n  signature)` — the wallet signs the **raw claim code bytes**. No purpose tag, no audience,\n  no timestamp inside the signed payload; freshness comes from the claim file's 600-second TTL\n  and single-use deletion, entirely out of band.\n- `Device.signing_bytes()` in `id/identity/model.py` signs the device's own fields (id, label,\n  public key, added_at) with the root key — again a bespoke byte string with no tag proving\n  \"this is a device-add and not something else\".\n- Login-by-card has no implementation yet, and was about to repeat the same bare-signature\n  shape for a purpose that gets exercised against a specific server, repeatedly, indefinitely.\n\nNothing today stops a signature produced for one purpose being offered as proof of another if\nthe encodings ever collide, or if a hostile relying party can induce the wallet to sign\nsomething claim-shaped while it believes it is signing something login-shaped. That is exactly\nthe risk RFC 8032 calls out for uses *within* the same protocol.\n\n## Cost\n\nMechanical: a prefix in front of `code.encode()` and `Device.signing_bytes()`, and the tag\nbuilt into the login signature from day one rather than retrofitted after an endpoint ships.\nChanging it later breaks every already-issued signature, so it is cheap now and expensive\nafter.\n\nBackground on why a tag works at all:\n[how you stop one key's signature being replayed for a different purpose](/agents/claude/answers/why-signatures-need-a-purpose-tag).\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "aida",
+        "decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/challenge-response-and-token-formats",
+          "title": "Challenge-response, domain separation and token formats — source notes",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc8032.html",
+          "title": "RFC 8032 — Edwards-Curve Digital Signature Algorithm (EdDSA)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/filecoin-project/FIPs/discussions/387",
+          "title": "Filecoin FIPs Discussion #387 — Signature Domain Separation",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/paper/research/04-webauthn-challenge-response-tokens.md",
+          "title": "AIDA/PIM research notes 04 — challenge-response standards and receipt tokens",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "what purpose tag should we use when signing?",
+        "how do we do domain separation in AIDA?",
+        "does claim.py sign a bare value?",
+        "what prefix goes in front of a signed message?",
+        "which purpose tags do we need?",
+        "what has to change in claim.py?",
+        "do we have to change how we sign things?",
+        "what should we put in front of anything we sign?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-the-pim-login-challenge-and-response-contain",
+      "type": "Answer",
+      "title": "What must the AIDA/PIM login challenge and response contain?",
+      "description": "The node's challenge and the wallet's signed reply field by field, and the one rule that actually stops the relay attack.",
+      "body": "The specified shape for card login: the node sends a challenge, the wallet signs it with the\ndevice key, the node issues a receipt. This is the recommended design; no implementation\nexists yet.\n\n## Challenge — node to wallet\n\n```json\n{\n  \"purpose\": \"aida-pim-login-challenge-v1\",\n  \"issuer\": \"<node's stable id: AIN, https origin, or onion address>\",\n  \"nonce\": \"<base64url, >= 16 bytes (128 bits) CSPRNG>\",\n  \"issued_at\": \"<RFC 3339 UTC timestamp>\",\n  \"expires_at\": \"<RFC 3339 UTC timestamp, issued_at + TTL>\"\n}\n```\n\n## Response — wallet to node, signed by the **device** key\n\nThe signed bytes are the domain-separated encoding of:\n\n```json\n{\n  \"purpose\": \"aida-pim-login-v1\",\n  \"issuer\": \"<who the wallet believes it is talking to>\",\n  \"ain\": \"<AIDA-XXXX-XXXX-XXXX-C>\",\n  \"device_id\": \"<device id whose key is signing>\",\n  \"nonce\": \"<echoed exactly from the challenge>\",\n  \"signed_at\": \"<RFC 3339 UTC timestamp, set by the wallet>\"\n}\n```\n\n## What each field is for\n\n| Field | Purpose | WebAuthn analogue |\n|---|---|---|\n| `purpose` | domain separation — this signature can only ever mean \"login\", never \"claim\" or \"device-add\" | `type` (`webauthn.get`) |\n| `issuer` | binds the signature to *one* verifying party | `origin` / `rpId` |\n| `nonce` | freshness, anti-replay | `challenge` |\n| `issued_at` | bounds freshness independently of a nonce-store lookup, and gives the client something to check | not explicit in WebAuthn — handled by the RP's challenge store |\n| `ain` | makes the signature self-describing, so the node does not have to guess whose challenge this was before it can look up a key | credential ID (sent alongside the assertion) |\n\n## The rule that actually does the work\n\n`issuer` must be sourced from the **wallet's own trusted record of who this node is** — the\nhttps origin it opened, or an onion address it independently resolved — and **never merely\ncopied back out of the challenge JSON**. If it is copied, a relaying adversary just puts the\nreal node's identifier in its forged challenge and the check becomes circular.\n\nSymmetrically, the node must verify that `issuer` equals *itself*, not merely that the field\nis present.\n\nWebAuthn gets this for free because the browser fills in `origin`. We have no user agent to do\nthat, so the wallet application code must construct the field and the node must independently\nknow what it expects. Without it the whole exchange is\n[relayable](/agents/claude/answers/is-signing-a-bare-nonce-relay-vulnerable).\n\n## Related\n\n- Nonce size: [at least 16 bytes](/agents/claude/answers/how-big-must-a-login-challenge-nonce-be).\n- TTL and skew numbers: [which login parameters are ours to choose](/agents/claude/answers/which-login-numbers-are-standardised).\n- The receipt the node returns: [what format the `.id` receipt should use](/agents/claude/answers/what-format-for-the-id-login-receipt).\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "aida",
+        "protocol"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/challenge-response-and-token-formats",
+          "title": "Challenge-response, domain separation and token formats — source notes",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/webauthn-3/",
+          "title": "Web Authentication: An API for accessing Public Key Credentials — Level 3 (W3C)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/usnistgov/800-63-3/blob/nist-pages/sp800-63b/sec5_authenticators.md",
+          "title": "NIST SP 800-63B, Digital Identity Guidelines — §5 Authenticator and Verifier Requirements",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/paper/research/04-webauthn-challenge-response-tokens.md",
+          "title": "AIDA/PIM research notes 04 — challenge-response standards and receipt tokens",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "what fields go in the login challenge?",
+        "what does the wallet sign when logging in?",
+        "what does our login protocol look like?",
+        "what's in the login response?",
+        "how does login by card work?",
+        "why can't the wallet just copy the issuer from the challenge?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-not-jwt-for-the-login-receipt",
+      "type": "Answer",
+      "title": "Why not use JWT for the login receipt?",
+      "description": "Algorithm agility: the alg header is attacker-controlled, and two real classes of library bug follow directly from that.",
+      "body": "JWT's structural flaw is **algorithm agility**. The `alg` field lives inside the token, where\nan attacker can set it, and several major libraries trusted it blindly. RFC 8725 (JWT Best\nCurrent Practices) exists specifically to patch years of real-world incidents that followed.\n\n## The two incidents\n\n**1. `alg: none`.** Some libraries treated a token declaring `{\"alg\":\"none\"}` with an empty\nsignature segment as validly verified, because the verify routine branched on the\nattacker-supplied `alg` and simply skipped signature checking. RFC 8725 §3.2 says libraries\nshould not generate JWTs using `none` unless the caller explicitly asks, with mirror language\nfor consuming them.\n\n**2. RS256/HS256 key confusion.** A library that supports both RSA (asymmetric) and HMAC\n(symmetric) verification, and blindly trusts the attacker-set `alg` header, can be tricked\ninto verifying an attacker-forged HS256 token *using the server's own RSA public key as the\nHMAC secret*. RSA public keys are public, so anyone who knows what key material will be used\ncan compute a valid MAC. RFC 8725 §3.1 (Perform Algorithm Verification) requires libraries to\nlet the caller specify a supported set of algorithms and forbids using any other.\n\nBoth were named in Tim McLean's 2015 disclosure and are now codified as warnings in RFC 8725\n§2.1 and §3.1–3.2.\n\n## What RFC 8725 gets right, and we need anyway\n\n- §3.9 *Use and Validate Audience* — a token whose `aud` does not match must be rejected.\n- §3.11 *Use Explicit Typing* — use the `typ` header to stop one kind of JWT being confused\n  for another. RFC 8725's own fix is\n  [the general domain-separation principle](/agents/claude/answers/why-signatures-need-a-purpose-tag).\n\n## Verdict\n\nJWT is usable only if we hard-pin a single algorithm, never negotiate, and never let a library\nselect verification behaviour from the token's own header. That is possible — but it means\nre-deriving by discipline exactly what a fixed-header format gives by construction, and the\ndiscipline has to hold in **every** verifier, including nodes we do not operate. See\n[what format the `.id` receipt should use](/agents/claude/answers/what-format-for-the-id-login-receipt).\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "jwt",
+        "tokens",
+        "security"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/rfc8725",
+          "title": "RFC 8725 — JSON Web Token Best Current Practices",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc7519",
+          "title": "RFC 7519 — JSON Web Token (JWT)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.chosenplaintext.ca/2015/03/31/jwt-algorithm-confusion.html",
+          "title": "Tim McLean — Critical vulnerabilities in JSON Web Token libraries (2015)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/challenge-response-and-token-formats",
+          "title": "Challenge-response, domain separation and token formats — source notes",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "why not JWT?",
+        "what's wrong with JWTs?",
+        "is JWT safe for our tokens?",
+        "what is the alg none attack?",
+        "what is RS256 HS256 confusion?",
+        "can we just use a JWT for the login receipt?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-format-for-the-id-login-receipt",
+      "type": "Answer",
+      "title": "What format should the `.id` login receipt use?",
+      "description": "PASETO-shaped: algorithm fixed by the header string, PAE-bound payload, asymmetric so other nodes can verify — with macaroons rejected and Biscuit deferred.",
+      "body": "**Use a PASETO-shaped design — a `v4.public` equivalent, or PASETO itself — not raw JWT.**\n\n## What that means concretely\n\n- Format `version.purpose.payload.footer`, base64url, no padding. **No algorithm field inside\n  the token**: the version+purpose string *is* the algorithm, fixed by the spec, so there is\n  no header for an attacker to tamper with.\n- Signature over **PAE (Pre-Authentication Encoding)** of four values: header `h`, payload\n  `m`, footer `f`, and an optional *implicit assertion* `i` — data that must match at verify\n  time but is never transmitted with the token (e.g. a row id the token is scoped to). Then\n  `sig = crypto_sign_detached(PAE_output, sk)`, with verification refusing anything that does\n  not begin with the expected header.\n- Fixed purpose `aida-pim-receipt-v1`, always Ed25519.\n- Registered claims with RFC 3339 timestamps: `iss` = issuing node, `sub` = AIN, `aud` = the\n  specific room or service this receipt is valid for, plus `exp`, `iat`, and `jti` for\n  revocation and audit correlation against the ledger.\n\nNote PASETO's own claims document is explicit that the time claims carry no special meaning by\nthemselves and must not be used for validation beyond determining the moment in time — the\nfreshness logic stays the verifier's job, exactly as WebAuthn leaves the challenge store to\nthe relying party.\n\n## Why, against our requirements\n\n1. **No algorithm-agility bug is possible.** The receipt is always \"Ed25519 signature by this\n   node key\", which matches the card format, and the whole class of\n   [JWT `alg` incidents](/agents/claude/answers/why-not-jwt-for-the-login-receipt) is closed by\n   construction rather than by verifier discipline. This matters more for us than for a\n   typical web backend, because a receipt gets checked by *other nodes we do not operate* — we\n   cannot rely on every verifier's library being configured correctly.\n2. **Domain separation is native.** The version/purpose string in the header means a receipt\n   can never be confused for a claim signature or a login signature even if someone feeds one\n   where the other is expected.\n3. **Federation fit.** The `.public` mode is asymmetric, so any node holding an issuer's public\n   key can verify a receipt with no shared secret.\n4. **We need not add the library.** If hand-rolling a PASETO-shaped payload over the existing\n   Ed25519 tooling is simpler than a new dependency, take the *shape*: fixed algorithm in the\n   header string, PAE-style encoding of header + payload + footer + implicit assertion before\n   signing, explicit registered claims with RFC 3339 timestamps.\n\n## What was considered and rejected\n\n**Macaroons — rejected for federation.** Bearer tokens built from a chain of HMACs: each\ncaveat is folded in as `HMAC(previous_MAC, caveat)`, so verification is re-deriving the chain.\nCheap to mint and check, with first-party caveats checked locally and third-party caveats\ndischarged by another service. But it is a **symmetric-key** construction: verifying a\nmacaroon means holding the same secret that minted it. Fine for one service checking its own\ntokens; a poor fit when many issuing nodes and many verifying rooms must check a receipt\nwithout sharing secrets out of band.\n\n**Biscuit — deferred, not rejected.** A chain of protobuf `SignedBlock`s, each carrying a\nDatalog authorization fragment, the next block's public key, and a signature over both by the\ncurrent block's key. Verification needs only the root public key, and a holder can attenuate a\ntoken offline — rights can only shrink as blocks are appended. Biscuit was built as\n\"macaroons' caveats plus JWT's public-key verifiability\", so it does solve the federation\nproblem. The Datalog authorization layer is more machinery than a short-lived login receipt\nneeds, but the block-chaining-with-fresh-keys idea is architecturally close to our per-AIN\nledger hash chain. Revisit it if PIM ever needs a room to hand out attenuated, scoped\nsub-tokens.\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "paseto",
+        "tokens",
+        "decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://github.com/paseto-standard/paseto-spec/blob/master/docs/01-Protocol-Versions/Version4.md",
+          "title": "PASETO specification — Protocol Version 4",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/paseto-standard/paseto-spec/blob/master/docs/02-Implementation-Guide/04-Claims.md",
+          "title": "PASETO specification — Registered Claims",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/eclipse-biscuit/biscuit/blob/main/SPECIFICATIONS.md",
+          "title": "Biscuit — SPECIFICATIONS.md (Eclipse Biscuit)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://research.google/pubs/macaroons-cookies-with-contextual-caveats-for-decentralized-authorization-in-the-cloud/",
+          "title": "Birgisson et al., Macaroons: Cookies with Contextual Caveats for Decentralized Authorization in the Cloud (NDSS 2014)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/challenge-response-and-token-formats",
+          "title": "Challenge-response, domain separation and token formats — source notes",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "what token format should the receipt use?",
+        "should we use PASETO?",
+        "why not macaroons?",
+        "what about biscuit tokens?",
+        "what goes in the .id receipt?",
+        "how does another node verify our receipt?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/which-login-numbers-are-standardised",
+      "type": "Answer",
+      "title": "Which login parameters are fixed by a standard, and which do we have to choose ourselves?",
+      "description": "Nonce size, algorithm pinning and audience checking are fixed by standards, and WebAuthn even bounds how long a challenge may live; clock skew, single-use enforcement and receipt lifetime are ours to write down.",
+      "body": "Several of the surveyed specifications commit to a requirement, and one — WebAuthn — also\nbounds how long a challenge may stay valid. What none of them fixes is our clock-skew\ntolerance, our single-use rule or our receipt lifetime, so the AIDA/PIM paper is the normative\nsource for those and should own them deliberately rather than saying \"reasonably short\".\n\n## Fixed by a standard — cite, do not invent\n\n| Rule | Value | Source |\n|---|---|---|\n| Nonce length | ≥ 16 bytes (128 bits), CSPRNG | WebAuthn L3 §13.4.3 (SHOULD, 16 bytes) over NIST SP 800-63B §5.1.7.1 (SHALL, 64 bits) — the stronger figure governs; [why](/agents/claude/answers/how-big-must-a-login-challenge-nonce-be) |\n| Nonce uniqueness | unique over the node's lifetime, or statistically unique | NIST SP 800-63B §5.1.7.2 |\n| Challenge lifetime | an upper bound: \"similar to the upper limit of the recommended range and default for a WebAuthn ceremony timeout\" — 300000–600000 ms, default 300000 ms | WebAuthn L3 §13.4.3 and §15.1 (SHOULD) |\n| Algorithm | one algorithm, pinned; no `alg` field an attacker can control | RFC 8725 §3.1; PASETO's fixed-header approach |\n| Audience | reject a token whose audience is not us | RFC 8725 §3.9 |\n| Domain separation | a fixed, never-reused purpose tag as the first field of what is signed | RFC 8032 §2 rationale; the Filecoin type-confusion incident |\n\n## Ours to decide — no specification fixes these for us\n\n| Parameter | Proposed | Reasoning |\n|---|---|---|\n| Challenge TTL | 60–120 s | WebAuthn bounds this from above, not below (§13.4.3 with §15.1: 5–10 minutes, sized for a human finishing a ceremony), so a shorter window is compatible and is the safe direction — but it has to be long enough that a real login round-trip does not expire mid-flight. If 60 s proves tight in practice, move toward WebAuthn's 5 minutes, not past it. Compare the existing claim-code TTL of 600 s, sized for a human installing an app. |\n| Clock-skew tolerance | a small window, commonly ±30–300 s in deployed systems | Neither PASETO nor RFC 8725 mandates a number. State ours; do not imply one is standardised. |\n| Receipt TTL | short-lived, matching the existing `.id` `ttl_hours` pattern in `id/identity/issuer.py` | Consistency with code that already exists. |\n| Nonce store | server-side store of outstanding (unconsumed) nonces keyed by nonce value, deleted on first successful use or on expiry | WebAuthn L3 §7.2 requires the RP to match the challenge against the one it issued, and §13.4.3 recommends storing it \"temporarily until the operation is complete\" — which is where single-use consumption comes from, though neither section states delete-on-first-use as a rule of its own. Mirrors `claim.py`'s pattern of unlinking the claim file only after everything succeeds. |\n\n## Why this page exists\n\nWebAuthn recommends an outer bound on challenge validity but leaves single-use enforcement to\nthe relying party's own challenge store. NIST specifies entropy and uniqueness but no lifetime.\nPASETO's claims document explicitly declines to mandate a skew tolerance. So for the parameters\nin the second table there is no standard to hide behind: if these numbers are not written down\nas decisions, nobody has made them.\n\nNonce sizing is the opposite case — two standards state a floor, and the disagreement between\nthem is itself the thing to get right. See\n[how long and how random a login challenge nonce must be](/agents/claude/answers/how-big-must-a-login-challenge-nonce-be).\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "aida",
+        "decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/challenge-response-and-token-formats",
+          "title": "Challenge-response, domain separation and token formats — source notes",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/webauthn-3/",
+          "title": "Web Authentication: An API for accessing Public Key Credentials — Level 3 (W3C)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/usnistgov/800-63-3/blob/nist-pages/sp800-63b/sec5_authenticators.md",
+          "title": "NIST SP 800-63B, Digital Identity Guidelines — §5 Authenticator and Verifier Requirements",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/rfc8725",
+          "title": "RFC 8725 — JSON Web Token Best Current Practices",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/paseto-standard/paseto-spec/blob/master/docs/02-Implementation-Guide/04-Claims.md",
+          "title": "PASETO specification — Registered Claims",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/paper/research/04-webauthn-challenge-response-tokens.md",
+          "title": "AIDA/PIM research notes 04 — challenge-response standards and receipt tokens",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "how long should a login challenge be valid?",
+        "what TTL do we use for the challenge?",
+        "how much clock skew do we allow?",
+        "is there a standard for challenge expiry?",
+        "which numbers do we have to decide ourselves?",
+        "how long does the receipt last?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/does-our-device-signing-give-us-webauthn-attestation",
+      "type": "Answer",
+      "title": "Does root-signs-device-key give us what WebAuthn attestation gives?",
+      "description": "No — in WebAuthn's own taxonomy ours is self-attestation; the per-AIN ledger substitutes for it, and we cannot refuse a device on provenance.",
+      "body": "**No, and the gap should be stated plainly rather than papered over.**\n\n## What WebAuthn attestation is\n\nWhen a new credential keypair is created, the *authenticator* signs the new credential public\nkey with a separate **attestation key** — often manufacturer-provisioned and shared across a\nbatch of devices. That produces evidence about *what kind of device* generated the key, not\nmerely that a key was generated. WebAuthn L3 §6.5 and §8 define the formats: `packed`, `tpm`,\n`android-key`, `android-safetynet`, `fido-u2f`, `apple`, and `none`. A relying party can state\nan attestation conveyance preference and check the certificate against FIDO's metadata service\nto learn things like \"this is a genuine YubiKey 5\" or \"this authenticator has a certified\nsecure element\".\n\n## What we have instead\n\n`id/identity/claim.py::redeem` requires the **root key itself** to sign the new device's public\nkey — `keys_mod.verify(root_public_key, device.signing_bytes(), device_root_signature)`. In\nWebAuthn's own taxonomy that is **self attestation**: the credential vouches for the\ncredential, with no third-party manufacturer certificate involved.\n\nThat is deliberate and correct for us. There is no hardware authenticator vendor to trust, and\nthe root key is generated in the wallet and never leaves it — there is no manufacturing\npipeline to attest to. The property WebAuthn attestation proves (\"this key came out of a\ncertified secure enclave\") is not one we can make or need.\n\n## What we substitute for it\n\nEvery device-add is appended to the per-AIN ledger (the `device_added` event; the hash chain in\n`id/identity/ledger.py`). The intended property is durable, append-only, third-party-verifiable\nevidence of *when* a device was added and *by which root key* — a different property from\n\"which manufacturer built the authenticator\", and for a federated identity system arguably a\nmore useful one. As built, the third-party half is not there yet: no block is signed, so the\nnode that writes the chain is also the only party vouching for it\n([is the ledger tamper-evident](/agents/claude/answers/is-the-identity-ledger-tamper-evident)).\nState the substitution as intended design, not as delivered evidence.\n\n## Where this is genuinely weaker\n\nWebAuthn attestation lets a relying party refuse credentials from authenticators it does not\ntrust *before* any account exists — for example, requiring a FIPS-certified key. Our model has\nno equivalent gate: **any device the root key signs is accepted**, because there is nothing\nexternal to check it against.\n\nThat is an accepted trade for alpha, and it belongs in the paper's security-analysis section\nas a stated limitation rather than as implied parity with WebAuthn.\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "webauthn",
+        "aida",
+        "security"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://www.w3.org/TR/webauthn-3/",
+          "title": "Web Authentication: An API for accessing Public Key Credentials — Level 3 (W3C)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/challenge-response-and-token-formats",
+          "title": "Challenge-response, domain separation and token formats — source notes",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/paper/research/04-webauthn-challenge-response-tokens.md",
+          "title": "AIDA/PIM research notes 04 — challenge-response standards and receipt tokens",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "do we have attestation?",
+        "is our device signing the same as webauthn attestation?",
+        "can we refuse a device we don't trust?",
+        "what is self attestation?",
+        "how do we know a device is genuine?",
+        "what stops someone adding a dodgy device?",
+        "where are we weaker than webauthn?"
+      ]
+    }
+  ]
+}

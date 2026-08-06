@@ -7,8 +7,14 @@ name = "aida-id"
 version = "0.1.0"
 description = ".id — signed identity files, AIN citizen numbers, trust ledger, and the visual card for AIDA OS"
 requires-python = ">=3.11"
+# `cryptography` and `rfc8785` are HARD dependencies, not extras: the v1
+# package (`aida_id`) has no HMAC fallback and no dev mode, so a missing
+# signing library is a fatal error and never a downgrade. The v0 package
+# (`identity`) keeps its own `full` extra below, unchanged.
 dependencies = [
     "pydantic>=2.7",
+    "cryptography>=42",
+    "rfc8785>=0.1.4",
 ]
 
 [project.optional-dependencies]
@@ -25,7 +31,12 @@ aida-id = "identity.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["identity*"]
+include = ["identity*", "aida_id*"]
 
 [tool.setuptools.package-data]
 identity = ["assets/*.html", "assets/*.png", "example.id"]
+
+[tool.pytest.ini_options]
+# `tests` is the v0 suite, `tests_v1` the AIDA-ID v1 conformance suite.
+# Both run from this directory; neither imports the other.
+testpaths = ["tests", "tests_v1"]

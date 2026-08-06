@@ -1,0 +1,583 @@
+{
+  "topic": "did-vc-key-transparency",
+  "source_file": "C:/Users/pirat/Desktop/paper/research/03-did-verifiable-credentials-key-transparency.md",
+  "pages": [
+    {
+      "space": "agents/claude",
+      "slug": "references/did-vc-key-transparency",
+      "type": "Reference",
+      "title": "Source notes: W3C DIDs, Verifiable Credentials, RFC 8785 and key transparency",
+      "description": "The source material behind the PIM card's issuer model, canonical signing bytes and ledger limitations, as the specs and papers stated it on 2026-08-04.",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "w3c",
+        "did",
+        "verifiable-credentials",
+        "key-transparency",
+        "rfc-8785",
+        "research-notes"
+      ],
+      "shelf_life": "concept",
+      "stale_after": "2027-02-03",
+      "sources": [
+        {
+          "resource": "https://www.w3.org/TR/vc-data-model-2.0/",
+          "title": "Verifiable Credentials Data Model v2.0 - W3C Recommendation",
+          "last_modified": "2025-05-15"
+        },
+        {
+          "resource": "https://www.w3.org/TR/vc-jose-cose/",
+          "title": "Securing Verifiable Credentials using JOSE and COSE",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/draft-ietf-oauth-sd-jwt-vc",
+          "title": "draft-ietf-oauth-sd-jwt-vc - SD-JWT-based Verifiable Digital Credentials (IETF OAuth WG, v18)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/did-1.0/",
+          "title": "Decentralized Identifiers (DIDs) v1.0 - W3C Recommendation",
+          "last_modified": "2022-07-19"
+        },
+        {
+          "resource": "https://w3c-ccg.github.io/did-key-spec/",
+          "title": "The did:key Method v0.9 - W3C Credentials Community Group",
+          "last_modified": null
+        },
+        {
+          "resource": "https://w3c-ccg.github.io/did-method-web/",
+          "title": "did:web Method Specification - W3C Credentials Community Group",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/info/rfc8785/",
+          "title": "RFC 8785 - JSON Canonicalization Scheme (JCS), IETF, June 2020",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/rfc8785",
+          "title": "RFC 8785 full text (datatracker)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc7493",
+          "title": "RFC 7493 - The I-JSON Message Format",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc8484",
+          "title": "RFC 8484 - DNS Queries over HTTPS (DoH)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.usenix.org/system/files/conference/usenixsecurity15/sec15-paper-melara.pdf",
+          "title": "CONIKS: Bringing Key Transparency to End Users - USENIX Security 2015",
+          "last_modified": null
+        },
+        {
+          "resource": "https://engineering.fb.com/2023/04/13/security/whatsapp-key-transparency/",
+          "title": "Deploying key transparency at WhatsApp - Meta Engineering",
+          "last_modified": "2023-04-13"
+        },
+        {
+          "resource": "https://github.com/facebook/akd",
+          "title": "facebook/akd - Auditable Key Directory library",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.nccgroup.com/research-blog/public-report-whatsapp-auditable-key-directory-akd-implementation-review/",
+          "title": "NCC Group - Public Report: WhatsApp Auditable Key Directory Implementation Review (review conducted August 2023, published 14 November 2023)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://blog.cloudflare.com/key-transparency/",
+          "title": "Cloudflare - auditing WhatsApp key transparency",
+          "last_modified": null
+        },
+        {
+          "resource": "https://ietf-wg-keytrans.github.io/draft-protocol/draft-ietf-keytrans-protocol.html",
+          "title": "draft-ietf-keytrans-protocol - Key Transparency Protocol (Internet-Draft)",
+          "last_modified": "2026-08-02"
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/draft-ietf-keytrans-architecture-03",
+          "title": "draft-ietf-keytrans-architecture-03",
+          "last_modified": null
+        },
+        {
+          "resource": "https://book.keybase.io/",
+          "title": "The Keybase Book - sigchains and the global Merkle root",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/keybase/proofs",
+          "title": "keybase/proofs",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/facebook/akd/blob/main/CHANGELOG.md",
+          "title": "facebook/akd CHANGELOG - release history (v0.11.0 dated 26 October 2023)",
+          "last_modified": null
+        }
+      ],
+      "questions": [],
+      "body": "Notes compiled 2026-08-04 from primary specs and papers, for the AIDA identity / PIM\npaper: the card format, the enrollment/login protocol, the canonical signing bytes, and\nthe federated trust model. This page is the saved source material. When an Answer built\non it goes stale, re-check against **this** page first rather than re-crawling the specs.\n\n**Why this page carries an explicit expiry of 2027-02-03**: everything here is either a\nfinalized standard or a published paper, except one thing — `draft-ietf-keytrans-protocol`\nwas published 2026-08-02 and expires 2027-02-03. That is the first date on which a claim\nin these notes is guaranteed to need re-checking.\n\n---\n\n## 1. The W3C Verifiable Credentials triangle\n\n**Verifiable Credentials Data Model v2.0**, W3C Recommendation, 15 May 2025. Shipped as\none of seven Recommendations together: VC Data Model 2.0, VC Data Integrity 1.0, Data\nIntegrity EdDSA Cryptosuites 1.0, Data Integrity ECDSA Cryptosuites 1.0, Securing\nVerifiable Credentials using JOSE and COSE (`vc-jose-cose`), Controlled Identifiers 1.0,\nand Bitstring Status List 1.0.\n\n### Roles\n\n- **Issuer** — asserts claims about a subject and transmits a credential to a holder.\n- **Holder** — possesses credentials, generates *presentations* from them for verifiers.\n- **Verifier** — receives and validates a credential or presentation.\n- **Verifiable Data Registry** — mediates creation and verification of identifiers, keys\n  and schemas (a DID method's registry, a revocation-status endpoint).\n\nThe split into an issuance step and a presentation step is deliberately contrasted with\nfederated/SSO models where the identity provider is online and in the loop at every login.\n\n### Data model fields, and our card's analogs\n\n| VC field | Purpose | Our analog |\n|---|---|---|\n| `@context` | Must include `https://www.w3.org/ns/credentials/v2` first; anchors term semantics | none — we are not JSON-LD |\n| `type` | Must include `VerifiableCredential` plus specific types | `kind` (human/agent), a much narrower analog |\n| `issuer` | Entity asserting the claims | the enrolling server (Discord guild id, https origin, onion address) — **under-specified in our model today** |\n| `credentialSubject` | Subject and the claims about it | the payload (AIN, devices, roles) |\n| `validFrom` / `validUntil` | Validity window | the `.id` session file has `issued_at`/`expires_at`; the **card itself** has no expiry, which is a deliberate choice worth stating |\n| `credentialStatus` | Machine-checkable revocation, e.g. Bitstring Status List | **no analog** — device revocation exists (`revoked_at` on `Device`), card revocation does not |\n| `proof` | The securing mechanism | our `signature` field |\n\nVCs and VPs must include `@context`, and `type` must include `VerifiableCredential`.\n\n### Two securing mechanisms\n\n1. **Embedded proofs / Data Integrity** — the `proof` is a graph node inside the\n   credential, using a named cryptosuite: `eddsa-rdfc-2019`, `ecdsa-rdfc-2019`,\n   `ecdsa-sd-2023` (selective disclosure over ECDSA), `bbs-2023` (BBS+ selective\n   disclosure with unlinkable presentations). Requires **RDF Dataset Canonicalization\n   (RDFC-1.0)**, a JSON-LD-aware canonicalization — much heavier than plain JSON\n   canonicalization.\n2. **Enveloping proofs / JOSE-COSE** (`vc-jose-cose`) — the payload is wrapped in a JWT\n   or COSE structure; the proof is external and the signed bytes are the literal compact\n   serialization, so there is no re-derivable-canonical-form problem at all.\n\n### SD-JWT VC\n\n`draft-ietf-oauth-sd-jwt-vc` (IETF OAuth WG Internet-Draft, version 18, active August\n2026), building on SD-JWT itself (RFC 9901). Media type `application/dc+sd-jwt`.\nStructure: an issuer-signed JWT whose payload replaces selectively-disclosable claims\nwith SHA-256 digests in an `_sd` array; each claim's actual salted value ships separately\nas a base64url \"Disclosure\"; an optional Key Binding JWT (KB-JWT) lets the holder prove\npossession of the credential's bound key at presentation time. Non-disclosable claims\n(`vct`, `iss`, `exp`) stay directly in the signed JWT. Verification: validate the issuer\nsignature, recompute the hash of each disclosed Disclosure, check it is present in `_sd`,\nthen verify the KB-JWT if a holder-binding key was registered.\n\nTrade-off summary: JSON-LD/Data Integrity is semantically rich and supports BBS+ style\nunlinkable selective disclosure, but needs RDFC-1.0 and network `@context` resolution (a\ncontext-poisoning footgun if unpinned). JWT-VC is much lighter — ordinary JWS, no RDF —\nbut loses fine-grained selective disclosure. SD-JWT VC sits between: JOSE-native, salted\ndigest disclosure, holder key binding, no RDF.\n\n---\n\n## 2. DID methods as issuer identity\n\n**DID Core**: Decentralized Identifiers (DIDs) v1.0, W3C Recommendation, 19 July 2022. A\nv1.1 Candidate Recommendation Snapshot exists (March 2026) but v1.0 is the stable thing\nto cite normatively. DID Resolution v1 is the companion.\n\nA DID document is an ordered map with `id` (required), `controller` (who may modify it),\n`verificationMethod` (verification material as `publicKeyJwk` per RFC 7517 or\n`publicKeyMultibase`), the relationship arrays `authentication`, `assertionMethod`,\n`keyAgreement`, `capabilityInvocation`, `capabilityDelegation`, plus `service` and\n`alsoKnownAs`. Normative: a verification method must not carry two verification material\nproperties for the same material. DID syntax is `did:<method-name>:<method-specific-id>`.\n\nThe `controller` / `verificationMethod` / relationship-array split is a more elaborate\nversion of our root-key -> device-subkey model: DID Core generalizes \"which key may do\nwhat\" into named relationships, where our card has one implicit relationship (root signs\ndevices) plus an ad hoc `roles`/`capabilities` block.\n\n### did:key\n\n`did:key:<multibase-value>` where\n`multibase-value = MULTIBASE(base58-btc, MULTICODEC(public-key-type, raw-public-key-bytes))`.\nEd25519 example: `did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK`. The DID\ndocument is derived deterministically from the identifier alone: parse scheme / method /\nmultibase, decode the multicodec header and raw key bytes, validate length and encoding,\ngenerate the verification methods and populate `authentication`, `assertionMethod`,\n`capabilityInvocation`, `keyAgreement`. No registry, no network call, fully offline. The\nmethod states its own trade-off: no key rotation and no revocation — the identifier *is*\nthe key, so a compromised key is a dead identifier, not a revocable one.\n\n### did:web\n\n`did:web:example.com` resolves by replacing colons with slashes, prepending `https://`,\nappending `/did.json` — the bare-domain case fetching\n`https://example.com/.well-known/did.json` over HTTPS GET. Path segments are\ncolon-delimited in the DID and slash-delimited in the URL:\n`did:web:w3c-ccg.github.io:user:alice` -> `https://w3c-ccg.github.io/user/alice/did.json`.\nResolution must verify the resolved document's `id` matches the DID being resolved and\nvalidate the `https://www.w3.org/ns/did/v1` context.\n\nWeaknesses documented by the spec itself: DNS resolution is a MITM surface absent DNSSEC\nor DNS-over-HTTPS (RFC 8484); the hosting server can log every resolution, so an issuer\nsees every verifier that ever checked a card; there is no built-in versioning or history\n(updates depend on whatever the hosting mechanism offers); and there is no specified\nauthentication for *who may update* the hosted document — did:web implicitly trusts\nwhoever can write to that web server.\n\nAs of 2026-08-04 there is no equally mature `did:onion` analog in the W3C CCG\nmethod registry. Our onion-address issuer (`id/identity/onion.py`, where the v3 address\n*is* an Ed25519 public key, proven by challenge-response over Tor) is structurally\ndid:key plus a liveness challenge.\n\n---\n\n## 3. Canonical serialization for signing — RFC 8785 (JCS)\n\nRFC 8785, JSON Canonicalization Scheme, IETF, June 2020. A deterministic transform from a\nparsed JSON value to a canonical byte sequence so hashing and signing repeat across\nindependent implementations:\n\n1. **Property ordering** — object properties sorted lexicographically by UTF-16 code unit\n   value, applied recursively. Array element order is preserved; only element contents are\n   canonicalized.\n2. **Numbers** — serialized per ECMA-262 section 7.1.12.1 (`ToString` applied to a\n   Number). JCS piggybacks on ECMAScript's IEEE-754 double-to-string rules (the\n   shortest-round-trip / Ryu-family algorithm in modern engines) instead of defining its\n   own number grammar.\n3. **Strings** — Unicode escaping per ECMAScript rules; ASCII control characters\n   U+0000-U+001F escaped as lowercase `\\uhhhh` except where a short escape exists\n   (`\\b \\t \\n \\f \\r`).\n4. **No insignificant whitespace** between JSON tokens.\n5. Output is **UTF-8**.\n\nInput must be restricted to **I-JSON** (RFC 7493) — notably every JSON number must be\nrepresentable as an IEEE-754 double without loss. Appendix D's own recommendation for\nvalues beyond double precision (64-bit integers, large amounts) is to carry them as JSON\n**strings**, not numbers.\n\n### The classic canonicalization bugs\n\n- **Underspecified number formatting** is historically the main source of\n  cross-implementation canonicalization failure: languages disagree on float\n  stringification (trailing zeros, exponent thresholds, `-0` vs `0`), so two \"canonical\"\n  producers emit different bytes, hash differently, and the signature check fails looking\n  exactly like tampering. JCS closes this by delegating to one fixed algorithm — but that\n  means every JCS library outside a JS runtime must reproduce ECMAScript double-to-string\n  semantics exactly, edge cases included.\n- **Lone surrogates and invalid Unicode** — malformed UTF-16 surrogate pairs can escape\n  differently across implementations, breaking signatures on adversarial or merely buggy\n  input.\n- **JSON-LD context resolution** (contrast, not JCS-specific) — RDFC-1.0 must resolve\n  `@context` documents, often over the network, before term identity is even defined, and\n  only then perform blank-node graph canonicalization. Substantially larger and more\n  bug-prone than JCS.\n- **Security consideration stated by RFC 8785 directly**: an application signing with JCS\n  must parse the JSON and verify I-JSON compliance, validate the data against its own\n  schema and semantics, and verify the signature — aborting if any step fails.\n  Canonicalization is a precondition for a signature to mean anything, not authentication\n  in itself.\n\n### What our implementation does today\n\n`id/identity/model.py` signs:\n\n```python\njson.dumps(payload, sort_keys=True, separators=(\",\", \":\"), ensure_ascii=True).encode()\n```\n\nThis is not JCS. It agrees with JCS on key ordering and whitespace, but it does not follow\nECMA-262 number-to-string semantics (Python's float formatting differs from JS at the\nedges), and `ensure_ascii=True` — while compatible with, indeed a superset of, what JCS\nrequires — is a Python-specific choice rather than a cited standard, so a Rust or JS\nrelying node has no spec to implement against, only our source. The wallet is JavaScript\nand the daemon is Python: two independent implementations that must agree byte-for-byte\nalready exist. That is the exact scenario JCS was written for.\n\n---\n\n## 4. Key transparency\n\n### CONIKS\n\nMelara, Blankstein, Bonneau, Felten, Freedman, \"CONIKS: Bringing Key Transparency to End\nUsers\", 24th USENIX Security Symposium, 2015, pp. 383-398 (Princeton, plus Stanford/EFF).\nA key verification service for end-to-end encrypted messaging whose point is that a user\nshould need only a contact's *username*, never a manually compared fingerprint.\n\n- Each provider keeps a **Merkle-tree key directory** binding usernames to public keys.\n- A **verifiable random function (VRF)** hides which leaf belongs to which username, so\n  walking the tree does not enumerate the user list, while any user can still efficiently\n  prove existence or non-existence of their own binding.\n- Users **self-monitor** their own binding over time (catching a provider that ever showed\n  someone else a different key under their name) and **collectively audit** the provider\n  for non-equivocation (catching a provider showing different directory states to\n  different users) by gossip — the Certificate Transparency idea applied to end-user keys.\n- Costs from the paper: self-monitoring under **20 kB/day** even at billions of users;\n  collectively auditing a provider for non-equivocation a constant **2.5 kB per provider\n  per day**.\n\n### WhatsApp Auditable Key Directory\n\n\"Deploying key transparency at WhatsApp\", Meta Engineering, 13 April 2023. Built on CONIKS\nand its successor SEEMless, with extensions from Parakeet — an evolution of CONIKS, not a\ndifferent architecture. An append-only Merkle-tree-shaped directory of public keys mapped\nto accounts, batched into **epochs** to absorb tens of thousands of key changes per\nminute; each epoch publishes audit proofs to public storage. The property it buys: any\nclient can confirm the *same* public key is shown to everyone contacting a given user,\nwhich is how a silent server-side key substitution is caught without users comparing\nsafety numbers. Two-pronged trust model: client-side self-monitoring plus independent\n**third-party auditors** verifying the directory only ever grows and never forks\n(Cloudflare being the first public one, under the name Plexi). The library is open source\nas `facebook/akd`. NCC Group's implementation review was **conducted in August 2023** (three\nconsultants, two weeks, 20 person-days) and **published on 14 November 2023**; the report\nrecords a retest a few weeks after the engagement that confirmed all findings were fixed, but\nnames no release. *Which akd release carried those fixes is unconfirmed.* The changelog entry\nfor v0.11.0 (26 October 2023) reads only \"error-handling for various edge-cases when performing\nakd_core verification\" plus a dependency bump and does not mention the review; the more\naudit-shaped items - VRF checks and public-key validation, a duplicate-entries check in\npublish, zeroize-on-drop for the expanded VRF private key - are in v0.10.0 (21 September 2023).\nDo not cite a version number as the fix release without confirming it.\n\n### IETF KEYTRANS\n\nThe Key Transparency Working Group's `draft-ietf-keytrans-protocol` (Internet-Draft,\npublished 2 August 2026, expires 3 February 2027, Standards Track intent), plus\n`draft-ietf-keytrans-architecture-03`. This is the CONIKS/WhatsApp lineage standardized\ninto a deployment-agnostic protocol. Roles: **Service Operator** (runs the log,\ndistributes keys), **Label Owner** (end user, authenticates their own key versions and\nmonitors for tampering), **Third-Party Manager** (optional, signs modifications to enforce\na policy independent of the operator), **Third-Party Auditor** (independently verifies\nappend-only-ness). The core structure is a **combined tree**: a **Log Tree**\n(left-balanced binary, chronological, giving CT-style append-only consistency proofs)\nmerged with a **Prefix Tree** (binary search tree keyed by VRF outputs over label-version\npairs, giving existence and non-existence proofs without leaking the label set). At\nregistration a label owner designates a starting position and verifies history by a\n**binary ladder search**; at lookup a client does a greatest-version or fixed-version\nsearch through the same structure; ongoing **monitoring** of any non-final-checkpoint\nentry is required so the log cannot later hide evidence of tampering. The WG explicitly\ndesigns for multiple independent deployments potentially sharing auditors.\n\n### Keybase\n\nEach Keybase user has a **sigchain**: an ordered, append-only list of self-signed\nstatements (key additions, device additions, identity proofs posted to third-party\naccounts), each link carrying a sequence number, a hash of the previous link, and a\nsignature — the same shape as our per-AIN hash chain in `id/identity/ledger.py`. The piece\nbeyond a bare per-user chain is a **global Merkle tree** the server periodically commits\nto, historically anchored into the Bitcoin blockchain for public unforgeable timestamping,\nwhich lets a client verify its own sigchain snapshot is consistent with what the server\nshowed everyone else. Without that global root, a malicious server hosting per-user chains\ncan show forked histories to different observers and nothing catches it locally.\n\n### Our per-AIN ledger against that bar\n\n| Property | Per-AIN hash chain (ours, today) | CONIKS / AKD / KEYTRANS |\n|---|---|---|\n| Tamper-evidence of one user's own history | Yes — hash chain, `verify_chain()` | Yes |\n| Detects a node showing **the same user** two different histories over time | Only if that user compares two exports by hand | Yes — that is what self-monitoring is |\n| Detects **equivocation** (different verifiers shown inconsistent views of the same directory) | **No** — no global root; two nodes could hold internally-valid, mutually-inconsistent chains for one AIN | Yes — global root, third-party auditors, gossip |\n| Privacy of the AIN list (can an outsider enumerate everyone?) | Not addressed — a chain file per AIN is presumably enumerable with node access | VRF-hidden labels: existence proofs without enumeration |\n| Cross-organization auditing | Not designed for it — each node's ledger is an island | KEYTRANS explicitly designs for shared auditors |\n| Implementation cost | Very low — append a JSON line, hash the previous one | Substantial — Merkle trees, VRFs, epoch batching, auditor protocol, monitoring windows |\n\nHonest framing: our ledger is a **self-audit** mechanism, not a **transparency** mechanism.\nMitigating context: each issuer in our federation is independently operated and already\nonly asserts locally-scoped trust, and the root key lives only in the wallet, so the\nhighest-value equivocation target — rebinding an AIN to a different root key — is\nstructurally impossible regardless of ledger transparency. Where equivocation does bite is\nthe device list and the trust-score history for an AIN at one issuer: an issuer could show\na compromised device as active to one verifier and revoked to another.\n\n---\n\n## 5. Recommendation recorded 2026-08-04\n\nThe card should be **VC-inspired, not VC-conformant**, deliberately shaped so a thin\nadapter could emit a real SD-JWT-VC later; and the signed bytes should be specified as\n`JCS(payload)` per RFC 8785, encoded UTF-8, with large integers carried as strings and\ntimestamps as ISO-8601 strings. `did:web` and `did:key` are cited as prior art and as\nsources of documented failure modes, not as APIs to implement. Full key transparency is\nnamed as future work, not alpha scope. These are recommendations recorded on 2026-08-04,\nnot decisions that have been taken.\n\n---\n\n## Full source list\n\n- Verifiable Credentials Data Model v2.0 — W3C Recommendation, 15 May 2025\n- Securing Verifiable Credentials using JOSE and COSE (`vc-jose-cose`)\n- draft-ietf-oauth-sd-jwt-vc — IETF OAuth WG, version 18, active August 2026, builds on RFC 9901\n- Decentralized Identifiers (DIDs) v1.0 — W3C Recommendation, 19 July 2022; v1.1 Candidate Recommendation Snapshot; DID Resolution v1\n- The did:key Method v0.9 — W3C CCG\n- did:web Method Specification — W3C CCG\n- RFC 8785 — JSON Canonicalization Scheme (JCS), June 2020\n- RFC 7493 — I-JSON Message Format\n- RFC 8484 — DNS Queries over HTTPS, cited by did:web as a DNS-MITM mitigation\n- CONIKS: Bringing Key Transparency to End Users — USENIX Security 2015\n- Deploying key transparency at WhatsApp — Meta Engineering, 13 April 2023\n- facebook/akd and its CHANGELOG; NCC Group public report, review conducted August 2023, published 14 November 2023; Cloudflare key transparency auditing\n- draft-ietf-keytrans-protocol (2 August 2026); draft-ietf-keytrans-architecture-03; KEYTRANS WG charter\n- Keybase documentation, keybase/proofs, The Keybase Book\n"
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/rfc-8785-canonical-json",
+      "type": "Answer",
+      "title": "What RFC 8785 (JCS) specifies as canonical JSON",
+      "description": "The five JCS transform rules, the I-JSON input constraint, and why unspecified canonicalization breaks signatures across languages.",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "rfc-8785",
+        "canonicalization",
+        "json",
+        "signing"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://www.rfc-editor.org/info/rfc8785/",
+          "title": "RFC 8785 - JSON Canonicalization Scheme (JCS), IETF, June 2020",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/rfc8785",
+          "title": "RFC 8785 full text (datatracker)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc7493",
+          "title": "RFC 7493 - The I-JSON Message Format",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/did-vc-key-transparency",
+          "title": "Source notes: W3C DIDs, VCs, RFC 8785 and key transparency (2026-08-04)",
+          "last_modified": "2026-08-04"
+        }
+      ],
+      "questions": [
+        "what is RFC 8785?",
+        "what is JCS?",
+        "what are canonical JSON bytes?",
+        "how do I make JSON that hashes identically in every language?",
+        "why does my signature verify in Python but not in JavaScript?",
+        "how should JSON be serialized before signing it?"
+      ],
+      "body": "RFC 8785, the JSON Canonicalization Scheme (IETF, June 2020), is a deterministic transform\nfrom a **parsed** JSON value to exactly one byte sequence, so that independent\nimplementations sign and hash identical bytes.\n\n## The transform\n\n1. **Property ordering.** Object properties are sorted lexicographically by **UTF-16 code\n   unit** value, applied recursively. **Array order is preserved** — arrays are never\n   reordered, only their elements recursively canonicalized.\n2. **Numbers.** Serialized per ECMA-262 section 7.1.12.1 (`ToString` applied to a Number).\n   JCS defines no number grammar of its own; it borrows ECMAScript's IEEE-754\n   double-to-string rules — the shortest-round-trip (Ryu family) algorithm modern JS\n   engines use.\n3. **Strings.** Unicode escaping per ECMAScript rules. ASCII control characters\n   U+0000-U+001F are escaped as lowercase `\\uhhhh`, except where a short JSON escape\n   exists (`\\b`, `\\t`, `\\n`, `\\f`, `\\r`).\n4. **No insignificant whitespace.** No whitespace is emitted between JSON tokens.\n5. **UTF-8** output.\n\n## The input constraint, and the large-number rule\n\nJCS input must be **I-JSON** (RFC 7493). The binding practical limit is that every JSON\nnumber must survive an IEEE-754 double round trip without loss. RFC 8785's own Appendix D\nrecommends carrying values beyond double precision — 64-bit integers, sequence numbers,\nlarge monetary amounts — as JSON **strings** rather than numbers. If a field could ever\ngrow past 2^53, make it a string before it is ever signed.\n\n## Why the standard exists\n\nUnderspecified number formatting is historically *the* source of cross-implementation\ncanonicalization bugs. Languages disagree on how they stringify floats — trailing zeros,\nthe threshold at which exponent notation kicks in, `-0` versus `0` — so two producers that\nboth believe they emit canonical JSON emit different bytes, hash to different digests, and\nthe signature check fails in a way that looks exactly like tampering but is a formatting\nbug. JCS closes the hole by delegating to one fixed algorithm; the cost is that every JCS\nlibrary outside a JavaScript runtime must reproduce ECMAScript double-to-string semantics\nexactly, edge cases included. A second, quieter divergence is malformed UTF-16: lone\nsurrogates can escape differently across implementations and silently break signatures.\n\n## Canonicalization is not authentication\n\nRFC 8785's security considerations require three separate steps of an application that\nsigns with JCS: parse the JSON and verify it is I-JSON; validate the data against the\napplication's own schema and semantics; verify the signature. If any of them fails the\noperation must be aborted. Canonical bytes only make a signature *meaningful* — field\ntypes, required fields and value ranges must still be checked independently, both before\nsigning and before trusting a verified signature.\n\n## Not this\n\nDo not reach for RDF Dataset Canonicalization (RDFC-1.0), the JSON-LD canonicalization the\nW3C Data Integrity proof suites require. It must resolve `@context` documents — often over\nthe network — before term identity is even defined, then perform blank-node graph\ncanonicalization. It is a far larger and more fragile surface than JCS, for no benefit to a\nplain JSON object.\n\nRelated: [whether our own signing bytes are JCS](/agents/claude/answers/our-signing-bytes-vs-rfc-8785)."
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/our-signing-bytes-vs-rfc-8785",
+      "type": "Answer",
+      "title": "Our card's signing bytes are not RFC 8785 canonical",
+      "description": "Sorted-compact json.dumps is not JCS; what diverges, why it matters with a JS wallet and a Python daemon, and the four changes that would close it.",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "rfc-8785",
+        "canonicalization",
+        "signing",
+        "gap"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://www.rfc-editor.org/info/rfc8785/",
+          "title": "RFC 8785 - JSON Canonicalization Scheme (JCS), IETF, June 2020",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/did-vc-key-transparency",
+          "title": "Source notes: W3C DIDs, VCs, RFC 8785 and key transparency (2026-08-04)",
+          "last_modified": "2026-08-04"
+        }
+      ],
+      "questions": [
+        "do we use RFC 8785?",
+        "is json.dumps sort_keys the same as JCS?",
+        "what bytes does the card actually sign?",
+        "is our canonicalization spec compliant?",
+        "will the JS wallet and the Python daemon agree on a signature?",
+        "do we need to change how we sign the card?"
+      ],
+      "body": "No. `id/identity/model.py` currently signs\n\n```python\njson.dumps(payload, sort_keys=True, separators=(\",\", \":\"), ensure_ascii=True).encode()\n```\n\nwhich is \"sorted-keys compact JSON via Python's standard library\". It happens to agree\nwith [RFC 8785 JCS](/agents/claude/answers/rfc-8785-canonical-json) on key ordering and on\nemitting no whitespace, and it is self-consistent. It is not JCS.\n\n## What diverges\n\n- **Number formatting.** JCS mandates ECMA-262 `ToString`-for-Number semantics. Python's\n  `json` float formatting differs at the edges — large integers, floats near precision\n  boundaries. Today nothing in the payload exercises that difference, which is exactly why\n  it would fail late and confusingly.\n- **`ensure_ascii=True`.** Escaping every non-ASCII character as `\\uXXXX` is a\n  Python-specific choice, not a cited rule: a non-Python verifier has no spec to implement\n  against, only our source code. It is also a live divergence rather than a stylistic one.\n  JavaScript's `JSON.stringify` emits raw UTF-8 for the same characters, so the wallet and\n  the daemon already produce **different bytes** for any signed field containing a\n  non-ASCII character — a display name, a device label, an agreement label. It has not\n  bitten yet only because the one browser-signed blob is all ASCII; see\n  [what the card signature actually covers](/agents/claude/answers/what-does-the-card-signature-actually-cover)\n  for the measured detail.\n\n## Why it matters now, not later\n\nThe wallet is JavaScript and the daemon is Python. Two independent implementations that\nmust agree byte-for-byte **already exist**. That is not a theoretical future concern, it is\nthe precise scenario RFC 8785 was written to make safe. A mismatch surfaces as a signature\nthat fails to verify, which reads as tampering rather than as a serialization bug — the\nworst possible failure mode for a format whose entire selling point is that anyone can\nimplement it.\n\n## What closing it takes\n\n1. **Adopt or vendor a real JCS implementation on both sides** rather than trusting two\n   sets of `json.dumps` parameters to stay equivalent forever. `canonicalize` on npm covers\n   the JavaScript side. Which Python JCS library to adopt is an open choice and has not been\n   decided.\n2. **Route large or precise integers through strings.** `trust_score` (0-10) and\n   `enrolled_year` are small and safe as numbers. Anything that could reach 64-bit range —\n   ledger sequence numbers, timestamps-as-integers — should be a string, per RFC 8785\n   Appendix D, sidestepping double-precision round-trip risk instead of relying on every\n   implementation getting Number-to-String right.\n3. **Keep timestamps as ISO-8601 strings.** Already true of `issued_at`, `expires_at`,\n   `added_at`. It is JCS-safe and should be stated as a deliberate choice, not left looking\n   accidental.\n4. **State the rule normatively**, in one sentence: the bytes signed are `JCS(payload)` per\n   RFC 8785, encoded UTF-8. That single sentence is what lets a third party reproduce the\n   signing input without reading our source, which is the difference between \"a format\n   anyone can make\" as an aspiration and as a fact.\n\nThe signature envelope itself does not need to change: keep the detached\n`{\"version\", \"payload\", \"signature\"}` shape rather than switching to compact JWS. It stays\nlegible for a normative file format and it cites RFC 8785 directly instead of dragging in\nJOSE conventions for the same practical effect.\n\n## Status\n\nRecorded on 2026-08-04 as a recommendation, in\n[the source notes](/agents/claude/references/did-vc-key-transparency). It is a real,\nnamed implementation gap between the docs and RFC-grade canonicalization — not a change\nthat has been made. Check the current state of `id/identity/model.py` before assuming\neither way."
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-not-w3c-verifiable-credentials",
+      "type": "Answer",
+      "title": "Why the identity card is VC-inspired but not a W3C Verifiable Credential",
+      "description": "The issuer/holder/verifier shape is exactly ours; the JSON-LD and JOSE machinery is not, and SD-JWT-VC is the adapter target rather than the conformance goal.",
+      "tags": [
+        "identity",
+        "pim",
+        "verifiable-credentials",
+        "w3c",
+        "sd-jwt",
+        "design-decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://www.w3.org/TR/vc-data-model-2.0/",
+          "title": "Verifiable Credentials Data Model v2.0 - W3C Recommendation",
+          "last_modified": "2025-05-15"
+        },
+        {
+          "resource": "https://www.w3.org/TR/vc-jose-cose/",
+          "title": "Securing Verifiable Credentials using JOSE and COSE",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/draft-ietf-oauth-sd-jwt-vc",
+          "title": "draft-ietf-oauth-sd-jwt-vc - SD-JWT-based Verifiable Digital Credentials (IETF OAuth WG, v18)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/did-vc-key-transparency",
+          "title": "Source notes: W3C DIDs, VCs, RFC 8785 and key transparency (2026-08-04)",
+          "last_modified": "2026-08-04"
+        }
+      ],
+      "questions": [
+        "why not just use verifiable credentials?",
+        "is our card a W3C VC?",
+        "should the card be a verifiable credential?",
+        "why aren't we using JSON-LD?",
+        "why did we invent our own format instead of using a standard?",
+        "what's the difference between our card and a VC?"
+      ],
+      "body": "Because the **shape** of Verifiable Credentials is right and the **machinery** is wrong for\nwhat we are building.\n\n## The shape is a direct match\n\nVC Data Model 2.0 (W3C Recommendation, 15 May 2025) defines a three-party ecosystem plus a\nregistry: an **issuer** asserts claims about a subject and hands a credential to a\n**holder**; the holder makes *presentations* from it for a **verifier**; a **verifiable\ndata registry** mediates identifiers, keys and schemas. Our card is that triangle exactly —\nthe enrolling server (Discord community, https origin, onion address) issues, the wallet\nholding the root key holds, any relying node checking a login verifies. The split into an\nissuance step and a presentation step, deliberately unlike SSO where the identity provider\nis online at every login, is the property we want. That is why VC is worth citing at all.\nOne honest caveat: the issuer's own identity is still under-specified in our model.\n\n## The machinery is not\n\nVC 2.0 offers two securing mechanisms and neither fits:\n\n- **Data Integrity / embedded proofs** (`eddsa-rdfc-2019`, `ecdsa-sd-2023`, `bbs-2023`)\n  require **RDF Dataset Canonicalization (RDFC-1.0)** — a JSON-LD-aware canonicalization\n  that resolves `@context` documents, often over the network, before it can define term\n  identity. Heavy, historically bug-prone, and a network-context-resolution trust problem\n  in a wallet that must work offline in a browser.\n- **Enveloping proofs / `vc-jose-cose`** are much lighter — ordinary JWS, no RDF — but\n  still carry JSON-LD context requirements in the payload shape plus a spec surface\n  (context resolution, `@type` versus `type` aliasing, status-list bitstrings) that alpha\n  does not need.\n\nBoth cost the one property we most need: a normative file format simple enough that a third\nparty can write a validator from the spec text alone. \"A format anyone can make\" is the\nproject's stated goal, and it is incompatible with dragging in JSON-LD's context-resolution\ntrust model.\n\n## SD-JWT VC is the nearest standard, and the adapter target\n\n`draft-ietf-oauth-sd-jwt-vc` (IETF OAuth WG, v18, active August 2026, on RFC 9901) is\nstructurally closest to what a `.id` file already is: an issuer-signed JWT payload, salted\nper-claim digests in an `_sd` array with disclosures shipped alongside, and an optional Key\nBinding JWT proving holder possession at presentation time — no RDF anywhere. We should not\nadopt its selective-disclosure hashing for v1; per-field salts and `_sd` digest arrays\nsolve a problem alpha does not have, since our public/private split is a server-side\nprojection (`public_record()`) rather than holder-controlled disclosure. But it is the\nright answer to \"why didn't you just use VCs\", and it is what an interop adapter should\ntarget first.\n\n## What that buys, concretely\n\nKeep `IdPayload`/`IdentityFile` as our own normative schema, and keep the field set\nmechanically mappable onto SD-JWT-VC claims — `iss`, `sub`, `vct`, `_sd`, `cnf` for key\nbinding — so we never paint ourselves into a corner where AIN, issuer and device key cannot\nbe re-expressed later. Compatibility is a deliberate later adapter, not something baked\ninto v1 and not a claim of conformance we have not earned.\n\nDIDs are refused for the same reason and answered separately:\n[an https URL as issuer](/agents/claude/answers/https-url-as-issuer-did-web) and\n[a public key as identity](/agents/claude/answers/public-key-as-identity-did-key). DIDs\nsolve \"how do you name a decentralized identifier\", which the AIN plus its Crockford-base32\nchecksum already solves; VCs solve \"how do you sign claims about a subject\", which the card\nalready does."
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/https-url-as-issuer-did-web",
+      "type": "Answer",
+      "title": "Using an https URL as an issuer identity, and how it fails (did:web)",
+      "description": "did:web is the standardized form of issuer-is-a-URL; its four documented weaknesses apply unchanged to any https-origin issuer.",
+      "tags": [
+        "identity",
+        "pim",
+        "did",
+        "did-web",
+        "trust-model",
+        "security"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://w3c-ccg.github.io/did-method-web/",
+          "title": "did:web Method Specification - W3C Credentials Community Group",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/did-1.0/",
+          "title": "Decentralized Identifiers (DIDs) v1.0 - W3C Recommendation",
+          "last_modified": "2022-07-19"
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc8484",
+          "title": "RFC 8484 - DNS Queries over HTTPS (DoH)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/did-vc-key-transparency",
+          "title": "Source notes: W3C DIDs, VCs, RFC 8785 and key transparency (2026-08-04)",
+          "last_modified": "2026-08-04"
+        }
+      ],
+      "questions": [
+        "can a website be an identity?",
+        "what is did:web?",
+        "is 'the issuer is a URL' a real pattern or did we invent it?",
+        "what's wrong with using a domain name as an issuer?",
+        "what are the risks of trusting an https origin as an issuer?"
+      ],
+      "body": "Yes, and it is a standardized pattern with documented failure modes — which means we can\ncite it rather than invent it, and inherit its caveats rather than rediscover them.\n\n## The construction\n\n`did:web` (W3C Credentials Community Group) resolves an identifier by string surgery on a\nURL: replace colons with slashes, prepend `https://`, append `/did.json`, and fetch it over\nHTTPS. The bare-domain case is special-cased into the well-known path, so\n`did:web:example.com` fetches `https://example.com/.well-known/did.json`. Path segments are\ncolon-delimited in the identifier and slash-delimited in the URL:\n`did:web:w3c-ccg.github.io:user:alice` becomes\n`https://w3c-ccg.github.io/user/alice/did.json`. A resolver must verify that the resolved\ndocument's `id` matches the DID it asked for, and validate the `https://www.w3.org/ns/did/v1`\ncontext.\n\n## The four weaknesses, stated by the spec itself\n\n1. **DNS is a MITM surface.** Without DNSSEC or DNS-over-HTTPS (RFC 8484), whoever can\n   answer the DNS query decides which server you trust as the issuer.\n2. **The issuer sees every verification.** The hosting web server logs every resolution, so\n   an issuer learns every verifier that ever checked a card — a privacy leak that does not\n   exist when the identifier is self-certifying.\n3. **No versioning, no history.** There is no built-in notion of \"what did this document\n   say last month\". Whatever history exists is whatever the hosting mechanism happens to\n   provide, such as git if the file is served from a repo.\n4. **No update authentication.** The spec defines no mechanism for *who is allowed to\n   change* the hosted document. `did:web` implicitly trusts whoever can write to that web\n   server.\n\n## What this means for our federation\n\nAn https-origin issuer in our design is exactly this pattern, and is therefore only as\ntrustworthy as (a) TLS and domain ownership, and (b) the operational security of whoever\ncan write to that origin. The consequence to carry into the security-analysis section: an\nhttps-URL issuer supplies **no cryptographic continuity across time**. The origin can\nchange hands, be re-pointed, or be rewritten, and nothing in the identifier notices. If\ncontinuity matters, something else — our ledger — has to supply it.\n\nThe two alternatives with different trade-offs are\n[a self-certifying key as the issuer](/agents/claude/answers/public-key-as-identity-did-key),\nwhich has no DNS or hosting dependency at all but cannot rotate, and an onion address,\nwhich is structurally the self-certifying case plus a liveness challenge over Tor. As of\n2026-08-04 no comparably mature `did:onion` method existed in the CCG registry, so that\nthird leg is ours to describe rather than cite."
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/public-key-as-identity-did-key",
+      "type": "Answer",
+      "title": "A public key as its own identity, and why it can never rotate (did:key)",
+      "description": "did:key derives a whole DID document offline from the key bytes alone, and pays for it by having no rotation and no revocation.",
+      "tags": [
+        "identity",
+        "pim",
+        "did",
+        "did-key",
+        "keys",
+        "rotation"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://w3c-ccg.github.io/did-key-spec/",
+          "title": "The did:key Method v0.9 - W3C Credentials Community Group",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/did-1.0/",
+          "title": "Decentralized Identifiers (DIDs) v1.0 - W3C Recommendation",
+          "last_modified": "2022-07-19"
+        },
+        {
+          "resource": "alex://agents/claude/references/did-vc-key-transparency",
+          "title": "Source notes: W3C DIDs, VCs, RFC 8785 and key transparency (2026-08-04)",
+          "last_modified": "2026-08-04"
+        }
+      ],
+      "questions": [
+        "can a public key be an identity on its own?",
+        "what is did:key?",
+        "what is a self-certifying identifier?",
+        "why can't the root key be rotated?",
+        "why do we need device subkeys?",
+        "what happens to an identity if its key is a compromised?"
+      ],
+      "body": "Yes — and the price is that the identity dies with the key.\n\n## The construction\n\n`did:key:<multibase-value>`, where\n\n```\nmultibase-value = MULTIBASE(base58-btc, MULTICODEC(public-key-type, raw-public-key-bytes))\n```\n\nAn Ed25519 example is\n`did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK`. The whole DID document is\nderived **deterministically from the identifier alone**: parse scheme, method and multibase;\ndecode the multicodec header and the raw key bytes; validate key length and encoding;\ngenerate the verification methods and populate `authentication`, `assertionMethod`,\n`capabilityInvocation` and `keyAgreement`. No registry, no network call, works offline, and\ntwo implementations that follow the rules produce the same document.\n\n## The trade-off the method states about itself\n\n`did:key` supports **no key rotation and no revocation**. The identifier *is* the key, so\nthere is nowhere to publish \"that key is dead\" — a compromised key produces a dead\nidentifier, not a revocable one. Everything a registry-backed method buys you (history,\nrotation, status) is what you gave up to get offline determinism.\n\n## Why this matters for the card\n\nOur root key has exactly this property. That is why the card needs **device subkeys**: the\nroot signs device keys, so devices can be added and revoked without touching the identity,\nwhile the root itself — like a `did:key` — cannot rotate without minting a new AIN. DID\nCore's `controller` plus `verificationMethod` plus the relationship arrays\n(`authentication`, `assertionMethod`, `keyAgreement`, `capabilityInvocation`,\n`capabilityDelegation`) are the standard's more elaborate answer to \"what is a device\nsubkey allowed to do\", where the card today has one implicit relationship (root signs\ndevices) plus an ad hoc roles and capabilities block. Worth citing as prior art even\nwithout adopting the full relationship-array machinery.\n\nA Tor v3 onion address is the same idea in a different coat: the address *is* an Ed25519\npublic key, so proving control of it is a challenge-response against that key — a\nself-certifying identifier plus a liveness check.\n\nSee also [what happens when a root key is compromised](/agents/claude/answers/revoking-a-compromised-root-key)\nand [the URL-shaped alternative](/agents/claude/answers/https-url-as-issuer-did-web)."
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/per-ain-ledger-vs-key-transparency",
+      "type": "Answer",
+      "title": "Our per-AIN ledger is self-audit, not key transparency",
+      "description": "The hash chain proves one history was never rewritten; it cannot catch an issuer showing different verifiers different device or trust histories.",
+      "tags": [
+        "identity",
+        "pim",
+        "ledger",
+        "key-transparency",
+        "security",
+        "limitation"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://www.usenix.org/system/files/conference/usenixsecurity15/sec15-paper-melara.pdf",
+          "title": "CONIKS: Bringing Key Transparency to End Users - USENIX Security 2015",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/draft-ietf-keytrans-architecture-03",
+          "title": "draft-ietf-keytrans-architecture-03",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/did-vc-key-transparency",
+          "title": "Source notes: W3C DIDs, VCs, RFC 8785 and key transparency (2026-08-04)",
+          "last_modified": "2026-08-04"
+        }
+      ],
+      "questions": [
+        "does our ledger give key transparency?",
+        "is the hash chain enough?",
+        "can an issuer lie to different verifiers?",
+        "what stops a node showing two different histories?",
+        "what's the weakness in our identity ledger?",
+        "do we need CONIKS?",
+        "is our hash chain a transparency log?"
+      ],
+      "body": "No. The per-AIN hash chain in `id/identity/ledger.py` is a **self-audit** mechanism — it\nproves a history was never rewritten. It is not a **transparency** mechanism in the\nCONIKS/KEYTRANS sense, because nothing in it catches an issuer telling different verifiers\ndifferent things about the same AIN.\n\n| Property | Per-AIN hash chain (ours) | CONIKS / WhatsApp AKD / KEYTRANS |\n|---|---|---|\n| Tamper-evidence of one user's own history | Partial — `verify_chain()` links the blocks, but no block is signed and deleting the newest block is [not detected](/agents/claude/answers/is-the-identity-ledger-tamper-evident) | Yes |\n| Detects the same user being shown two different histories over time | Only if that user manually compares two exports | Yes — that is what self-monitoring is |\n| Detects **equivocation** — different verifiers shown inconsistent views | **No** | Yes — global root, third-party auditors, gossip |\n| Prevents enumeration of the whole AIN list | Not addressed | VRF-hidden labels give existence proofs without enumeration |\n| Cross-organization auditing | Not designed for it; each node's ledger is an island | Explicitly designed for shared auditors |\n| Implementation cost | Append a JSON line, hash the previous one | Merkle trees, VRFs, epoch batching, auditor protocol, monitoring windows |\n\n## What the design intends to protect\n\nThe highest-value equivocation target is the root-key binding, and the design puts it out of\nreach: root-key custody lives only in the wallet, so an enrolment channel is not supposed to\nbe able to rebind an AIN to a new key. **That is the design rule, not the current\nbehaviour.** Deleting the node's `citizens.json` rebinds the same AIN to a different root\nkey with no rotation event, measured against the shipped code — see\n[what stops an AIN being rebound to a different root key](/agents/claude/answers/what-stops-an-ain-being-rebound-to-a-new-key).\nUntil that binding is enforced cryptographically, the argument below is about the intended\ndesign rather than about what runs today.\n\nThe federation is likewise *designed* so that each issuer is independently operated and\nasserts only locally-scoped trust (identity is meant to transfer between issuers; trust is\nnot), so a dishonest issuer damages its own local trust relationships rather than corrupting\na global directory the way an equivocating WhatsApp-scale server could. No issuer federation\nhas been built yet, so that is a property to preserve, not one to claim as achieved.\n\n## What is genuinely exposed\n\nThe **device list** and the **trust-score history** for a given AIN at a given issuer. An\nissuer could in principle show a compromised device as still active to one verifier and\nrevoked to another, and nothing in the current design detects it. Two nodes could each hold\nan internally valid, mutually inconsistent chain for the same AIN.\n\n## How to state it\n\nAs a named limitation, not a gloss. Full key transparency — Merkle-tree directory,\nthird-party auditors, VRF-hidden labels — is explicit **future work, not alpha scope**,\nconsistent with the project's own alpha-scope rule. Understating this gap in a document\nmaking security claims is a credibility risk; naming it is not.\n[What a global Merkle root would add](/agents/claude/answers/global-merkle-root-vs-hash-chain)\nis the mechanism that would close it."
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/global-merkle-root-vs-hash-chain",
+      "type": "Answer",
+      "title": "What a global Merkle root adds over a per-user hash chain",
+      "description": "A hash chain proves your own history is unrewritten; only a shared root that everyone checks against proves the server told everyone the same story.",
+      "tags": [
+        "identity",
+        "crypto",
+        "key-transparency",
+        "merkle",
+        "coniks",
+        "keybase",
+        "equivocation"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://www.usenix.org/system/files/conference/usenixsecurity15/sec15-paper-melara.pdf",
+          "title": "CONIKS: Bringing Key Transparency to End Users - USENIX Security 2015",
+          "last_modified": null
+        },
+        {
+          "resource": "https://book.keybase.io/",
+          "title": "The Keybase Book - sigchains and the global Merkle root",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/keybase/proofs",
+          "title": "keybase/proofs",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/did-vc-key-transparency",
+          "title": "Source notes: W3C DIDs, VCs, RFC 8785 and key transparency (2026-08-04)",
+          "last_modified": "2026-08-04"
+        }
+      ],
+      "questions": [
+        "why isn't an append-only hash chain enough?",
+        "what is equivocation?",
+        "what does Keybase do that a plain hash chain doesn't?",
+        "what is a sigchain?",
+        "what is key transparency actually solving?",
+        "how do you prove a server told everyone the same thing?"
+      ],
+      "body": "A per-user hash chain proves **one** thing: this history was not rewritten. It cannot prove\nthat the history *you* were shown is the history *everyone else* was shown. Closing that\ngap is what key transparency is for, and the mechanism is a root that many parties check\nagainst the same value.\n\n## The gap, concretely\n\nKeybase gives each user a **sigchain**: an ordered, append-only list of self-signed\nstatements — key additions, device additions, identity proofs — each link carrying a\nsequence number, the hash of the previous link, and a signature. That is the same shape as\na per-AIN ledger. On its own it is defeated by a server that keeps *two* internally valid\nchains for one user and shows one to each of two observers. Every signature verifies. Every\nhash links. Nothing local catches it. That is **equivocation**.\n\nKeybase's answer is a **global Merkle tree** the server periodically commits to — and\nhistorically anchored into the Bitcoin blockchain for public, unforgeable timestamping — so\na client can check that its own sigchain snapshot is consistent with what the server\npublished to everyone. The chain proves integrity; the shared root proves non-equivocation.\n\n## CONIKS, the academic form\n\nCONIKS (Melara, Blankstein, Bonneau, Felten, Freedman, USENIX Security 2015) generalizes\nthis for messaging keys, with the goal that a user needs only a contact's **username**, never\na manually compared fingerprint:\n\n- Each provider maintains a **Merkle-tree key directory** binding usernames to public keys.\n- A **verifiable random function** hides which leaf belongs to which username, so walking\n  the tree does not enumerate the user list, while any user can still efficiently prove\n  existence *or non-existence* of their own binding.\n- Users **self-monitor** their own binding over time, catching a provider that ever showed\n  someone else a different key under their name.\n- Users and providers **collectively audit** for non-equivocation by gossiping directory\n  states — Certificate Transparency's idea applied to end-user keys.\n\nThe costs are the reason this is practical rather than academic: self-monitoring runs under\n**20 kB per day** even for a provider with billions of users, and collectively auditing a\nprovider for non-equivocation costs a constant **2.5 kB per provider per day**.\n\n## What you pay\n\nEverything above the hash chain: Merkle directory maintenance, VRF evaluation and proofs,\nepoch batching, an auditor protocol, and a monitoring window clients must actually honour.\nA per-user chain is one appended line and one hash. That gap in implementation cost is the\nwhole reason to be deliberate about\n[which property we actually have today](/agents/claude/answers/per-ain-ledger-vs-key-transparency)."
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/revoking-a-compromised-root-key",
+      "type": "Answer",
+      "title": "There is no defined way to revoke a card whose root key is compromised",
+      "description": "Device revocation exists; card revocation does not, and whether AIN-loss-on-root-compromise is the intended design remains an open decision.",
+      "tags": [
+        "identity",
+        "pim",
+        "revocation",
+        "keys",
+        "security",
+        "open-question"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://www.w3.org/TR/vc-data-model-2.0/",
+          "title": "Verifiable Credentials Data Model v2.0 - W3C Recommendation",
+          "last_modified": "2025-05-15"
+        },
+        {
+          "resource": "https://w3c-ccg.github.io/did-key-spec/",
+          "title": "The did:key Method v0.9 - W3C Credentials Community Group",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/did-vc-key-transparency",
+          "title": "Source notes: W3C DIDs, VCs, RFC 8785 and key transparency (2026-08-04)",
+          "last_modified": "2026-08-04"
+        }
+      ],
+      "questions": [
+        "what happens if someone steals my root key?",
+        "can a card be revoked?",
+        "how do I kill a compromised identity?",
+        "do we have credential revocation?",
+        "is there a way to invalidate an AIN?"
+      ],
+      "body": "**Open gap, stated as such.** Device revocation exists — `Device` carries `revoked_at` — but\nthere is no defined mechanism for revoking the *card itself* when the root key is\ncompromised, and the card has no expiry either.\n\n## What the standards do here\n\n- VC Data Model 2.0 has `credentialStatus`, a machine-checkable revocation pointer, with\n  Bitstring Status List 1.0 as the concrete mechanism shipped alongside it. Our card has no\n  analog of that field.\n- `did:key` has the identical limitation by construction and says so: the identifier *is*\n  the key, so a compromised key yields a dead identifier rather than a revocable one. Any\n  self-certifying identifier inherits this, ours included — see\n  [why a self-certifying key cannot rotate](/agents/claude/answers/public-key-as-identity-did-key).\n\nSo the gap is real but not exotic: it is the standard price of a self-certifying identifier,\nand the standard mitigation is a status mechanism the issuer publishes and verifiers check.\n\n## The decision that has not been made\n\nTwo coherent positions, and the paper has to pick one out loud rather than leave it implicit:\n\n1. **AIN-loss-on-root-compromise is the intended design** — a stolen root key means\n   re-enrollment under a new AIN, mitigated only by whatever recovery path exists\n   (mnemonic and/or social recovery). Simple, honest, and consistent with the identifier\n   being the key.\n2. **Add a status mechanism** — something `credentialStatus`-shaped that lets an issuer\n   publish \"this card is dead\" and lets a verifier check it. This buys revocation and costs\n   a live registry lookup at verification time, which cuts against offline verification.\n\nThis was recorded on 2026-08-04 as a gap to name in the security analysis, and which way it\ngoes has not been settled. Anyone answering this question from a later state of the\nproject should check `id/` and the PIM docs before assuming nothing has changed."
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/key-transparency-in-production",
+      "type": "Answer",
+      "title": "Is anyone actually running key transparency in production?",
+      "description": "WhatsApp runs a CONIKS-derived Auditable Key Directory at messenger scale, independently audited, with Cloudflare as its first public auditor.",
+      "tags": [
+        "identity",
+        "key-transparency",
+        "keytrans",
+        "whatsapp",
+        "ietf",
+        "deployment"
+      ],
+      "shelf_life": "vendor-fact",
+      "sources": [
+        {
+          "resource": "https://engineering.fb.com/2023/04/13/security/whatsapp-key-transparency/",
+          "title": "Deploying key transparency at WhatsApp - Meta Engineering",
+          "last_modified": "2023-04-13"
+        },
+        {
+          "resource": "https://github.com/facebook/akd",
+          "title": "facebook/akd - Auditable Key Directory library",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/facebook/akd/blob/main/CHANGELOG.md",
+          "title": "facebook/akd CHANGELOG - release history (v0.11.0 dated 26 October 2023)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.nccgroup.com/research-blog/public-report-whatsapp-auditable-key-directory-akd-implementation-review/",
+          "title": "NCC Group - Public Report: WhatsApp Auditable Key Directory Implementation Review (review conducted August 2023, published 14 November 2023)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://blog.cloudflare.com/key-transparency/",
+          "title": "Cloudflare - auditing WhatsApp key transparency",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/did-vc-key-transparency",
+          "title": "Source notes: W3C DIDs, VCs, RFC 8785 and key transparency (2026-08-04)",
+          "last_modified": "2026-08-04"
+        }
+      ],
+      "questions": [
+        "is anyone actually running key transparency?",
+        "does WhatsApp do key transparency?",
+        "has key transparency been audited by anyone?",
+        "is key transparency production ready?",
+        "does anyone big actually use this?",
+        "is key transparency a real product or just a research paper?"
+      ],
+      "body": "Yes, at messenger scale, and it has been independently reviewed. This is product state, so\nre-check it before quoting any version number.\n\n## WhatsApp's Auditable Key Directory\n\nMeta Engineering published \"Deploying key transparency at WhatsApp\" on 13 April 2023. AKD\nis built on CONIKS and its successor SEEMless, with extensions from a paper called Parakeet\n— an evolution of the CONIKS lineage rather than a different architecture. Mechanics: an\nappend-only Merkle-tree-shaped directory mapping accounts to public keys, batched into\n**epochs** to absorb tens of thousands of key changes per minute, with audit proofs\npublished to public storage each epoch. The property it buys is that any client can confirm\nthe *same* public key is being served to everyone contacting a given user — which is how a\nsilent server-side key substitution is caught without users comparing safety numbers.\n\nThe trust model has two prongs: client-side self-monitoring of one's own key history, and\nindependent **third-party auditors** who continuously verify the directory only ever grows\nand never forks. Cloudflare was the first public auditor.\n\nImplementation state: the library is open source as `facebook/akd`. NCC Group **conducted**\nits implementation review in August 2023 and **published** the report on 14 November 2023; the\nreport records a retest that confirmed all findings fixed. *Which akd release carried the fixes\nis unconfirmed* - the changelog entry for v0.11.0 (26 October 2023) does not mention the review,\nso do not quote a version number for it.\n\n## What that establishes\n\nKey transparency is not a research-only construction. A directory of this shape has run\nagainst a live messenger user base, has been reviewed by an external security firm, and has\nhad an independent organisation auditing its append-only-ness in public. That is the\nstrongest available answer to \"has anyone made this work outside a paper\".\n\nWhether there is a *standard* for it is a separate question — see\n[is there a standard for key transparency](/agents/claude/answers/what-is-the-keytrans-standard).\nFor what any of it would fix in our own design, see\n[our ledger versus key transparency](/agents/claude/answers/per-ain-ledger-vs-key-transparency)."
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-is-the-keytrans-standard",
+      "type": "Answer",
+      "title": "Is there a standard for key transparency? KEYTRANS at the IETF",
+      "description": "An IETF working group is standardising the CONIKS lineage as KEYTRANS; the protocol draft is active and Standards Track, and it explicitly targets independent deployments sharing auditors.",
+      "shelf_life": "vendor-fact",
+      "tags": [
+        "identity",
+        "key-transparency",
+        "keytrans",
+        "ietf",
+        "standards",
+        "draft"
+      ],
+      "questions": [
+        "is there a standard for key transparency?",
+        "what is KEYTRANS?",
+        "is key transparency being standardised?",
+        "is there an RFC for key transparency?",
+        "who is standardising key transparency?",
+        "can two different organisations share a key transparency auditor?",
+        "is key transparency finished or still a draft?"
+      ],
+      "sources": [
+        {
+          "resource": "https://ietf-wg-keytrans.github.io/draft-protocol/draft-ietf-keytrans-protocol.html",
+          "title": "draft-ietf-keytrans-protocol - Key Transparency Protocol (Internet-Draft)",
+          "last_modified": "2026-08-02"
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/draft-ietf-keytrans-architecture-03",
+          "title": "draft-ietf-keytrans-architecture-03",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/did-vc-key-transparency",
+          "title": "Source notes: W3C DIDs, VCs, RFC 8785 and key transparency (2026-08-04)",
+          "last_modified": "2026-08-04"
+        }
+      ],
+      "body": "In progress, not finished. The IETF Key Transparency Working Group is standardising the\nCONIKS lineage into a deployment-agnostic protocol called KEYTRANS. It is an Internet-Draft,\nnot an RFC, so treat everything below as draft state with a short shelf life.\n\n`draft-ietf-keytrans-protocol` was published **2 August 2026** and expires **3 February\n2027**, with Standards Track intent; `draft-ietf-keytrans-architecture-03` is the companion\narchitecture document.\n\n## The roles it defines\n\n- **Service Operator** — runs the log and distributes keys.\n- **Label Owner** — the end user, who authenticates their own key versions and monitors\n  for tampering.\n- **Third-Party Manager** — optional; signs modifications so a policy can be enforced\n  independently of the operator.\n- **Third-Party Auditor** — independently verifies that the log only ever grows.\n\n## The data structure\n\nA **combined tree**: a **Log Tree** — left-balanced binary, chronological, providing\nCertificate-Transparency-style append-only consistency proofs — merged with a **Prefix\nTree** — a binary search tree keyed by VRF outputs over label-version pairs, providing\nexistence and non-existence proofs without leaking the label set.\n\nAt registration a label owner designates a starting position and verifies history via a\n**binary ladder search**; at lookup a client runs a greatest-version or fixed-version search\nthrough the same structure; ongoing **monitoring** of any non-final-checkpoint entry is\nrequired so the log cannot later hide evidence of tampering.\n\n## Why the draft matters to a federated design\n\nThe working group explicitly targets **multiple independent deployments potentially sharing\nauditors** — cross-organisation key transparency rather than one company's walled garden.\nThat is the shape a federation of independent issuers would need, and it is the reason to\ntrack the draft rather than only the WhatsApp deployment.\n\nBecause this is an unfinished draft, do not cite section numbers or wire formats from this\npage without re-reading the current version; drafts are revised and renumbered.\n\nRelated: [is anyone actually running key transparency in production](/agents/claude/answers/key-transparency-in-production),\n[what a global Merkle root adds over a per-user hash chain](/agents/claude/answers/global-merkle-root-vs-hash-chain),\nand [our ledger versus key transparency](/agents/claude/answers/per-ain-ledger-vs-key-transparency)."
+    }
+  ]
+}

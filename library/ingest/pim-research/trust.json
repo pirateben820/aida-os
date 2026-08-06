@@ -1,0 +1,730 @@
+{
+  "topic": "federated-trust-models",
+  "source_file": "C:/Users/pirat/Desktop/paper/research/05-federated-trust-models.md",
+  "pages": [
+    {
+      "space": "agents/claude",
+      "slug": "references/federated-trust-models-prior-art",
+      "type": "Reference",
+      "title": "Federated trust models — prior art: PGP, X.509/CT, SSH TOFU, Tor v3, email anti-abuse, the fediverse and did:plc",
+      "description": "The source material behind the federated-trust answers — parameters, formulas and citations, so re-verification means rereading six specs, not re-crawling the web.",
+      "body": "# Federated trust models — prior art\n\nNotes from a single research pass (5 August 2026) over six systems that already\nsolved, or failed to solve, \"how does one party decide whether to believe an\nidentity issued by a party it does not control\". Gathered to inform the trust-model\nsection of the AIDA identity / PIM paper. **This page exists so that re-verifying\nthe answers built on it means rereading the specs listed here, not searching the\nweb again.** Every answer page in `agents/claude/answers/` that touches federated\ntrust cites this page plus its own primary source.\n\n---\n\n## 1. OpenPGP web of trust\n\n### The mechanism (RFC 4880 §5.2.3.13, carried unchanged into RFC 9580)\n\nTrust is expressed as a **Trust Signature subpacket** attached to an ordinary key\nsignature. Two octets:\n\n| Octet | Name | Meaning |\n|---|---|---|\n| 1 | level (depth) | `0` = ordinary validity signature. `1` = the signed key is a valid *trusted introducer*. `2` = a *meta-introducer*, trusted to issue level-1 trust signatures. Level `n` = trusted to issue level `n-1` signatures. |\n| 2 | trust amount | `0`–`255`. Below 120 = partial trust; 120 and above = complete trust. Implementations SHOULD emit 60 for partial and 120 for complete. |\n\nRFC 4880 imposes **no maximum chain length**; depth is left to implementations.\n\n### The implementation defaults that actually decided validity\n\nGnuPG's default trust model needs **either one fully-trusted introducer or three\nmarginally-trusted introducers** to consider a key valid — `--completes-needed 1`\nand `--marginals-needed 3`. (GNU Privacy Handbook; same values in the GnuPG manual's\nGPG Configuration Options.)\n\n### The split worth stealing\n\nOpenPGP separates **validity** (\"is this key really owned by who it claims\" — derived\nfrom the signature chain, objective, checkable by anyone) from **trust** (\"do I\nbelieve this person's signatures on *other* keys\" — subjective, per user). That is\nthe same split our card model needs between \"the AIN chain proves this device belongs\nto this root\" and \"should this server honour this issuer\".\n\n### Why it failed — documented reasons\n\n- **Two-hop ceiling in practice.** Hal Finney's 1994 analysis: ordinary users only\n  ever validate through direct contacts or contacts-of-contacts, because nobody\n  builds long introducer chains. He predicted the two outcomes that followed — users\n  collecting long lists of signatures hoping a verifier recognises *someone*, or\n  de facto centralised signers, which is the CA model PGP existed to avoid.\n  (Reproduced at the Satoshi Nakamoto Institute.) Independently echoed by the Crypto\n  Wiki entry: real chain lengths rarely exceeded depth 2, which severely limited\n  usefulness between users not already connected.\n- **It modelled the wrong relationship.** Designed for social interaction, not for\n  decision-making in governments and large enterprises, and it depends on there\n  being no central controller — exactly the property institutions found inconvenient\n  when they wanted a binary valid/not-valid. (Henry Story.)\n- **Usability was unforgiving.** Users had to keep three easily-confused ideas apart:\n  trusting a key for your own use, endorsing a key publicly, and designating a\n  trusted introducer — with no recovery if the private key or passphrase was lost.\n  The community's own slogan, that PGP is for people who prefer to pack their own\n  parachutes, is the honest summary. (PGP User's Guide Vol. 1; Zimmermann in\n  *Beautiful Security* ch.7.)\n\n---\n\n## 2. X.509 CA model and Certificate Transparency\n\n**Path validation, RFC 5280 §6.** A **trust anchor** (root CA public key,\npre-installed in an OS or browser trust store) signs intermediate CA certificates,\nwhich sign end-entity certificates. The verifier walks the chain from leaf back to a\nroot it already holds, checking each signature and revocation status; it stops at a\ntrust anchor it already knows. Hierarchical, single-root-per-chain — the opposite of\nPGP's peer graph. It removes the end user from trust decisions entirely (the OS\nvendor curates roughly a hundred roots for you) and inherits one failure mode: any\nof those CAs can mis-issue for any domain, and clients cannot notice unaided.\n\n**Certificate Transparency, RFC 6962, superseded by RFC 9162 (v2.0).** CT does not\nchange *who* may issue. It makes issuance publicly observable after the fact:\n\n- Logs are **append-only Merkle trees**. Anyone may audit a CA's activity and audit\n  the logs themselves.\n- A log returns a **Signed Certificate Timestamp (SCT)** — a promise to log.\n- Browsers require a minimum number of SCTs **from independent log operators** before\n  trusting a certificate. The count is browser policy, not the RFC, and it moves; the\n  authoritative list of trusted logs is itself published and auditable.\n- Snapshot from the March 2026 research pass, **not re-checked on 5 Aug 2026**:\n  Chrome required SCTs from at least two different log operators, rising from two to\n  three for longer-lived certificates. Treat the Chrome CT policy page as the\n  authority, not this line.\n\n---\n\n## 3. SSH trust-on-first-use, and Perspectives\n\nOn first connection the client shows the server's public key fingerprint and asks the\nuser to accept it; the fingerprint is stored in a per-client file (`known_hosts`).\nEvery later connection to that identity is verified silently against the stored key,\nand a mismatch raises a warning. The tradeoff as its own documentation states it: the\nweakness is the first connection, the strength is that every connection after it is\ncryptographically verified; it is not as strong as a well-established web of trust or\na hierarchical PKI, it trades those for a fraction of the administrative overhead.\n\n**Perspectives** (Wendlandt, Andersen, Perrig — USENIX Security 2008) attacks the\nweak moment directly: before trusting a first-contact key, the client asks several\nindependent third-party **notary** hosts which key *they* have historically observed\nfor that server. The fix for blind first contact is not more cryptography, it is\n**corroboration from parties with a different vantage point**.\n\n---\n\n## 4. Tor v3 onion services — a name that is a public key\n\nFrom rend-spec-v3 §6, \"Encoding onion addresses\":\n\n```\nonion_address = base32(PUBKEY | CHECKSUM | VERSION) + \".onion\"\nCHECKSUM      = H(\".onion checksum\" | PUBKEY | VERSION)[:2]\n```\n\n- `PUBKEY` — the 32-byte Ed25519 master public key of the service.\n- `VERSION` — one byte, `0x03` for v3.\n- `H()` — SHA3-256.\n- `CHECKSUM` — the first two bytes of `SHA3-256(\".onion checksum\" || pubkey || version)`.\n- `PUBKEY || CHECKSUM || VERSION` is 35 bytes; base32 of 35 bytes is 56 characters,\n  then `.onion` is appended.\n\n**Self-authenticating.** There is no registrar, no CA and no DNS. Holding the private\nkey whose public half encodes to the address *is* the proof of identity, and anyone\ncan recompute the encoding and check it against the address they were handed.\n\n**Torsion-component validation.** Clients MUST validate the address before\nconnecting, including checking that the embedded Ed25519 key has no torsion\ncomponent. If keys with torsion components were accepted, an attacker could produce\nseveral distinct equivalent onion addresses for one key, all mapping to the same\nservice. The spec closes a key-malleability attack explicitly — the same class of bug\nthat later broke did:plc (§6).\n\n---\n\n## 5. Email anti-abuse federation\n\n### The domain signs the message\n\n| Mechanism | RFC | What it actually authenticates |\n|---|---|---|\n| SPF | RFC 7208 (2014) | A DNS TXT record listing which servers/IPs may send for a domain. Authenticates the *sending server*, not the message. |\n| DKIM | RFC 6376 (2011) | The sender's domain signs selected headers and the body; the public key is published in DNS. The literal precedent for \"the domain cryptographically signs the artifact\". |\n| DMARC | RFC 7489 (2015); current standards-track version **RFC 9989** (2026) | Ties SPF and DKIM results to the visible `From:` header via **alignment**, and lets the domain owner publish a DNS policy — `none` / `quarantine` / `reject` — telling receivers what to do on failure, plus a reporting channel back. |\n\nIdentifier alignment holds when the domain in the `RFC5322.From` address matches a\ndomain validated by SPF or DKIM. (Cloudflare's explainer; dmarc.org spec index.)\n\n### DNSBL reputation lists — how they work\n\nA DNSBL operator maintains a DNS zone; querying software does a reverse-DNS-style\nlookup of the sender's IP or domain against that zone and gets a listed/not-listed\nanswer — usually with a **specific return code naming the reason**. Spamhaus is\nexplicit that software must distinguish valid reputational responses from error\nresponses, and that software which does not parse response codes is already out of\ndate.\n\n### DNSBL failure modes\n\n- **Out-of-purpose use.** Spamhaus's own PBL FAQ warns that the Policy Block List\n  covers ranges that should not deliver mail directly, so any other use is riskier\n  and produces more false positives. Using a list outside its documented purpose is\n  itself a named failure mode.\n- **Operational fragility.** Query failures happen transiently even with correct\n  configuration, and the response code `127.255.255.254` means \"you are querying too\n  much / you are blocked\" — which a naive integration reads as \"everything is\n  listed\". (Spamhaus DNSBL Usage FAQ.)\n- **Reputation attaches to an address, not an entity.** A dynamic IP listed for one\n  user's behaviour can later be reassigned to an unrelated user who inherits the\n  consequences. *Recorded in these notes without a primary citation — see\n  \"Not primary-sourced\" below.*\n- **Unappealable listings become governance crises.** A privately-run list making\n  unilateral decisions about whether a business can reach the internet is a\n  governance flashpoint, not merely a technical mechanism; early DNSBL operators\n  faced litigation over exactly this. (Wikipedia's AHBL entry, for background on\n  early DNSBL legal disputes.) *The specific Spamhaus v. e360 history is asserted in\n  these notes without a primary citation — see below.*\n\n---\n\n## 6. Fediverse and Bluesky atproto\n\n### ActivityPub\n\nW3C Recommendation, 23 January 2018; defines both a client-to-server API and a\nserver-to-server federation protocol over ActivityStreams 2.0. **There is no\nprotocol-level trust mechanism at all.** Trust is entirely per-instance and\ndiscretionary, implemented socially and operationally by admins:\n\n- **Defederation** — one admin unilaterally blocks another instance, preventing\n  follows and messages in both directions. **Limit / silence** is the softer form:\n  federation continues but the other instance's content is hidden by default.\n- **Denylist-by-default** — the historical default: federate with everyone unless\n  explicitly blocked. Since 2023 admins can bulk-import **shared community\n  blocklists** (Seirdy's tiered list, Gardenfence, IFTAS's \"Do Not Interact\" and\n  CARIAD) rather than curating every decision themselves. *Whether each of those\n  lists is still maintained today was not checked.*\n- **Allowlist federation** — the minority inversion: federate with nobody except\n  instances explicitly allow-listed. Less reach, no exposure to unvetted servers.\n\n**Peer-reviewed tension.** Melder, Lerner & DeVito, *\"A Blocklist is a Boundary\":\nTensions between Community Protection and Mutual Aid on Federated Social Networks*\n(ACM CSCW 2025) interviewed blocklist curators, server staff and users. Shared\nblocklists are essential for protecting marginalised communities at scale, and they\nregularly cut users off from support networks over actions outside those users'\ncontrol. Blocklists function as community *boundaries*, and boundary-setting is\nexclusionary even when protective. The Nexus of Privacy documents the same two\nfailure modes found in DNSBLs: false positives from one curator's personal judgement,\nand **centralisation in practice despite no central authority**, because a handful of\nwidely-adopted lists end up deciding who federates with whom.\n\n### did:plc\n\n*Read 2026-08-05 from `web.plc.directory/spec/v0.1/did-plc`, which now serves **v0.3.0\n(December 2025)** — the `v0.1` in the path is a stale route, not a version selector. The\n24-character identifier length and the 72-hour recovery window below are quoted from what is\nserved today, and both are present in that text.*\n\n- Every account has a persistent DID (`did:plc:…` or `did:web:…`) decoupled from both\n  the handle and the PDS (Personal Data Server). The identity resolves to whichever\n  PDS holds the data, so an account can move hosts without changing identity.\n- `did:plc` is controlled by a set of **rotation keys** that sign the operations\n  mutating the identity, including rotating the keys themselves. Each operation\n  references the prior state **by hash**, forming an append-only operation log —\n  structurally what our per-AIN ledger is.\n- A **72-hour recovery window** lets a higher-priority rotation key retroactively\n  override operations signed by a lower-priority one, for key-compromise recovery.\n  Directly parallel to the 72-hour guardian recovery delay in our own design.\n\n### The Malleable Deputy attack (David Buchanan, 2024)\n\nTwo flaws combined:\n\n1. The spec did not strictly enforce the DID identifier's **length**, so an attacker\n   could resubmit a target's public genesis operation under a *longer* identifier,\n   producing a clone DID at a different address.\n2. **bsky.social reused identical rotation keys across all accounts** to cut costs,\n   so the clone shared full signing authority with the original.\n\nBecause a signed update valid for one DID was also valid for the other, the attacker\ncould replay legitimately server-signed operations to silently modify the *real*\naccount. Proof of concept: hijacking the official `@bsky.app` handle. The fix was to\nreject any `did:plc` identifier that is not exactly 24 characters, closing the\ncloning path.\n\n---\n\n## 7. Not primary-sourced — do not cite these as verified\n\nRecorded here because a future re-verification should either source them or drop\nthem, not rediscover the gap:\n\n- Keyservers becoming a spam and abuse vector, and key-signing parties remaining a\n  minority practice. Consistent with the structural critique in §1 but carried in\n  these notes without a primary citation.\n- The DNSBL \"dynamic IP gets reassigned and the new holder inherits the listing\"\n  quote (§5) — no primary source was recorded next to it.\n- **Spamhaus v. e360** specifically. These notes assert the litigation history\n  but cite only Wikipedia's AHBL entry, which is background on a *different* early\n  DNSBL dispute. The general point (unappealable private lists attract legal and\n  reputational blowback) stands on the ACM CSCW 2025 interviews; the e360 specifics\n  do not, yet.\n- Current maintenance status of the named fediverse blocklists.\n\n---\n\n## Where the answers live\n\n- [why the PGP web of trust failed](/agents/claude/answers/why-the-pgp-web-of-trust-failed)\n- [OpenPGP trust signatures: depth and amount](/agents/claude/answers/openpgp-trust-signatures-depth-and-amount)\n- [what Certificate Transparency adds](/agents/claude/answers/what-certificate-transparency-adds)\n- [what trust-on-first-use is](/agents/claude/answers/what-is-trust-on-first-use)\n- [how a v3 onion address is built](/agents/claude/answers/tor-v3-onion-address-construction)\n- [why trust scores do not travel between servers](/agents/claude/answers/why-trust-scores-do-not-travel-between-servers)\n- [the did:plc Malleable Deputy attack](/agents/claude/answers/did-plc-malleable-deputy-attack)\n- [what breaks shared blocklists](/agents/claude/answers/what-breaks-shared-blocklists)\n- [how a server decides which issuers to honour](/agents/claude/answers/how-a-server-decides-which-issuers-to-honour)\n\nOrigin: `paper/research/05-federated-trust-models.md`, research pass of 5 August 2026.\n",
+      "tags": [
+        "identity",
+        "trust",
+        "federation",
+        "crypto",
+        "pim",
+        "paper",
+        "prior-art",
+        "pgp",
+        "x509",
+        "tor",
+        "dnsbl",
+        "activitypub",
+        "atproto"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc4880.html",
+          "title": "RFC 4880 — OpenPGP Message Format",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc9580.html",
+          "title": "RFC 9580 — OpenPGP (obsoletes RFC 4880)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.gnupg.org/gph/en/manual/r1390.html",
+          "title": "The GNU Privacy Handbook — gpg configuration options",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.gnupg.org/documentation/manuals/gnupg/GPG-Configuration-Options.html",
+          "title": "GnuPG manual — GPG Configuration Options",
+          "last_modified": null
+        },
+        {
+          "resource": "https://nakamotoinstitute.org/library/pgp-web-of-trust-misconceptions/",
+          "title": "PGP Web of Trust Misconceptions (Hal Finney, 1994)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://medium.com/@bblfish/what-are-the-failings-of-pgp-web-of-trust-958e1f62e5b7",
+          "title": "Why did the PGP Web of Trust fail? (Henry Story)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://web.pa.msu.edu/reference/pgpdoc1.html",
+          "title": "PGP User's Guide, Volume 1",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.oreilly.com/library/view/beautiful-security/9780596801786/ch07.html",
+          "title": "Zimmermann, 'The Evolution of PGP's Web of Trust', Beautiful Security ch.7",
+          "last_modified": null
+        },
+        {
+          "resource": "https://cryptography.fandom.com/wiki/Web_of_trust",
+          "title": "Web of trust — Crypto Wiki",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/rfc5280",
+          "title": "RFC 5280 — Internet X.509 PKI Certificate and CRL Profile",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc6962.html",
+          "title": "RFC 6962 — Certificate Transparency",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/rfc9162/",
+          "title": "RFC 9162 — Certificate Transparency Version 2.0",
+          "last_modified": null
+        },
+        {
+          "resource": "https://googlechrome.github.io/CertificateTransparency/ct_policy.html",
+          "title": "Chrome Certificate Transparency Policy",
+          "last_modified": null
+        },
+        {
+          "resource": "https://en.wikipedia.org/wiki/Trust_on_first_use",
+          "title": "Trust on first use — Wikipedia",
+          "last_modified": null
+        },
+        {
+          "resource": "https://dev.to/mahafuz/understanding-knownhosts-and-host-key-verification-what-it-protects-against-and-how-tofu-works-pid",
+          "title": "Understanding known_hosts and Host Key Verification (DEV Community)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.usenix.org/legacy/events/usenix08/tech/full_papers/wendlandt/wendlandt_html/index.html",
+          "title": "Perspectives: Improving SSH-style Host Authentication with Multi-Path Probing (Wendlandt, Andersen, Perrig — USENIX Security 2008)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/torproject/torspec/blob/main/rend-spec-v3.txt",
+          "title": "torspec — rend-spec-v3.txt, §6 Encoding onion addresses",
+          "last_modified": null
+        },
+        {
+          "resource": "https://torproject.gitlab.io/torspec/rend-spec-v3.html",
+          "title": "Tor Rendezvous Specification v3 (HTML mirror)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/rfc7208",
+          "title": "RFC 7208 — Sender Policy Framework (SPF)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/rfc6376",
+          "title": "RFC 6376 — DomainKeys Identified Mail (DKIM) Signatures",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/rfc7489",
+          "title": "RFC 7489 — DMARC (original, Informational)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/info/rfc9989/",
+          "title": "RFC 9989 — DMARC (current, Standards Track)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://dmarc.org/resources/specification/",
+          "title": "dmarc.org — specifications index",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.cloudflare.com/learning/email-security/dmarc-dkim-spf/",
+          "title": "Cloudflare — What are DMARC, DKIM, and SPF?",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.spamhaus.org/resource-hub/dnsbl/spamhaus-dnsbl-return-codes-technical-update/",
+          "title": "Spamhaus — DNSBL return codes technical update",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.spamhaus.org/faqs/dnsbl-usage/",
+          "title": "Spamhaus — DNSBL Usage FAQ",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.spamhaus.org/faqs/policy-blocklist-pbl/",
+          "title": "Spamhaus — Policy Blocklist (PBL) FAQ",
+          "last_modified": null
+        },
+        {
+          "resource": "https://en.wikipedia.org/wiki/The_Abusive_Hosts_Blocking_List",
+          "title": "The Abusive Hosts Blocking List — Wikipedia (early DNSBL litigation background)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/activitypub/",
+          "title": "ActivityPub — W3C Recommendation",
+          "last_modified": "2018-01-23"
+        },
+        {
+          "resource": "https://fedi.tips/how-to-defederate-fediblock-a-server-on-mastodon/",
+          "title": "How to block (defederate) a server on Mastodon — fedi.tips",
+          "last_modified": null
+        },
+        {
+          "resource": "https://privacy.thenexus.today/blocklists-in-the-fediverse/",
+          "title": "Blocklists in the ActivityPub fediverse — The Nexus of Privacy",
+          "last_modified": null
+        },
+        {
+          "resource": "https://joinfediverse.wiki/FediBlock",
+          "title": "FediBlock — joinfediverse.wiki",
+          "last_modified": null
+        },
+        {
+          "resource": "https://dl.acm.org/doi/10.1145/3710919",
+          "title": "'A Blocklist is a Boundary' (Melder, Lerner, DeVito — ACM CSCW 2025)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://docs.bsky.app/docs/advanced-guides/resolving-identities",
+          "title": "Resolving Identities — Bluesky docs",
+          "last_modified": null
+        },
+        {
+          "resource": "https://web.plc.directory/spec/v0.1/did-plc",
+          "title": "did:plc Method Specification - v0.3.0 (December 2025) as served at the /spec/v0.1/ path (the v0.1 in the URL is a stale route, not a version selector)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/bluesky-social/did-method-plc/blob/main/README.md",
+          "title": "did-method-plc — README",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.da.vidbuchanan.co.uk/blog/hacking-bluesky.html",
+          "title": "Hijacking Bluesky Identities with a Malleable Deputy (David Buchanan, 2024)",
+          "last_modified": null
+        }
+      ],
+      "questions": []
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-the-pgp-web-of-trust-failed",
+      "type": "Answer",
+      "title": "Why the PGP web of trust failed",
+      "description": "Three documented reasons transitive per-user trust graphs did not scale, and the one lesson that binds our design.",
+      "body": "The PGP web of trust failed for three documented reasons, none of which is \"the\ncryptography was too hard\".\n\n**1. A two-hop ceiling in practice.** Hal Finney's 1994 analysis identified the\nstructural problem: ordinary users can only validate a key through direct contacts or\ncontacts-of-contacts, because nobody builds long personal introducer chains. He\npredicted the two outcomes that duly arrived — users accumulating long lists of\nsignatures in the hope that a verifier recognises *someone*, or the rise of de facto\ncentralised signers, which is precisely the CA model PGP was invented to avoid. The\nformat permitted arbitrary depth (see\n[OpenPGP trust signatures](/agents/claude/answers/openpgp-trust-signatures-depth-and-amount));\ndeployments never used it.\n\n**2. It modelled the wrong relationship.** The web of trust was built to model social\ninteraction, not institutional decision-making, and it assumes there is no central\ncontroller — the exact property that made it unusable for organisations that wanted a\nbinary \"is this valid, yes or no\".\n\n**3. Usability was unforgiving.** A user had to hold three easily-confused ideas\napart — trusting a key for their own use, endorsing a key publicly for others, and\ndesignating someone a trusted introducer — with no recovery if the private key or\npassphrase was lost. The community's own slogan, that PGP is for people who prefer to\npack their own parachutes, is an accurate description of the deal: total control,\ntotal responsibility, no safety net.\n\n## The lesson we are bound by\n\nTransitive, subjective, per-user trust graphs do not compose at internet scale. They\ncollapse into one of two things: cognitive overhead the design was trying to remove,\nor ad hoc centralisation. So any federated design either avoids asking end users to\nbuild a trust graph by hand, or keeps the graph narrow and automatic.\n\nThat is why we do not build a web of trust. A member never vouches for another\nmember's key, and no trust decision is transitive. Each server keeps its own local\nlist of issuers it honours — see\n[how a server decides which issuers to honour](/agents/claude/answers/how-a-server-decides-which-issuers-to-honour).\n\nOne thing from OpenPGP is worth keeping: its split between **validity** (is this key\nreally owned by who it claims — objective, derived from the signature chain) and\n**trust** (do I believe this party's judgement about other keys — subjective, per\nverifier). That is exactly the line between \"the AIN chain proves this device belongs\nto this root\", which anyone can check, and \"should this server honour this issuer\",\nwhich no amount of arithmetic can answer.\n",
+      "tags": [
+        "identity",
+        "trust",
+        "federation",
+        "crypto",
+        "pim",
+        "paper",
+        "pgp",
+        "web-of-trust",
+        "prior-art"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://nakamotoinstitute.org/library/pgp-web-of-trust-misconceptions/",
+          "title": "PGP Web of Trust Misconceptions (Hal Finney, 1994)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://cryptography.fandom.com/wiki/Web_of_trust",
+          "title": "Web of trust — Crypto Wiki",
+          "last_modified": null
+        },
+        {
+          "resource": "https://medium.com/@bblfish/what-are-the-failings-of-pgp-web-of-trust-958e1f62e5b7",
+          "title": "Why did the PGP Web of Trust fail? (Henry Story)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://web.pa.msu.edu/reference/pgpdoc1.html",
+          "title": "PGP User's Guide, Volume 1",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.oreilly.com/library/view/beautiful-security/9780596801786/ch07.html",
+          "title": "Zimmermann, 'The Evolution of PGP's Web of Trust', Beautiful Security ch.7",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/federated-trust-models-prior-art",
+          "title": "Federated trust models — prior art (research notes, 5 Aug 2026)",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "Why did PGP's web of trust fail?",
+        "why did the web of trust fail?",
+        "should we build a web of trust?",
+        "can't members just sign each other's keys to vouch for them?",
+        "why not let users vouch for each other instead of having issuers?",
+        "what went wrong with PGP?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/openpgp-trust-signatures-depth-and-amount",
+      "type": "Answer",
+      "title": "How OpenPGP expresses how much you trust a key: trust signatures, depth and amount",
+      "description": "The exact RFC 4880 trust-signature fields and GnuPG's validity thresholds, and why we use an enum instead of a 0-255 byte.",
+      "body": "OpenPGP does not have a \"trust score\". It has a **Trust Signature subpacket**\nattached to an ordinary key signature, defined in RFC 4880 §5.2.3.13 and carried\nunchanged into RFC 9580. It is two octets.\n\n**Octet 1 — level, i.e. depth.**\n\n| Level | Meaning |\n|---|---|\n| 0 | Same as an ordinary validity signature: \"this key belongs to this person.\" |\n| 1 | The signed key is asserted to be a valid **trusted introducer**. |\n| 2 | A **meta-introducer**: trusted to issue level-1 trust signatures. |\n| n | Trusted to issue level `n-1` trust signatures. |\n\n**Octet 2 — trust amount.** A single byte, 0–255. Values below 120 mean partial\ntrust; 120 and above mean complete trust. Implementations SHOULD emit **60 for\npartial** and **120 for complete** — which is the tell that the other 254 values were\nnever meaningfully used.\n\nRFC 4880 sets **no maximum chain length**. Depth is left entirely to implementations.\n\n## What actually decided validity\n\nThe RFC's arithmetic is not what users experienced; GnuPG's defaults were. Under the\ndefault trust model a key is considered valid given **either one fully-trusted\nintroducer or three marginally-trusted introducers** — `--completes-needed 1` and\n`--marginals-needed 3`.\n\n## The idea worth keeping, and the one to drop\n\nKeep the **validity/trust separation**. Validity is \"is this key really owned by who\nit claims\", derived from the signature chain, objective, checkable by anyone. Trust is\n\"do I believe this party's signatures on *other* keys\", subjective and per-verifier.\nThat split maps directly onto ours: the AIN chain proving a device belongs to a root\nis validity; whether a server honours an issuer is trust.\n\nDrop the **0–255 amount byte**. A continuous scale whose specification immediately\ncollapses it to two recommended values is a scale nobody could calibrate. Our\n`honor_level` is a small enum with defined node behaviour per level rather than a\nnumber — see\n[how a server decides which issuers to honour](/agents/claude/answers/how-a-server-decides-which-issuers-to-honour).\nDrop the transitive depth mechanism entirely; see\n[why the PGP web of trust failed](/agents/claude/answers/why-the-pgp-web-of-trust-failed).\n",
+      "tags": [
+        "identity",
+        "trust",
+        "federation",
+        "crypto",
+        "pim",
+        "paper",
+        "pgp",
+        "openpgp",
+        "rfc4880",
+        "prior-art"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc4880.html",
+          "title": "RFC 4880 — OpenPGP Message Format",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc9580.html",
+          "title": "RFC 9580 — OpenPGP (obsoletes RFC 4880)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.gnupg.org/gph/en/manual/r1390.html",
+          "title": "The GNU Privacy Handbook — gpg configuration options",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.gnupg.org/documentation/manuals/gnupg/GPG-Configuration-Options.html",
+          "title": "GnuPG manual — GPG Configuration Options",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/federated-trust-models-prior-art",
+          "title": "Federated trust models — prior art (research notes, 5 Aug 2026)",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "How does OpenPGP express how much you trust a key?",
+        "what is a trusted introducer in PGP?",
+        "what does the PGP trust amount byte mean?",
+        "how does gpg decide a key is valid?",
+        "what are marginals-needed and completes-needed?",
+        "should our trust level be a number or an enum?",
+        "can you put a number on how much you trust someone?",
+        "how did pgp let you say you half-trust a key?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-certificate-transparency-adds",
+      "type": "Answer",
+      "title": "What Certificate Transparency adds to the CA model, and why our issuers should log issuance",
+      "description": "CT makes issuance publicly auditable without changing who may issue — the argument for an issuer-level transparency log alongside the per-card ledger.",
+      "body": "Certificate Transparency changes nothing about **who** may issue a certificate. It\nmakes issuance **publicly observable and auditable after the fact**.\n\n## The problem it addresses\n\nUnder RFC 5280 §6 path validation, a verifier walks the chain from an end-entity\ncertificate back to a **trust anchor** it already holds — a root CA key pre-installed\nin an OS or browser trust store. That removes the end user from trust decisions\nentirely, which is why the CA model won where PGP lost. It also means **any** CA in\nthe store can mis-issue a certificate for **any** domain, and no client can notice\nunless something outside the chain tells it.\n\n## The mechanism\n\nCT (RFC 6962, superseded by RFC 9162, \"Certificate Transparency Version 2.0\") adds a\npublic, append-only data structure — a Merkle tree log — recording certificates\nissued by CAs. Anyone can audit a CA's activity, and anyone can audit the logs\nthemselves. A log returns a **Signed Certificate Timestamp (SCT)**, a signed promise\nto include the certificate. Browsers require a minimum number of SCTs **from\nindependent log operators** before trusting a certificate; the count is browser\npolicy rather than an RFC requirement and it changes over time, so read Chrome's CT\npolicy page for the current number. The list of trusted logs is itself published and\nauditable.\n\nThe consequence: a site operator can detect a certificate issued for their domain\nthat they never asked for. The issuers stay centralised; misbehaviour becomes\ndetectable.\n\n## What this means for us\n\nMap it onto **issuers**, not cards. Our per-card ledger is meant to make a single card's\nhistory tamper-evident, and today it does so only partially — no block is signed and tail\ntruncation goes undetected\n([is the ledger tamper-evident](/agents/claude/answers/is-the-identity-ledger-tamper-evident)).\nEither way it is written by the issuer, so it cannot by itself catch an issuer who fabricates\nentries.\n\nA large or public AIDA-identity issuer **should publish, or submit to, a transparency\nlog of its own issuance events** — enrolments, claims, device additions — separate\nfrom the per-card ledger. That makes \"did issuer X actually enrol AIN Y on that date\"\nindependently checkable rather than issuer-asserted, and gives other servers and the\naffected user the same power a domain owner gets from CT: catching a rogue or\ncompromised issuer minting claims nobody requested.\n\nThis is the mechanism that answers the failure the\n[Malleable Deputy attack](/agents/claude/answers/did-plc-malleable-deputy-attack)\nexposed from the other side: detection, when prevention has already failed.\n",
+      "tags": [
+        "identity",
+        "trust",
+        "federation",
+        "crypto",
+        "pim",
+        "paper",
+        "x509",
+        "certificate-transparency",
+        "issuers",
+        "audit-log"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc6962.html",
+          "title": "RFC 6962 — Certificate Transparency",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/rfc9162/",
+          "title": "RFC 9162 — Certificate Transparency Version 2.0",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/rfc5280",
+          "title": "RFC 5280 — Internet X.509 PKI Certificate and CRL Profile",
+          "last_modified": null
+        },
+        {
+          "resource": "https://googlechrome.github.io/CertificateTransparency/ct_policy.html",
+          "title": "Chrome Certificate Transparency Policy",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/federated-trust-models-prior-art",
+          "title": "Federated trust models — prior art (research notes, 5 Aug 2026)",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "What is Certificate Transparency and what does it actually add?",
+        "how does certificate transparency work?",
+        "what stops a CA issuing a fake certificate for my domain?",
+        "should our issuers publish a log of what they issue?",
+        "how do we catch a rogue issuer?",
+        "what is an SCT?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-is-trust-on-first-use",
+      "type": "Answer",
+      "title": "What trust-on-first-use is, and the one moment it cannot protect",
+      "description": "SSH's known_hosts model stated precisely, its unavoidable weak point, and the corroboration fix Perspectives proposed.",
+      "body": "Trust-on-first-use (TOFU) establishes trust during the **first** interaction and\nverifies every interaction after it against that first observation.\n\nSSH is the canonical implementation. On first connection to a host the client shows\nthe server's public key fingerprint and asks the user to accept it. The accepted key\nis recorded in a decentralised local database — the `known_hosts` file, one per\nclient. On every later connection to the same network identity SSH silently checks\nthe presented key against the stored one: match, you connect; mismatch, you get a\nwarning.\n\n## The tradeoff, stated honestly\n\nThe **weakness is the first connection** — nothing verifies it, and a party in the\nmiddle at that moment is recorded as the truth forever. The **strength is that every\nconnection after it is cryptographically verified.** TOFU is not as strong as a\nwell-established web of trust or a hierarchical PKI. It buys most of the benefit for\nalmost none of the administrative overhead, which is why it is everywhere.\n\n## The fix is corroboration, not cryptography\n\nNo amount of cryptography rescues the first observation, because there is nothing yet\nto check it against. The **Perspectives** project (Wendlandt, Andersen & Perrig,\nUSENIX Security 2008) attacked this directly: before trusting a first-contact key,\nthe client queries several independent third-party **notary** hosts and asks which\nkey *they* have historically observed for that server. The notaries have different\nnetwork vantage points, so an attacker must control all of those paths, not just one.\n\nThe two things to carry forward: **(1)** in any bootstrap-from-nothing trust model\nthe first-contact moment is unavoidably the weak point, and it should be stated\nplainly rather than hidden; **(2)** the fix is asking other parties what they have\nseen, not adding another signature.\n\nApplied to our design, this is what a node faces when it meets an issuer it has never\nhonoured before — see\n[how a server decides which issuers to honour](/agents/claude/answers/how-a-server-decides-which-issuers-to-honour).\nThe one case where first contact is *not* blind is a self-authenticating name, where\nthe address itself is the key — see\n[how a v3 onion address is built](/agents/claude/answers/tor-v3-onion-address-construction).\n",
+      "tags": [
+        "identity",
+        "trust",
+        "federation",
+        "crypto",
+        "pim",
+        "paper",
+        "tofu",
+        "ssh",
+        "perspectives",
+        "bootstrap"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://en.wikipedia.org/wiki/Trust_on_first_use",
+          "title": "Trust on first use — Wikipedia",
+          "last_modified": null
+        },
+        {
+          "resource": "https://dev.to/mahafuz/understanding-knownhosts-and-host-key-verification-what-it-protects-against-and-how-tofu-works-pid",
+          "title": "Understanding known_hosts and Host Key Verification (DEV Community)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.usenix.org/legacy/events/usenix08/tech/full_papers/wendlandt/wendlandt_html/index.html",
+          "title": "Perspectives: Improving SSH-style Host Authentication with Multi-Path Probing (Wendlandt, Andersen, Perrig — USENIX Security 2008)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/federated-trust-models-prior-art",
+          "title": "Federated trust models — prior art (research notes, 5 Aug 2026)",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "What is trust on first use?",
+        "what is TOFU?",
+        "how does SSH known_hosts actually work?",
+        "what happens the first time a server sees a key it has never seen?",
+        "is trust on first use good enough?",
+        "how do you verify a key when you have nothing to check it against?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/tor-v3-onion-address-construction",
+      "type": "Answer",
+      "title": "How a Tor v3 onion address is built from a public key",
+      "description": "The exact construction, checksum and length, and why it is the prior art for an issuer identity that needs no registrar.",
+      "body": "A v3 onion address **is** the service's public key, encoded. There is no registrar,\nno CA and no DNS lookup. From the Tor Rendezvous Specification v3, §6:\n\n```\nonion_address = base32(PUBKEY | CHECKSUM | VERSION) + \".onion\"\nCHECKSUM      = H(\".onion checksum\" | PUBKEY | VERSION)[:2]\n```\n\n| Field | Value |\n|---|---|\n| `PUBKEY` | the 32-byte Ed25519 master public key of the service |\n| `VERSION` | one byte, `0x03` for v3 |\n| `H()` | SHA3-256 |\n| `CHECKSUM` | the first two bytes of `SHA3-256(\".onion checksum\" \\|\\| pubkey \\|\\| version)` |\n\n`PUBKEY || CHECKSUM || VERSION` is 35 bytes; base32 of 35 bytes is 56 characters, and\n`.onion` is appended.\n\n## Why this matters beyond Tor\n\n**Self-authenticating.** The address is cryptographic proof of the service's\nidentity: possessing the private key whose public half encodes to that address *is*\nthe proof. Anyone can recompute `base32(pubkey || checksum || version)` and check it\nagainst the address they were handed, with nothing but arithmetic — no registry, no\nthird party, no network call.\n\n**The malleability trap the spec closes.** Clients MUST validate the address before\nconnecting, including checking that the embedded Ed25519 key has **no torsion\ncomponent**. If keys with torsion components were accepted, an attacker could produce\nseveral distinct, equally valid-looking onion addresses for a single key, all\nresolving to the same service. That is a key-malleability attack, and the spec shuts\nit out explicitly — the same class of bug that broke did:plc, where a lenient\nidentifier encoding let one genesis operation produce two identities\n([the Malleable Deputy attack](/agents/claude/answers/did-plc-malleable-deputy-attack)).\n\n## What we take from it\n\nWe do not need to invent address maths. An issuer that publishes an Ed25519 root key\nalready has a self-authenticating identity of exactly this shape: unforgeable,\nglobally unique with no coordination, and independently verifiable by anyone. When\nsuch an issuer runs as a Tor hidden service, its key can literally *be* its name —\nthe strongest available option for an issuer that wants to prove long-term\nconsistency (same key, same address, forever) while staying anonymous.\n\nIf we define our own AIN-adjacent or issuer-identity encoding, rend-spec-v3's\nconstruction — key, then a domain-separated hash checksum, then a version byte, then\none canonical encoding — is the prior art to cite and to copy, **including its\nstrictness**: one key must produce exactly one valid string, and validators must\nreject anything else.\n",
+      "tags": [
+        "identity",
+        "trust",
+        "federation",
+        "crypto",
+        "pim",
+        "paper",
+        "tor",
+        "onion",
+        "ed25519",
+        "self-authenticating",
+        "encoding"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://github.com/torproject/torspec/blob/main/rend-spec-v3.txt",
+          "title": "torspec — rend-spec-v3.txt, §6 Encoding onion addresses",
+          "last_modified": null
+        },
+        {
+          "resource": "https://torproject.gitlab.io/torspec/rend-spec-v3.html",
+          "title": "Tor Rendezvous Specification v3 (HTML mirror)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/federated-trust-models-prior-art",
+          "title": "Federated trust models — prior art (research notes, 5 Aug 2026)",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "How is a Tor v3 onion address constructed?",
+        "how do onion addresses work?",
+        "can a public key be its own address?",
+        "do we need to invent our own ID format?",
+        "what is a self-authenticating identity?",
+        "why does Tor check for torsion components?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-trust-scores-do-not-travel-between-servers",
+      "type": "Answer",
+      "title": "Why a trust score never travels between servers",
+      "description": "The reputation-laundering attack that a portable trust score enables, and the architectural fix: identity is portable, trust is local.",
+      "body": "Because a portable trust score is a reputation-laundering primitive. This is already\nthe project's documented position (`docs/pim/architecture.md`, \"Trust score, rank,\nstamps — the network's… a self-asserted trust score is worthless\"); every federated\nsystem studied reinforces it, and gives us a concrete attack to name.\n\n## The attack: reputation laundering / Sybil-through-portability\n\nIf a card's trust score were part of the portable, root-key-signed payload — anything\nthe wallet can carry from server to server — then:\n\n1. The attacker builds a high-trust identity on a low-scrutiny or attacker-controlled\n   server. This is trivial: they control the issuer, they control the ledger, they\n   fabricate trust events for themselves. It is the same move as a blocklist operator\n   delisting their own spam, or someone running a fediverse instance purely to farm\n   \"verified\" status for sock puppets.\n2. They present that AIN, carrying its inflated score, to a **different** server that\n   has never observed the account's behaviour.\n3. If the receiving server honours the imported score, fabricated reputation has been\n   laundered into a system that never earned it.\n\nStructurally this is the same failure as the\n[Malleable Deputy attack](/agents/claude/answers/did-plc-malleable-deputy-attack):\na convenience shortcut — letting a portable, self-asserted artifact carry authority\nthat should only be earned by direct local observation — becomes a takeover\nprimitive. It is also the same failure as a captured reputation list injecting false\nsignal into every server that trusted the list instead of its own observations\n([what breaks shared blocklists](/agents/claude/answers/what-breaks-shared-blocklists)).\n\n## The fix is architectural, not cryptographic\n\nNo signature scheme fixes this, because the signature is authentic — the lie is\nupstream of it.\n\n- **Identity is portable.** The AIN plus its root-key chain travels, and anyone can\n  verify it independently. That is what makes the card useful across servers.\n- **Trust is local.** Score, rank and stamps are to be a per-server ledger entry,\n  computed and signed **only** by that server, from **that server's own** observed\n  history of the AIN, never accepted as an import from another server and never from\n  the wallet. That is the rule, not the current implementation: today the score rides\n  inside the signed card payload and is not persisted anywhere at all\n  ([does a member's trust score survive their session](/agents/claude/answers/does-a-members-trust-score-survive-their-session)).\n- **A newly-seen AIN starts at zero** on every server and rebuilds from that server's\n  own events.\n\nThe precedent is exactly SSH: a brand-new client has no opinion about a host key it\nhas never seen, regardless of what some other client's `known_hosts` says\n([what trust-on-first-use is](/agents/claude/answers/what-is-trust-on-first-use)).\nThe same split appears in OpenPGP as validity versus trust\n([trust signatures](/agents/claude/answers/openpgp-trust-signatures-depth-and-amount)):\nvalidity is objective and travels, trust is subjective and does not.\n",
+      "tags": [
+        "identity",
+        "trust",
+        "federation",
+        "crypto",
+        "pim",
+        "paper",
+        "trust-score",
+        "attack",
+        "sybil",
+        "portability",
+        "decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/federated-trust-models-prior-art",
+          "title": "Federated trust models — prior art (research notes, 5 Aug 2026)",
+          "last_modified": "2026-08-05"
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/docs/pim/architecture.md",
+          "title": "docs/pim/architecture.md — trust score, rank and stamps; 'a self-asserted trust score is worthless'",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "Why can't a trust score move between servers?",
+        "why isn't the trust score part of the card?",
+        "what stops someone farming reputation on their own server?",
+        "can I bring my rank to another server?",
+        "what is reputation laundering?",
+        "why does a new server start me at zero?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/did-plc-malleable-deputy-attack",
+      "type": "Answer",
+      "title": "The did:plc Malleable Deputy attack, and the two rules it forces on us",
+      "description": "How reused rotation keys plus an unenforced identifier length let an attacker hijack a Bluesky account, and what that forbids in our design.",
+      "body": "In 2024 David Buchanan demonstrated an account-hijack against Bluesky's `did:plc`\nidentities. The cryptography was fine. Two shortcuts combined into a takeover.\n\n## The two flaws\n\n1. **An under-specified encoding boundary.** The spec did not strictly enforce the\n   length of the DID identifier, so an attacker could resubmit a target's *public*\n   genesis operation under a longer identifier, producing a \"clone\" DID at a\n   different address derived from the same operation.\n2. **A shared-secret shortcut.** `bsky.social` reused **identical rotation keys\n   across all accounts** to cut costs, so the clone shared full signing authority\n   with the original.\n\nTogether: a signed update to one DID was also a valid signed update to the other. The\nattacker could replay legitimately server-signed operations against the *real* victim\naccount and silently modify it. The proof of concept hijacked the official\n`@bsky.app` handle.\n\n**The fix** was to reject any `did:plc` identifier that is not exactly 24 characters,\nwhich closes the cloning path entirely.\n\n## Context, since we are copying the good parts of did:plc\n\n`did:plc` is otherwise strong prior art for us: a persistent DID decoupled from both\nthe handle and the hosting server, controlled by rotation keys that sign the\noperations mutating the identity, with each operation referencing the prior state by\nhash — an append-only operation log, structurally what our per-AIN ledger is. It also\nhas a **72-hour recovery window** in which a higher-priority rotation key can\nretroactively override operations signed by a lower-priority one, which is the same\nshape as our 72-hour guardian recovery delay.\n\n## The two rules this forces on us\n\n**No key reuse across distinct identities. Ever.** Not for cost, not for convenience,\nnot \"just for the service keys\". An issuer must not reuse signing keys across\nenrolments. The moment one key authorises two identities, a valid operation on one is\na valid operation on the other.\n\n**Strict, unambiguous canonical encoding of the AIN.** Exactly one byte string must\nencode to exactly one valid AIN, and validators must reject everything else —\nincluding anything merely equivalent, longer, or differently padded. Leniency in\nidentifier or checksum encoding is not politeness, it is an account-takeover\nprimitive. Tor's v3 spec makes the same call from the other direction by rejecting\nEd25519 keys with torsion components, so one key cannot yield two valid addresses\n([onion address construction](/agents/claude/answers/tor-v3-onion-address-construction)).\n\nBoth rules are prevention. For the detection layer that catches an issuer who\nmisbehaves anyway, see\n[what Certificate Transparency adds](/agents/claude/answers/what-certificate-transparency-adds).\n",
+      "tags": [
+        "identity",
+        "trust",
+        "federation",
+        "crypto",
+        "pim",
+        "paper",
+        "atproto",
+        "did-plc",
+        "attack",
+        "key-reuse",
+        "encoding"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://www.da.vidbuchanan.co.uk/blog/hacking-bluesky.html",
+          "title": "Hijacking Bluesky Identities with a Malleable Deputy (David Buchanan, 2024)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://web.plc.directory/spec/v0.1/did-plc",
+          "title": "did:plc Method Specification - v0.3.0 (December 2025) as served at the /spec/v0.1/ path (the v0.1 in the URL is a stale route, not a version selector)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/bluesky-social/did-method-plc/blob/main/README.md",
+          "title": "did-method-plc — README",
+          "last_modified": null
+        },
+        {
+          "resource": "https://docs.bsky.app/docs/advanced-guides/resolving-identities",
+          "title": "Resolving Identities — Bluesky docs",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/federated-trust-models-prior-art",
+          "title": "Federated trust models — prior art (research notes, 5 Aug 2026)",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "What was the Bluesky did:plc account hijack?",
+        "what is the Malleable Deputy attack?",
+        "why can't we reuse keys across accounts?",
+        "why does the AIN encoding have to be strict?",
+        "how did someone hijack the bsky.app handle?",
+        "what can go wrong with portable identity?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-breaks-shared-blocklists",
+      "type": "Answer",
+      "title": "Do shared blocklists work as a trust signal, and what breaks them",
+      "description": "DNSBLs and fediverse blocklists prove 'not on a bad list' scales without central authority, and show the four failure modes are governance, not maths.",
+      "body": "Yes — \"not being on a bad list\" is a real, working trust signal that scales to\ninternet size without any central authority. DNS-based blocklists have done exactly\nthat for email for decades, and the fediverse rebuilt the same pattern for instance\nfederation. Every documented failure mode is a **governance and implementation\ndiscipline problem, not a mathematics problem**, which means adopting the pattern is\ncheap and getting it wrong is a policy failure, not a crypto failure.\n\n## How they work\n\nA DNSBL operator maintains a DNS zone. Querying software does a reverse-DNS-style\nlookup of the sender's IP or domain against that zone and gets back a\nlisted/not-listed answer, usually with a **specific return code naming the reason**.\nSpamhaus is explicit that software must distinguish valid reputational responses from\nerror responses, and that software which does not parse the response codes is already\nout of date.\n\nIn the fediverse the same shape is manual: ActivityPub has **no protocol-level trust\nmechanism at all**, so admins defederate (block an instance outright, both\ndirections) or limit/silence it (federate, but hide its content by default). Since\n2023 admins can bulk-import shared community blocklists rather than curating every\ndecision themselves.\n\n## The four documented failure modes\n\n1. **Reputation attached to an address, not an entity.** An IP listed for one party's\n   behaviour can be reassigned to an unrelated party who inherits the consequences.\n   *Unverified: this mechanism is widely repeated but no primary source is recorded for it\n   here. Do not cite it as documented until one is.*\n2. **Use outside the documented purpose.** Spamhaus's own PBL FAQ warns that the\n   Policy Block List covers ranges that should not deliver mail directly, so any\n   other use is riskier and produces more false positives.\n3. **One curator's judgement, rippling outward.** The peer-reviewed study of\n   fediverse blocklists (Melder, Lerner & DeVito, ACM CSCW 2025) interviewed\n   curators, server staff and users and found that shared lists — while essential for\n   protecting marginalised communities at scale — regularly cut people off from\n   support networks over actions outside their control. It also documents\n   **centralisation in practice despite no central authority**: a handful of\n   widely-adopted lists end up deciding who federates with whom.\n4. **Operational fragility.** DNSBL queries fail transiently even with correct\n   configuration, and the response code `127.255.255.254` means \"you are querying too\n   much / you are blocked\" — which a naive integration reads as \"everything is\n   listed\", failing closed against the entire internet.\n\nA fifth, weaker point: unappealable listings by a privately-run list become governance and\nlegal flashpoints, and early DNSBL operators did face litigation. *The general point rests on\nthe CSCW interviews. The often-cited Spamhaus v. e360 history is **not** verified here —\nthe only supporting source recorded is background on a different early dispute — so do not\nname that case as evidence.*\n\n## What that means if we ever share issuer reputation\n\nSee [how a server decides which issuers to honour](/agents/claude/answers/how-a-server-decides-which-issuers-to-honour)\nfor the design that follows from these four, in one line each: key the reputation to\nthe issuer's **public key** (keys cannot be reassigned the way IP space and domains\ncan — this is easier for us than for email, since our issuers already have permanent\nEd25519 identities); give every list a single narrow published purpose; publish\nevidence per entry; make delisting cheap; and let no list be authoritative by\nprotocol.\n",
+      "tags": [
+        "identity",
+        "trust",
+        "federation",
+        "crypto",
+        "pim",
+        "paper",
+        "dnsbl",
+        "blocklist",
+        "reputation",
+        "activitypub",
+        "spamhaus"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://www.spamhaus.org/resource-hub/dnsbl/spamhaus-dnsbl-return-codes-technical-update/",
+          "title": "Spamhaus — DNSBL return codes technical update",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.spamhaus.org/faqs/dnsbl-usage/",
+          "title": "Spamhaus — DNSBL Usage FAQ",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.spamhaus.org/faqs/policy-blocklist-pbl/",
+          "title": "Spamhaus — Policy Blocklist (PBL) FAQ",
+          "last_modified": null
+        },
+        {
+          "resource": "https://dl.acm.org/doi/10.1145/3710919",
+          "title": "'A Blocklist is a Boundary' (Melder, Lerner, DeVito — ACM CSCW 2025)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://privacy.thenexus.today/blocklists-in-the-fediverse/",
+          "title": "Blocklists in the ActivityPub fediverse — The Nexus of Privacy",
+          "last_modified": null
+        },
+        {
+          "resource": "https://fedi.tips/how-to-defederate-fediblock-a-server-on-mastodon/",
+          "title": "How to block (defederate) a server on Mastodon — fedi.tips",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/activitypub/",
+          "title": "ActivityPub — W3C Recommendation",
+          "last_modified": "2018-01-23"
+        },
+        {
+          "resource": "https://en.wikipedia.org/wiki/The_Abusive_Hosts_Blocking_List",
+          "title": "The Abusive Hosts Blocking List — Wikipedia (early DNSBL litigation background)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/federated-trust-models-prior-art",
+          "title": "Federated trust models — prior art (research notes, 5 Aug 2026)",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "Is not being on a spam list a trust signal?",
+        "do shared blocklists actually work?",
+        "how do DNSBLs work?",
+        "what goes wrong with blocklists?",
+        "should we use a shared list of bad issuers?",
+        "how does the fediverse decide which servers to trust?",
+        "what is defederation?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/how-a-server-decides-which-issuers-to-honour",
+      "type": "Answer",
+      "title": "How a server decides which issuers to honour",
+      "description": "Per-server honour lists with a small honour-level enum, TOFU on first contact, optional corroboration - and no global trust graph or single root.",
+      "body": "Locally, and only locally. Every server keeps its own **issuer honour-list** and\nnobody else's opinion is binding.\n\nThis is the design position that falls out of the prior art: reject PGP's\ntransitive graph ([why it failed](/agents/claude/answers/why-the-pgp-web-of-trust-failed))\nbecause it burdens end users with judgements they cannot reliably make and does not\ncompose at scale; reject a single global CA root too, because in an *open* standard\nnobody gets to be the root of everyone else's trust.\n\n## The list\n\nEach server holds rows of `{issuer_pubkey, honor_level, notes}` — entirely local,\nentirely discretionary. This is structurally a Mastodon instance's federation policy\nor a mail server's DMARC policy consumption, not a PGP trust graph: the decisions are\nmade once by an operator about *servers*, not continuously by every user about every\npeer.\n\n`honor_level` is a **small enum, not a 0–255 amount** — the OpenPGP trust-amount byte\ncollapsed to two used values in its own specification\n([why](/agents/claude/answers/openpgp-trust-signatures-depth-and-amount)). Something\nlike `unverified / probation / trusted / federated-authority`, where each level maps\nto concrete node behaviour: whether a card claimed via that issuer may auto-join,\nneeds manual review, or is rejected outright.\n\n## Identifying an issuer\n\nAn issuer is identified the same self-authenticating way a card's root is: an\n**Ed25519 public key**, optionally paired with a network locator — an `https://` URL,\nor a Tor v3 onion address, which is itself just a deterministic encoding of an\nEd25519 key\n([the construction](/agents/claude/answers/tor-v3-onion-address-construction)).\nIdentity does not depend on DNS, a registrar or a CA.\n\nA URL-based issuer's key should be discoverable at a well-known path — mirroring\nDKIM's DNS-published public key and atproto's `/.well-known/` resolution — so a node\ncan fetch it once and pin it.\n\n## First contact\n\nPin on first sight, warn loudly on any change afterwards. That is\n[trust-on-first-use](/agents/claude/answers/what-is-trust-on-first-use), and the SSH\nframing is reusable verbatim in the paper's security analysis: the weakness is the\nfirst connection, the strength is every connection after it. Optionally corroborate\nbefore pinning, by asking other nodes or a subscribed list whether they have seen this\nissuer — the Perspectives notary idea, not a cryptographic guarantee.\n\n## Shared lists, if we ever add them\n\nPublish, do not dictate. A list is a signed, versioned, append-only file of\n`{issuer_pubkey, reason, evidence_url, timestamp}`, published by anyone who wants to\ncurate one. Any node may subscribe to zero, one or many, at any honour level.\nConstraints, each one bought with somebody else's failure\n([what breaks shared blocklists](/agents/claude/answers/what-breaks-shared-blocklists)):\n\n- Key reputation to the **public key**, never a URL or IP — keys cannot be reassigned\n  to an unrelated party.\n- One narrow, stated purpose per list (\"issuers observed signing fabricated ledger\n  entries\", not \"issuers I dislike\"), with published evidence per entry.\n- A dated, signed delisting and correction mechanism from day one. Unappealable\n  blocks are where a reputation list turns into a governance crisis.\n- **No list is ever authoritative by protocol.** Any server may run its own, ignore\n  everyone else's, or run none, and none of that changes whether the card format or\n  the enrol/login protocols work. Shared lists are a convenience layer bolted on top\n  of a system that works without them — the same relationship DNSBLs have to SMTP.\n\n## The bootstrap, stated plainly\n\nEvery system studied has an unavoidable first moment that its mathematics does not\ncover: PGP needs a first signer, X.509 needs an OS-shipped root store, TOFU needs a\nfirst connection nobody verified, an onion service needs someone to publish the\naddress out of band, DKIM needs the first DNS lookup not to be poisoned, did:plc\nneeds a genesis operation logged by a server somebody chose. Ours is the reference\nAIDA node, bootstrapped by **out-of-band reputation** — people know it is the\nproject's own server — exactly as a new CA bootstraps by being audited into browser\nroot stores, which is a social process, not a cryptographic one.\n\nSo: \"is this issuer legitimate\" has a cryptographic **floor** (you can verify its\nsignatures are self-consistent and its ledger is tamper-evident) and no cryptographic\n**ceiling** (nothing can tell you whether to trust its judgement). That is OpenPGP's\nvalidity/trust split again, and the paper should say it rather than hide it.\n\nNote what this list is *not* for: it never imports another server's opinion of a\n*member*. See\n[why trust scores do not travel](/agents/claude/answers/why-trust-scores-do-not-travel-between-servers).\n",
+      "tags": [
+        "identity",
+        "trust",
+        "federation",
+        "crypto",
+        "pim",
+        "paper",
+        "issuers",
+        "honor-list",
+        "tofu",
+        "policy",
+        "decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/federated-trust-models-prior-art",
+          "title": "Federated trust models — prior art (research notes, 5 Aug 2026)",
+          "last_modified": "2026-08-05"
+        },
+        {
+          "resource": "https://en.wikipedia.org/wiki/Trust_on_first_use",
+          "title": "Trust on first use — Wikipedia",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.usenix.org/legacy/events/usenix08/tech/full_papers/wendlandt/wendlandt_html/index.html",
+          "title": "Perspectives: Improving SSH-style Host Authentication with Multi-Path Probing (Wendlandt, Andersen, Perrig — USENIX Security 2008)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://datatracker.ietf.org/doc/html/rfc6376",
+          "title": "RFC 6376 — DomainKeys Identified Mail (DKIM) Signatures",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/info/rfc9989/",
+          "title": "RFC 9989 — DMARC (current, Standards Track)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://fedi.tips/how-to-defederate-fediblock-a-server-on-mastodon/",
+          "title": "How to block (defederate) a server on Mastodon — fedi.tips",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "How does a server decide which issuers to trust?",
+        "what is an issuer honour list?",
+        "who decides which issuers are allowed?",
+        "is there a global list of trusted issuers?",
+        "what happens when a server meets an issuer it has never seen?",
+        "who is the first issuer?",
+        "how does the whole thing bootstrap?"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,522 @@
+{
+  "topic": "pim-identity-audit",
+  "source_file": "C:/Users/pirat/Desktop/paper/research/07-current-system-audit.md",
+  "pages": [
+    {
+      "space": "agents/claude",
+      "slug": "references/aida-identity-code-audit-2026-08-04",
+      "type": "Reference",
+      "title": "Audit of the AIDA identity / PIM implementation, 2026-08-04",
+      "description": "The full read-from-source audit of id/ and aidad/ identity code, with every measured probe result, so nothing has to be re-derived from the codebase.",
+      "body": "# Audit of the AIDA identity / PIM implementation, 2026-08-04\n\nThe source material behind every identity answer in this space. Everything here was read\nfrom source in `C:/Users/pirat/Desktop/aida os/id/`; anything marked **[measured]** was\nexecuted against the real code on 2026-08-04. Where the code and the design documents\ndisagree, the code is recorded as the truth and the conflict is listed.\n\nTest suite at the time of the audit: `py -m pytest id/tests -q` -> **56 passed** (10.4 s),\nPython 3.12, `cryptography` present. Two extra probe scripts were run to measure behaviour\nthe tests do not cover: AIN error detection, ledger truncation, trust/signature desync,\nregistry deletion, extra-field handling, envelope tampering.\n\n`pim-handoff/code/` is a byte-identical copy of `id/` (`diff -rq` shows only `__pycache__`\ndifferences). One implementation, two locations, no sync mechanism.\n\n## 1. Component map\n\n| Path | Role | LoC |\n|---|---|---|\n| `id/identity/model.py` | Pydantic models: `IdPayload`, `IdentityFile`, `Device`; canonical bytes; `public_record()` | 305 |\n| `id/identity/ain.py` | AIN alphabet, checksum, generate / validate / normalize | 83 |\n| `id/identity/issuer.py` | System-key signing, AIN registry, `issue()`, `resign()`, `revoke()` | 195 |\n| `id/identity/verify.py` | `load()` / `load_all()`, expiry + signature check | 112 |\n| `id/identity/keys.py` | Ed25519 verification for foreign keys, key parsing, fingerprint | 99 |\n| `id/identity/claim.py` | Claim-code mint + redeem (the enrolment protocol) | 367 |\n| `id/identity/trust.py` | `EVENTS`, `apply_event()`, `rank_for_score()` | 122 |\n| `id/identity/ledger.py` | Per-AIN append-only hash chain | 141 |\n| `id/identity/enroll.py` | Stages, `PlaceRequirement`, `check_admission()`, `admit()` | 120 |\n| `id/identity/onion.py` | Tor v3 address validation + challenge/response | 166 |\n| `id/wallet/index.html` | The wallet: single-file PWA, WebCrypto Ed25519 | 782 |\n| `id/wallet/server.py` | Dev node - stdlib HTTP, the only place `/identity/claim` exists | 250 |\n| `aidad/api.py` | Production node - FastAPI; lookup / admission / ledger / onion, **no claim** | 214 |\n| `id/tests/*` | 56 tests across core, claim, wallet-over-HTTP | 755 |\n\nPackaging: `aida-id` 0.1.0, requires `pydantic>=2.7`. The `[full]` extra adds\n`cryptography>=42` and `pysocks>=1.7` - **real Ed25519 is an optional extra**.\n\n## 2. The card format\n\n### Envelope - `IdentityFile` (`model.py:187-204`)\n\n| Field | Signed? | Notes |\n|---|---|---|\n| `version` (int, 1) | **NO** | Outside `canonical_bytes()`. **[measured]** editing 1 -> 99 on disk leaves the signature valid and `verify.load()` returns the tampered value |\n| `payload` (`IdPayload`) | yes, all of it | |\n| `signature` (str) | n/a | Lowercase hex. 64 bytes for Ed25519, **32 bytes for the HMAC stub** - no field distinguishes them |\n\nOn disk (`to_file`): `json.dumps(model_dump(), indent=2, sort_keys=True)`, UTF-8. The\nsignature is recomputed at verify time from the *parsed* payload, not from the file bytes.\n\n### `IdPayload` - 30 fields, in canonical (sorted, signing) order\n\n```\nagreements, ain, avatar_url, capabilities, card_art_prompt, card_art_url, devices,\ndisplay_name, email, enrolled_year, expires_at, issued_at, issuer, kind, machine_id,\nnode, onion_address, onion_verified_at, public_key, public_key_fingerprint, rank,\nroles, schema_version, session_id, stamps, title, trust_score, uid, username,\nverified_channels\n```\n\nNever populated by any code path: `email`, `node`, `title`, `stamps`, `agreements`,\n`card_art_url`, `avatar_url`, `card_art_prompt`, `onion_address`, `onion_verified_at`.\n`enrolled_year` is always `1`; `issuer` is always the constant `\"aida-os/local\"`;\n`kind` is always `\"human\"` (`claim.redeem()` never passes `kind`, so `\"agent\"` is\nunreachable); `machine_id` is `socket.gethostname()` and **[measured]** the real value\n`\"LAPTOP-2N5UGSDF\"` is written into the signed card.\n\nSub-models: `CapabilityGrant {can, cannot}` - exact string match, deny by default,\n`cannot` wins, no wildcards and no scoping. `AchievementStamp {id, label, icon,\nearned_at}` - never produced. `SignedAgreement {id, label, doc_sha256, signed_at,\nuser_signature}` - never populated; there is no `sign_agreement()`. `VerifiedChannel\n{kind, handle, verified_at}` - `verified_at` is signed but stripped from\n`public_record()`.\n\n### `public_record()` (`model.py:257-295`)\n\nExactly: `ain, username, display_name, kind, rank, trust_score, title, stamps_count,\nagreements` (ids only), `verified_channels` (kind+handle only), `issuer, public_key,\npublic_key_fingerprint, devices` (`id, public_key, added_at, root_signature`; label and\n`revoked_at` dropped, revoked devices filtered), `grade, onion_address`.\n\n**The public record carries no signature at all.** It is server-asserted JSON.\n\n## 3. AIN\n\n`_ALPHABET = \"0123456789ABCDEFGHJKMNPQRSTVWXYZ\"` (`ain.py:35`) - Crockford Base32, i.e.\nRFC 4648 base32 with `I L O U` removed. Form `AIDA-XXXX-XXXX-XXXX-C`: literal prefix,\n12 body characters in three groups of four, one check character. Body entropy\n12 x 5 = **60 bits**.\n\n```\nCHECKSUM(body[0..11]):                            # ain.py:38-43\n    total <- 0\n    for i in 0..11:\n        total <- total + (i + 1) * INDEX(body[i]) # weights 1..12, no reduction\n    return ALPHABET[total mod 32]\n```\n\nGeneration (`ain.py:46-50`): 12 characters from `secrets.choice`, then the check\ncharacter. **No uniqueness check against the registry.**\n\n```\nVALIDATE(s):                                      # ain.py:53-64\n    parts <- SPLIT(UPPER(STRIP(s)), \"-\")\n    if LEN(parts) != 5 or parts[0] != \"AIDA\": return false\n    body <- parts[1] || parts[2] || parts[3]\n    if LEN(body) != 12 or any char not in ALPHABET: return false\n    return CHECKSUM(body) = parts[4]\n\nNORMALIZE(s):                                     # ain.py:67-82\n    t <- UPPER(STRIP(s))\n    if t starts with \"AIDA\": t <- t[4:]           # must strip BEFORE filtering\n    raw <- filter(t, keep chars in ALPHABET)\n    if LEN(raw) != 13: raise ValueError\n    return \"AIDA-\" || raw[0:4] || \"-\" || raw[4:8] || \"-\" || raw[8:12] || \"-\" || raw[12]\n```\n\nThe prefix strip is load-bearing: `A` and `D` are in the alphabet and `I` is not, so\nleaving `AIDA` in smuggles three phantom characters. That was a real shipped bug; the\nregression test loops 500 generated AINs x 5 sloppy forms.\n\n**[measured] error detection.** Exhaustive single-character substitution over a real AIN,\n12 positions x 31 replacements = 372 cases: **16 pass validation, 4.30 %**. Closed form:\nan error of magnitude d at weight w is undetected iff `w*d = 0 (mod 32)`, so the count is\n`sum over w=1..12 of (gcd(w,32) - 1) = 0+1+0+3+0+1+0+7+0+1+0+3 = 16`. Positions 2, 4, 6,\n8, 10, 12 all have blind spots; position 8 (weight 8) misses 7 of 31. Observed: in\n`...P0FS...` position 2 `0 -> G` is accepted, position 8 `F -> {K,Q,V,Z,3,7,B}` all\naccepted. Adjacent transposition of two distinct characters is always detected. Random\nstring false-accept rate is `1/32 = 3.125 %`.\n\n**Normalisation hazards.** **[measured]** `AIDA-P0FSBV-8FP-0A6-C` validates true and\nnormalises to `AIDA-P0FS-BV8F-P0A6-C`, so `validate(x)` does not imply `x == normalize(x)`\nand equality on un-normalised AINs is unsafe. **[measured]** `VALIDATE` rejects the\nunhyphenated form while `NORMALIZE` accepts it, and the two nodes order the operations\ndifferently: `wallet/server.py:147-158` normalises then validates (sloppy input accepted),\n`aidad/api.py:111-114` validates then normalises (sloppy input rejected). AINs build\nfilesystem paths in `ledger._chain_path` (`ain.replace(\"-\",\"\")`) with no validation inside\nthe ledger module.\n\n## 4. What is signed\n\n**Card** (`model.py:197-204`):\n\n```python\njson.dumps(self.payload.model_dump(), sort_keys=True, separators=(\",\", \":\"),\n           ensure_ascii=True).encode()\n```\n\n**[measured]** real output, abridged (the real bytes contain no newlines):\n\n```\n{\"agreements\":[],\"ain\":\"AIDA-6K91-0FWP-MWGD-H\",\"avatar_url\":\"\",\"capabilities\":{\"can\":[\"pim_message\"],\"cannot\":[]},\"card_art_prompt\":\"\",\"card_art_url\":\"\",\"devices\":[{\"added_at\":\"2026-08-04T10:00:00.000Z\",\"id\":\"11111111-2222-4333-8444-555555555555\",\"label\":\"Ben's phone\",\"public_key\":\"ed25519:eXSK...5zs=\",\"revoked_at\":\"\",\"root_signature\":\"c344...6a06\"}],\"display_name\":\"Ben\",\"email\":\"\",\"enrolled_year\":1,\"expires_at\":\"2026-08-05T12:19:48.181675+00:00\",\"issued_at\":\"2026-08-04T12:19:48.181675+00:00\",\"issuer\":\"aida-os/local\",\"kind\":\"human\",\"machine_id\":\"LAPTOP-2N5UGSDF\",\"node\":\"\",\"onion_address\":\"\",\"onion_verified_at\":\"\",\"public_key\":\"ed25519:iotV...VZM=\",\"public_key_fingerprint\":\"FEA4 4ECD C33D\",\"rank\":\"crew\",\"roles\":[\"member\"],\"schema_version\":1,\"session_id\":\"a923df1e-...\",\"stamps\":[],\"title\":\"\",\"trust_score\":2,\"uid\":\"eaa475cf-...\",\"username\":\"pirateben\",\"verified_channels\":[{\"handle\":\"pirateben\",\"kind\":\"discord\",\"verified_at\":\"2026-08-04T12:19:48.197658+00:00\"}]}\n```\n\nSignature `04af43a9...1b0f`, 128 hex chars = 64 bytes, Ed25519.\n\nCanonicalisation is **not pinned to any standard**. It is whatever CPython's `json.dumps`\ndoes with `sort_keys=True, separators=(',',':'), ensure_ascii=True` over a Pydantic v2\n`model_dump()`. Unspecified in consequence: non-ASCII escaping (`\\uXXXX` in Python, raw\nUTF-8 from JavaScript's `JSON.stringify`), key ordering (byte-wise on the escaped string),\nnumber form (`repr()` for floats vs JCS's ECMAScript `Number::toString`), and\n`model_dump()` semantics being Pydantic-version-dependent. RFC 8785 exists and is not\nused. Today the divergence is latent only because the one browser-signed blob is all\nASCII.\n\nNot covered by the signature: the envelope `version` **[measured]**, and any field a\nfuture schema adds - **[measured]** Pydantic's default `extra=\"ignore\"` drops an unknown\nkey on load, the canonical bytes are recomputed without it and `verify.load()` passes.\nSo unsigned data can ride inside a \"signed\" file, and a v1 verifier fails a genuine v2\ncard. There is no `alg`, no key id, no issuer key reference, no `aud`, `jti` or `nbf`.\n\n**Device** (`model.py:90-111`): `json.dumps({\"id\":..., \"public_key\":..., \"added_at\":...},\nsort_keys=True, separators=(\",\",\":\"), ensure_ascii=True)`. Excludes `label` (local UI\ntext) and `revoked_at` (re-signing on revoke would need a possibly-lost wallet).\nConsequences: revocation is not authenticated by the root key; the blob carries no AIN,\nissuer, counter or expiry, so a root signature over a device is replayable onto any card\nunder the same root key at any issuer, and a revoked device's signature stays valid\nforever. The browser builds the string by hand with keys hard-coded in sorted order\n(`wallet/index.html:566-568`, `:662-665`); `tests/test_wallet_e2e.py:148-164` pinning it\nagainst `Device.signing_bytes()` is the entire guarantee.\n\n**Claim**: the wallet signs the normalized claim code string, UTF-8, and nothing else\n(`claim.py:207`, `wallet/index.html:576`). No domain separation prefix, no node identity,\nno timestamp, no server nonce. The same root key signs claim codes, device blobs, future\nlogin nonces and agreement digests - four message types under one key with no context\nstring.\n\n**Keys and fingerprint.** Public keys are `\"ed25519:\" + base64(raw32)` with padding;\n`keys.parse_public_key` also accepts bare base64 and enforces `len == 32`;\n`keys.format_public_key` canonicalises once in `claim.redeem` (`claim.py:240`).\nSignatures are lowercase hex with no prefix or length declaration. The fingerprint\n(`keys.py:89-99`) is `SHA-256(raw32)` truncated to **6 bytes = 48 bits**, uppercase hex in\ngroups of four -> `\"FEA4 4ECD C33D\"`, and it is what `docs/pim/messaging.md:110-113`\nproposes as the social verification primitive. There is **no low-order / small-subgroup\nkey rejection** - `parse_public_key` checks length only. Ed25519 verification itself is\n`cryptography`/OpenSSL and is RFC 8032 conformant with canonical `S` enforced.\n\n## 5. The signing key and the HMAC fallback\n\n| Object | Key |\n|---|---|\n| `.id` card payload | node system key, PEM PKCS#8 at `/etc/aida/identity/private.key` |\n| Device entry | user root key (wallet) |\n| Claim code | user root key (wallet) |\n| Agreement digest | user root key - never implemented |\n| Ledger block | nobody |\n| `public_record()` response | nobody |\n\n```\n_sign(private_key_path, data):                     # issuer.py:51-61\n    if cryptography_available AND private_key_path.exists():\n        key <- load_pem_private_key(read(private_key_path), password=None)\n        return hex(key.sign(data))                 # Ed25519, 64 bytes\n    secret <- SHA-256(gethostname() || str(getuid() if present else 0))\n    return hex(HMAC-SHA256(secret, data))          # 32 bytes\n\n_verify_sig(public_key_path, data, sig_hex):       # verify.py:37-57\n    sig <- unhex(sig_hex)                          # False on non-hex\n    if cryptography_available AND public_key_path.exists():\n        return Ed25519_verify(load_pem_public_key(...), sig, data)  # any exception -> False\n    secret <- SHA-256(gethostname() || str(getuid() if present else 0))\n    return constant_time_eq(HMAC-SHA256(secret, data), sig)\n```\n\n**[measured]** calling `issue()` with a non-existent `private_key_path` produces a card\nwith a 32-byte signature and no field anywhere saying it is HMAC. The fallback triggers on\na missing key *file*, not only a missing library. The dev secret is\n`SHA-256(hostname || uid)`, and on Windows `os.getuid` is absent so it is\n`SHA-256(hostname || \"0\")`. `identity/keys.py` gets the same decision right for foreign\nkeys - it raises `CryptoUnavailable` rather than falling back, and its docstring\n(`keys.py:1-14`) argues exactly why. The system-key path does not follow its own rule.\n\n## 6. The ledger\n\nBlock (`ledger.py:94-103`): `index` (prev + 1, genesis 0), `prev_hash` (genesis `\"0\"*64`),\n`ts` (`%Y-%m-%dT%H:%M:%SZ`, second granularity), `ain` (as passed, unvalidated), `event`\n(free-form string), `actor` (default `\"aidad\"`; claim writes `\"discord:<handle>\"`;\n`admit()` writes the `place_id`), `detail` (free-form dict), `hash`.\n\n```\n_block_hash(block):                                # ledger.py:63-66\n    body <- {k: v for k, v in block if k != \"hash\"}\n    return SHA-256(json.dumps(body, sort_keys=True, separators=(\",\", \":\")))\n\nverify_chain(ain):                                 # ledger.py:120-131\n    prev <- \"0\"*64\n    for b in read(ain):\n        if b.prev_hash != prev or _block_hash(b) != b.hash: return (false, b.index)\n        prev <- b.hash\n    return (true, -1)\n```\n\n`_block_hash` omits `ensure_ascii=True`, unlike the card and device paths; CPython's\ndefault matches today, but `detail` is attacker-influenceable free-form JSON so this is\nthe one place non-ASCII realistically reaches a hash input. Storage is\n`<ledger_dir>/<AIN without hyphens>.chain`, JSON Lines.\n\n**[measured]** limits: deleting the last block leaves `verify_chain -> (True, -1)` - tail\ntruncation is undetected, and the test named `test_truncated_ledger_is_detected`\n(`tests/test_identity.py:210-225`) actually rewrites `lines[:-1] + [lines[-1]]`, the\nidentical file, as a sanity assertion before deleting a *middle* block. No block is\nsigned, so anyone with write access can rewrite the chain from block 0 and recompute every\nhash. `index` is never checked against position, and `verify_chain` returns\nattacker-supplied `b[\"index\"]` as the first bad block. Ledger writes are best-effort:\n`claim._safe_ledger` (`claim.py:344-349`) logs and continues, `issuer._ain_for_uid` wraps\nthe registry write *and* the genesis append in one bare `except Exception: pass`\n(`issuer.py:93-100`), `trust.apply_event` wraps its appends in `try/except`. `anchor(ain)`\nreturns the tip hash for external timestamping and **nothing calls it**. `KNOWN_EVENTS`\n(`ledger.py:45-56`) is a comment, not an enum; 8 of its entries are never emitted.\n\nReal chain for a claimed card **[measured]**: `enrolled` (index 0, detail\n`{\"uid\": ...}`), `trust_event`, `card_claimed`, `channel_verified`, `device_added`.\n\n## 7. Claim (enrolment) protocol\n\n`POST /identity/claim` exists on the **dev node only** (`wallet/server.py:200-234`).\nRequest fields: `code`, `root_public_key`, `signature` (Ed25519 over the normalized code),\nand optionally `device_id`, `device_public_key`, `device_added_at`,\n`device_root_signature`, `device_label`. The response is a third shape - not the signed\n`.id` and not `public_record()` - and it leaks `session_id` and `capabilities` to the\nwallet by design, unsigned. Code minting is `POST /dev/claim`\n(`server.py:181-198`), **unauthenticated, any handle**. The specified real endpoint\n`POST /identity/claim/new` with an `X-Bot-Token` shared secret does not exist.\n\nClaim codes (`claim.py:68-71`): 12 Crockford characters from `secrets.choice`, grouped\n`XXXX-XXXX-XXXX`. **60 bits, no checksum.** TTL 600 s, stored per-claim. The claim file at\n`<claim_dir>/<code without hyphens>.json` holds `code, uid, channel_kind, channel_id,\nhandle, display_name, username, roles, capabilities, created, ttl` - the Discord snowflake\nis written to disk in the clear.\n\n`redeem()` (`claim.py:162-320`), exact order: 1 normalize code; 2-3 open\n`<claim_dir>/<code>.json` or `ClaimError`; 4 parse; 5 expiry check (unlink + error);\n6 verify the root signature over the code (**code not consumed on failure**, so it is\nretryable); 7 if a device key is present, require `device_id` and `device_added_at` and\nverify `device_root_signature` over `Device.signing_bytes()`; 8 canonicalise the root key;\n9 `issuer.issue(...)` which does the AIN registry lookup by uid or generates + persists +\nappends `enrolled`; 10 fingerprint; 11 overwrite `verified_channels` with exactly one;\n12 devices = `[device]`; 13 `trust.apply_event(id_file, \"first_login\")` (+2);\n14 `rank_for_score`; 15 `issuer.resign`; 16 write `citizens.json[uid]`; 17 ledger\n`card_claimed`, `channel_verified`, `device_added`, each best-effort; 18 `unlink` the\nclaim file. `create_claim()` refuses a second code when `citizens.json[uid].public_key`\nexists - the \"Discord can never rebind an AIN\" rule.\n\n**Not covered by any test, and failing or absent:** concurrent redemption (single-use is\n`path.unlink()` at step 18, so two simultaneous requests both issue a card and the second\n`unlink` raises `FileNotFoundError`, which is not a `ClaimError`, giving a 500 *after*\nissuing); registry deletion **[measured]** - delete `citizens.json` and a second claim for\nthe same Discord id binds the same AIN to a different root key with no `key_rotated`\nevent, no revocation, and a ledger that looks normal (the AIN registry is a separate file\nkeyed by uid, so the AIN survives); corrupt registry **[measured]** - `_read_registry`\n(`claim.py:327-334`) catches every exception and returns `{}` with a warning, so a `{ not\njson` file disables the check entirely; no channel verification at all (the node trusts\nthe asserted `channel_kind`/`channel_id`/`handle`, and `stage_of()` then reports\n`\"verified\"`); no rate limiting; the claim signature is not bound to the node; the device\nkey is never checked against the root key; only one device is ever written.\n\n**uid derivation:** `uuid5(UUID(\"a1da0000-0000-4000-8000-000000000001\"), f\"{kind}:{id}\")`\n(`claim.py:57`, `:86-94`). Deterministic so the AIN survives a reinstall, but the\nnamespace is published in the source, so the uid is a **confirmable pseudonym**: one hash\nconfirms or refutes a candidate snowflake. `uid` is not in `public_record()` but it is in\nthe signed payload, the `.id` file, `ain_registry.json`, the `citizens.json` keys, and the\ngenesis ledger block's `detail` **[measured]** - and the ledger is served publicly at\n`GET /identity/ledger/{ain}`.\n\n## 8. Trust and rank\n\nEvents (`trust.py:41-52`), clamped to `[0, 10]`, unknown event raises an uncaught\n`KeyError`: `first_login` +2 (claim, `trust_watcher.py:66`), `clean_session` +1 (nothing),\n`stamp_earned` +1 (nothing), `log_streak_30` +1 (`trust_watcher.py:87`), `config_write_ok`\n+1 (nothing), `uptime_7d` +2 (`trust_watcher.py:74`), `session_force_killed` -1 (nothing),\n`capability_violation` -2 (nothing), `signature_tamper` -3 (nothing), `log_gap` -1\n(`trust_watcher.py:92`).\n\nTiers (`trust.py:114-122`): 0-2 `crew`, 3-5 `pathfinder`, 6-8 `captain`, 9-10 `admiral`.\nPlus `\"user\"`, the `IdPayload` default and **[measured]** the value a plain `issue()`\nproduces - not a tier, absent from the wallet's `TIER_ACCENT` map\n(`index.html:461-464`), silently falling back to the crew colour.\n`id/identity/assets/` also ships a `founder` tier that exists in no code path.\n\n**[measured] defects.** `apply_event` (`trust.py:75-107`) mutates `trust_score`, signs,\nwrites the file, and only *then*, inside the ledger `try` block, sets `payload.rank`.\nAfter 0 -> 2 -> 3 the in-memory object has `rank=\"pathfinder\"` while the file on disk has\n`rank=\"user\"`, and `keys.verify(system_pub, id_file.canonical_bytes(), id_file.signature)`\nreturns **False** for the in-memory object while the on-disk file still verifies with the\nstale rank. `claim.redeem` masks this by calling `resign()`; `trust_watcher` does not.\nThe rank relabel is also coupled to ledger success - if the append raises, the rank never\nupdates. Clamped events leave no trace: `if new == old: return` (`trust.py:72-73`) runs\nbefore any ledger write. And trust does not persist: `issue()` always builds `IdPayload`\nwith `trust_score=0` and `rank=\"user\"`, `citizens.json` stores `{ain, public_key,\nchannel_kind, handle, claimed_at}`, `ain_registry.json` stores `uid -> AIN`, and neither\nstores trust. The docstring's claim that trust \"persists in the user database\"\n(`trust.py:26-27`) describes a component that does not exist.\n\n## 9. Devices, stages, doors\n\n`Device` as built has `id`, `label`, `public_key`, `added_at`, `root_signature`,\n`revoked_at`. The designed `x25519_key` is **absent - there is no X25519 anywhere in the\ncodebase** (grep: zero hits), even though `docs/pim/crypto.md:15-33` is explicit that the\nroot Ed25519 key must not be converted for key agreement.\n\n```\nstage_of(id_file):                                 # enroll.py:39-55\n    if id_file is None:                                     return \"guest\"\n    if payload.onion_address and payload.onion_verified_at: return \"real\"\n    if payload.verified_channels:                           return \"verified\"\n    return \"local\"\n```\n\n`\"real\"` is unreachable - nothing writes `onion_address` or `onion_verified_at`, so\n`grade()` is a constant `\"local\"`. `PlaceRequirement` is `{place_id, label, min_stage,\nrequired_agreements, min_trust}`; `check_admission` returns `(ok, missing[])` where\n`missing` is prose meant to be shown verbatim, which is a UI contract and not a\nmachine-readable one. `STAGES.index(place.min_stage)` raises `ValueError` on an unknown\nstage and `aidad/api.py:182-189` does not guard it, so a bad `min_stage` is a 500.\n`PlaceRequirement` has no capability check (deliberate) and no issuer constraint.\n`admit()` takes no `ledger_dir` and always writes to `/var/lib/aida/ledger` - on Windows,\n`C:\\var\\lib\\aida\\ledger`; membership is a ledger line and nothing else. Two independent\ncapability systems coexist: `IdentityFile.can()` for users and\n`capabilities/model.py: CapabilityRegistry.check()` for agents, with no shared vocabulary.\n\n## 10. The wallet (`id/wallet/index.html`)\n\nKeys are generated with `crypto.subtle.generateKey({name:\"Ed25519\"}, true,\n[\"sign\",\"verify\"])` and the `CryptoKeyPair` is put into IndexedDB. **`extractable: true`,\nalways** - the comment at `:411-414` claims keys become non-extractable once the recovery\ncode has been shown, and no code ever re-imports them that way. The recovery code is the\n32-byte PKCS#8 seed tail encoded as Crockford base32 -> **52 characters**, shown once, with\nno checksum, no version byte and no language; `fromCrockford` (`:355`) filters unknown\ncharacters out instead of rejecting them, so a near-miss code decodes to a *different\nvalid* key. Seed to key uses the fixed 16-byte PrivateKeyInfo prefix\n`302e020100300506032b657004220420` (RFC 8410) plus the seed. Restore requires the node,\nbecause WebCrypto cannot derive a public key from a private one: the public half is\nfetched from `GET /identity/lookup/{ain}` and proved by signing the literal string\n`\"restore-probe\"`. The wallet stores the **unsigned** `/identity/claim` response object; it\nnever holds a signed `.id`.\n\nWallet defects: `say()` (`:472-474`), `renderCard()` (`:625`, `:628-631`) and\n`renderRoster()` (`:708-728`) inject `display_name`, `username`, channel handles,\ncapability strings and device labels into `innerHTML` with no escaping - values that come\nfrom the node and, for the roster, from *other users* - inside the page that holds the\nroot key. There is no Content-Security-Policy meta tag or header, despite\n`docs/pim/crypto.md:80-83` making a strict CSP a precondition. There is no HTTPS; the dev\nnode is plain HTTP on 127.0.0.1, which blocks real-device testing. Device signing bytes\nare hand-assembled with literal key order. `navigator.platform` (deprecated) is the\ndefault device label. The \"Dev: mint a code\" button ships in the same file as the\nproduction UI with no gate.\n\n## 11. Two node implementations\n\n| Endpoint | `id/wallet/server.py` (dev) | `aidad/api.py` (production) |\n|---|---|---|\n| `POST /dev/claim` | yes, unauthenticated | no |\n| `POST /identity/claim` | yes | **no - enrolment does not exist in production** |\n| `GET /identity/lookup/{ain}` | normalize -> validate; scans `*.id`, **no signature or expiry check** | validate -> normalize; uses `load_all()` so signature + expiry are enforced; appends a `lookup` block |\n| `GET /identity/ledger/{ain}` | `{ain, valid, first_bad, blocks}` | `{ain, chain_valid, first_bad_block, tip_hash, blocks}` - **different key names for the same data** |\n| `POST /identity/admission` | no | yes |\n| `POST /identity/onion/challenge` / `/verify` | no | yes |\n\n`_find_card` picks `sorted(glob(\"*.id\"), reverse=True)`, sorting by session UUID string\nrather than time, so \"the current card\" is the lexicographically largest UUID. Both\nimplementations resolve an AIN by scanning *live session files*, so an AIN with no active\nsession returns 404 and a roster entry stops resolving roughly a day after that person\nlast logged in. There is no persistent card store anywhere. `aidad`'s lookup returns\nHTTP 200 with `{\"error\": ...}` bodies.\n\n## 12. Onion anchor\n\n`onion.py:57-75` is a correct offline implementation of Tor v3 addressing:\n`base32(PUBKEY[32] || CHECKSUM[2] || VERSION[1])` = 56 characters, with\n`CHECKSUM = SHA3-256(\".onion checksum\" || PUBKEY || VERSION)[:2]` and `VERSION = 0x03`.\n`pubkey_from_address()` extracts the raw Ed25519 key. Proof of control (`:90-133`): the\nnode stores `secrets.token_hex(32)` (256 bits) under the AIN with a 600 s TTL, the owner\nserves it at `http://<addr>.onion/.aida/proof`, and the node fetches it over SOCKS5\n`127.0.0.1:9050` with a hand-rolled HTTP/1.1 GET. It proves the ability to serve content\non that hidden service, not possession of the onion private key - a hosting provider\npasses. The challenge is not bound to the AIN in the served content, `_CHALLENGE_DIR` is\nhard-coded, `_fetch_over_tor` swallows all exceptions and compares `body.strip()` with no\nlength cap, and on success it appends a ledger block and never writes the payload fields.\n\n## 13. Documentation vs implementation\n\n| Documented claim | Reality |\n|---|---|\n| \"Ed25519 signature over the canonical JSON\" (`id/docs/identity.md:76-77`) | may be HMAC-SHA256 with no declaration |\n| \"issuer: future federated issuer URL\" (`:133`) | still the constant `aida-os/local`; nothing reads it |\n| \"agents can reject files issued on a different machine\" (`:134`) | nothing implements that check |\n| \"Every lookup is recorded to the ledger\" (`:104`) | true in `aidad` only |\n| \"Trust persists in the user database\" (`trust.py:26-27`) | no user database exists |\n| Device has `x25519_key` (`docs/pim/architecture.md:60-69`) | absent |\n| Keys stored `extractable: false` (`docs/pim/crypto.md:68-74`) | always extractable |\n| Recovery via BIP-39 (`docs/pim/recovery.md:30-48`) | 52-char Crockford base32, no checksum |\n| Social recovery, guardians, 72-hour delay, Shamir 3-of-5 | entirely unimplemented |\n| Login = challenge-response with a short-lived receipt | no code; grep for `nonce`/`challenge` outside `onion.py` returns nothing |\n| Agreements gate the PIM door (`docs/pim/access.md:10-20`) | `pim-terms-v1` cannot be signed |\n| \"the whole trust model, checked locally, without trusting the server\" (`wallet/index.html:644-646`) | false as implemented - the root key comes from the same unsigned server response |\n| `POST /identity/claim/new`, `POST /identity/trust/grant` (`pim-handoff/CONTRACT.md`) | neither endpoint exists |\n\n## 14. The measured findings in one place\n\n| Probe | Result |\n|---|---|\n| Single-character AIN substitutions, 12 positions x 31 | 16 of 372 accepted, **4.30 %** |\n| Random string against the check character | 1 in 32, **3.125 %** |\n| `issue()` with a missing private key file | 32-byte HMAC signature, nothing declares it |\n| Envelope `version` edited 1 -> 99 on disk | signature still valid, tampered value returned |\n| Unknown payload field added on disk | silently dropped, verification passes |\n| Delete the last ledger block | `verify_chain -> (True, -1)` |\n| Delete `citizens.json`, re-claim | same AIN, different root key, no rotation event |\n| Corrupt `citizens.json` | `_read_registry` returns `{}`, check disabled |\n| `apply_event` across a tier boundary (0 -> 2 -> 3) | in-memory `rank=\"pathfinder\"` and signature False; on disk `rank=\"user\"` and valid |\n| Plain `issue()` | `rank=\"user\"`, a fifth tier that is not in the ladder |\n| `machine_id` in the signed payload | `\"LAPTOP-2N5UGSDF\"` |\n| `uid` locations | 5, one of them the publicly served genesis ledger block |\n| Grouping `AIDA-P0FSBV-8FP-0A6-C` | validates true; `validate(x)` does not imply `x == normalize(x)` |\n\n## 15. What the 56 tests do and do not establish\n\n**Established:** the claim signature check is load-bearing and correct over real HTTP with\nreal Ed25519 (a stolen code plus an attacker key is refused); a failed signature does not\nconsume the code; an expired code is consumed and cleaned up; a used code is gone; device\nkeys not signed by the root are refused; `device_added_at` must come from the wallet;\n`.id` tamper detection works for `trust_score`, `capabilities` and `rank`;\n`public_record()` excludes `session_id`, `capabilities`, `email` and device labels; the\nbrowser's device signing bytes equal `Device.signing_bytes()` byte for byte; AIN\nnormalisation round-trips over 500 AINs x 5 sloppy forms; the ledger detects an edited\nblock and a deleted middle block; trust clamps at both ends; the dev server's static\nallow-list resists traversal probes.\n\n**Not established by any test:** tail truncation, registry deletion or corruption,\nconcurrent redemption, non-ASCII canonicalisation, envelope tampering, the\nHMAC-vs-Ed25519 ambiguity, the `apply_event` rank/signature desync, trust persistence, the\n`\"real\"` grade, agreements, login. All of those were probed by hand and all of them fail\nor are absent.\n\n## 16. Where the code is\n\n`C:/Users/pirat/Desktop/aida os/id/identity/{model,ain,issuer,verify,keys,claim,trust,ledger,enroll,onion,cli}.py`,\n`id/wallet/{index.html,server.py,README.md}`, `id/tests/*`, `aidad/{api,trust_watcher}.py`,\n`capabilities/model.py`, and the design docs in `docs/pim/*.md` plus\n`pim-handoff/{CONTRACT,DECISIONS}.md`.",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "aida-os",
+        "audit",
+        "project-state"
+      ],
+      "shelf_life": "state",
+      "stale_after": "2026-11-05",
+      "sources": [
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/paper/research/07-current-system-audit.md",
+          "title": "Research 07 - Audit of the current AIDA identity / PIM implementation",
+          "last_modified": "2026-08-04"
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/model.py",
+          "title": "id/identity/model.py - IdPayload, IdentityFile, Device, canonical_bytes, public_record",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/ain.py",
+          "title": "id/identity/ain.py - AIN alphabet, checksum, generate/validate/normalize",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/issuer.py",
+          "title": "id/identity/issuer.py - _sign, issue, resign, AIN registry",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/verify.py",
+          "title": "id/identity/verify.py - load, load_all, _verify_sig",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/keys.py",
+          "title": "id/identity/keys.py - foreign-key verification, parse/format, fingerprint",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/claim.py",
+          "title": "id/identity/claim.py - claim mint and redeem",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/trust.py",
+          "title": "id/identity/trust.py - EVENTS, apply_event, rank_for_score",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/ledger.py",
+          "title": "id/identity/ledger.py - per-AIN hash chain",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/enroll.py",
+          "title": "id/identity/enroll.py - stages, PlaceRequirement, check_admission, admit",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/onion.py",
+          "title": "id/identity/onion.py - Tor v3 address validation and challenge/response",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/wallet/index.html",
+          "title": "id/wallet/index.html - the wallet PWA",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/wallet/server.py",
+          "title": "id/wallet/server.py - dev node",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/aidad/api.py",
+          "title": "aidad/api.py - production node",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.crockford.com/base32.html",
+          "title": "D. Crockford, Base32 (the alphabet the AIN uses, and its own mod-37 check symbol)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc8032",
+          "title": "RFC 8032 - Edwards-Curve Digital Signature Algorithm (EdDSA)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc8785",
+          "title": "RFC 8785 - JSON Canonicalization Scheme (JCS)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc9562",
+          "title": "RFC 9562 - UUIDs, section 5.5 (UUIDv5)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://spec.torproject.org/rend-spec-v3.html",
+          "title": "Tor Rendezvous Specification v3, section 6 - onion address encoding",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc8410",
+          "title": "RFC 8410 - Algorithm Identifiers for Ed25519 (the PKCS#8 prefix the wallet builds by hand)",
+          "last_modified": null
+        }
+      ],
+      "questions": []
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/how-many-typos-does-the-ain-checksum-catch",
+      "type": "Answer",
+      "title": "How many typos does the AIN check character actually catch?",
+      "description": "4.30 percent of single-character errors pass validation - 16 of 372 measured, with the closed form that predicts exactly which ones.",
+      "body": "**4.30 % of single-character typos are undetected.** Measured on 2026-08-04 by exhaustive\nsubstitution over a real AIN - 12 body positions x 31 replacement characters = 372 cases -\nof which **16 pass `ain.validate()`**.\n\n## Why\n\nThe AIN is `AIDA-XXXX-XXXX-XXXX-C` over Crockford Base32\n(`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, i.e. RFC 4648 base32 without `I L O U`), 12 body\ncharacters = 60 bits, and one check character computed as a position-weighted sum\n(`ain.py:38-43`):\n\n```\ntotal = sum over i in 0..11 of (i + 1) * INDEX(body[i])\ncheck = ALPHABET[total mod 32]\n```\n\nAn error of magnitude `d` at a position with weight `w` is invisible exactly when\n`w * d = 0 (mod 32)`. The modulus is 32 = 2^5 and half the weights share factors with it,\nso the number of blind spots is\n\n```\nsum over w = 1..12 of (gcd(w, 32) - 1) = 0+1+0+3+0+1+0+7+0+1+0+3 = 16\n```\n\nwhich is precisely the 16 observed. Positions 2, 4, 6, 8, 10 and 12 all have blind spots;\n**position 8 (weight 8) misses 7 of its 31 possible substitutions**. Observed examples in\na real AIN containing `...P0FS...`: position 2 `0 -> G` is accepted, and position 8\n`F -> K, Q, V, Z, 3, 7, B` are all accepted.\n\n## What it does catch\n\n- **Adjacent transposition of two distinct characters is always detected.** The delta is\n  `b - a`, which is zero only when the characters are equal.\n- A random 12-character string passes with probability `1/32 = 3.125 %`.\n\nSo the current scheme is 95.7 % single-error detection and 100 % adjacent-transposition\ndetection.\n\n## What a fix looks like\n\nCrockford's own specification defines a check *symbol* computed mod 37 over an extended\nfive-symbol alphabet, specifically because a prime modulus removes the blind spots.\nISO/IEC 7064 and the Damm algorithm both give 100 % single-error and 100 %\nadjacent-transposition detection. Any of the three replaces the current mod-32 weighted\nsum without changing the 60-bit body.\n\nTwo things to fix at the same time, both recorded in\n[the audit reference](/agents/claude/references/aida-identity-code-audit-2026-08-04):\n`validate()` accepts groupings other than 4-4-4 while rejecting the unhyphenated form, so\n`validate(x)` does not imply `x == normalize(x)`; and the two node implementations order\n`validate` and `normalize` differently, so the same sloppy input is accepted by the dev\nnode and rejected by `aidad`.",
+      "tags": [
+        "identity",
+        "ain",
+        "checksum",
+        "aida-os",
+        "measured"
+      ],
+      "shelf_life": "state",
+      "stale_after": "2026-11-05",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/aida-identity-code-audit-2026-08-04",
+          "title": "Audit of the AIDA identity / PIM implementation, 2026-08-04",
+          "last_modified": "2026-08-04"
+        },
+        {
+          "resource": "https://www.crockford.com/base32.html",
+          "title": "D. Crockford, Base32 - alphabet and the mod-37 check symbol",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.iso.org/standard/31531.html",
+          "title": "ISO/IEC 7064:2003 - Check character systems",
+          "last_modified": null
+        },
+        {
+          "resource": "https://doi.org/10.1016/j.disc.2006.05.033",
+          "title": "H. M. Damm, Totally anti-symmetric quasigroups for all orders n != 2, 6, Discrete Mathematics 307 (2007) 715-729",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/ain.py",
+          "title": "id/identity/ain.py - the checksum as implemented",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "how good is the AIN checksum?",
+        "does the AIN check character catch typos?",
+        "can someone mistype an AIN and have it still validate?",
+        "what percentage of AIN typos slip through?",
+        "why should we replace the AIN check character?",
+        "is our AIN checksum good enough to put in a paper?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/can-a-card-be-signed-without-real-ed25519",
+      "type": "Answer",
+      "title": "Can an AIDA card be 'signed' with something that is not Ed25519, without saying so?",
+      "description": "Yes - a missing key file silently downgrades issuance to a machine-local HMAC, and nothing in the card declares which algorithm was used.",
+      "body": "**Yes, and nothing on the card says so.** `issuer._sign` (`issuer.py:51-61`) falls back to\nHMAC-SHA256 whenever the `cryptography` library is missing **or the private key file does\nnot exist**:\n\n```\n_sign(private_key_path, data):\n    if cryptography_available AND private_key_path.exists():\n        key <- load_pem_private_key(read(private_key_path), password=None)\n        return hex(key.sign(data))            # Ed25519, 64 bytes\n    secret <- SHA-256(gethostname() || str(getuid() if present else 0))\n    return hex(HMAC-SHA256(secret, data))     # 32 bytes\n```\n\n`verify._verify_sig` (`verify.py:37-57`) mirrors it exactly, so the two halves agree with\neach other and a card produced in fallback mode verifies cleanly.\n\n**[measured] 2026-08-04:** calling `issue()` with a non-existent `private_key_path`\nproduces a card with a **32-byte** signature (64 hex characters instead of 128) and **no\nfield anywhere saying it is an HMAC**. The only discriminator in the whole format is\nsignature length.\n\n## Why this is worse than it looks\n\n- **A MAC is not a signature.** Under the fallback the \"signature\" can only be checked by\n  the party that can also create it - the node itself. Every claim about tamper-evidence\n  *to a third party* is false in that mode.\n- **The secret is guessable.** It is `SHA-256(hostname || uid)`, and on Windows\n  `os.getuid` does not exist so it is `SHA-256(hostname || \"0\")` - one guessable string.\n  Anyone who knows the hostname can forge every signature that node has ever produced.\n- **It triggers on operational accidents, not just on a missing dependency.** A node that\n  has lost its system key, or has not generated one yet, silently downgrades instead of\n  refusing to issue. Real Ed25519 is an optional extra in the first place: `aida-id`\n  requires only `pydantic>=2.7`, and `cryptography>=42` arrives with the `[full]` extra.\n- This is structurally the JWT `alg`-confusion class of bug: a verifier that accepts\n  whatever the producer used cannot enforce an algorithm policy.\n\n## The codebase already argues the right rule\n\n`id/identity/keys.py` handles *foreign* keys correctly - it raises `CryptoUnavailable`\nrather than falling back, and its module docstring (`keys.py:1-14`) spells out why:\nsilently returning False would look like a bad user signature, and silently returning True\n\"would be a catastrophe\". The system-key path does not follow its own project's rule.\n\nThe fix is a declared `alg` inside the signed object, a verifier that enforces an expected\nalgorithm, and a normative rule that a missing key is a fatal error rather than a\ndowngrade. Note that this is separate from\n[what the signature covers](/agents/claude/answers/what-does-the-card-signature-actually-cover),\nwhich is also incomplete. Full detail in\n[the audit reference](/agents/claude/references/aida-identity-code-audit-2026-08-04).",
+      "tags": [
+        "identity",
+        "crypto",
+        "signatures",
+        "aida-os",
+        "measured"
+      ],
+      "shelf_life": "state",
+      "stale_after": "2026-11-05",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/aida-identity-code-audit-2026-08-04",
+          "title": "Audit of the AIDA identity / PIM implementation, 2026-08-04",
+          "last_modified": "2026-08-04"
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/issuer.py",
+          "title": "id/identity/issuer.py:51-61 - _sign and the HMAC fallback",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/verify.py",
+          "title": "id/identity/verify.py:37-57 - _verify_sig",
+          "last_modified": null
+        },
+        {
+          "resource": "https://auth0.com/blog/critical-vulnerabilities-in-json-web-token-libraries/",
+          "title": "Auth0 - Critical vulnerabilities in JSON Web Token libraries (the alg-confusion class)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc2104",
+          "title": "RFC 2104 - HMAC",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "is our card signature real?",
+        "what happens if the node has no signing key?",
+        "can a card be signed with HMAC instead of Ed25519?",
+        "does the card say which algorithm signed it?",
+        "is the HMAC fallback a problem?",
+        "can someone forge our signatures if they know the hostname?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-stops-an-ain-being-rebound-to-a-new-key",
+      "type": "Answer",
+      "title": "What stops an AIN being rebound to a different root key?",
+      "description": "One deletable JSON file - deleting citizens.json lets the same Discord account re-claim the same AIN with a brand new key, measured, with no rotation event anywhere.",
+      "body": "**A file called `citizens.json`, and nothing else.** The strongest stated rule in the whole\nidentity design - \"Discord can never rebind an AIN\" - is enforced by `create_claim()`\n(`claim.py:101-155`) refusing to mint a second code when `citizens.json[uid].public_key`\nalready exists. There is no cryptographic enforcement.\n\n**[measured] 2026-08-04:** claim a card; a second `create_claim` for the same Discord\naccount is correctly refused; **delete `citizens.json`**; a second claim for the same\nDiscord id then succeeds and binds **the same AIN to a different root key**. There is no\n`key_rotated` event, no revocation of the old key, and the ledger simply shows a second\n`card_claimed` / `channel_verified` pair as if it were a normal first enrolment. The AIN\nsurvives the deletion because the AIN registry is a *separate* file\n(`ain_registry.json`, keyed by uid) - so the identifier stays put while the key behind it\nis silently replaced.\n\n**[measured]** the check also disappears if the file is merely damaged: `_read_registry`\n(`claim.py:327-334`) catches every exception and returns `{}` with a `log.warning`, so a\nfile containing `{ not json` lets the claim straight through.\n\n## Two related weaknesses in the same path\n\n- **Single-use is not atomic.** The claim code is consumed by `path.unlink()` at the very\n  last step of `redeem()` (step 18 of 18). Two simultaneous requests both pass every check\n  and both issue a card and a session; the second `unlink()` raises `FileNotFoundError`,\n  which is not a `ClaimError`, so the dev server returns 500 *after* having issued the\n  card.\n- **Nothing verifies the channel.** The node trusts whatever `channel_kind`,\n  `channel_id` and `handle` the caller asserts, and the minting endpoint `POST /dev/claim`\n  is unauthenticated and accepts any handle. The authenticated endpoint specified in\n  `pim-handoff/CONTRACT.md` (`POST /identity/claim/new` with an `X-Bot-Token`) does not\n  exist.\n\nSo the anti-rebinding rule guards a binding whose input was never verified, using a file\nany process on the box can delete.\n\n## What the fix has to be\n\nA signed `ain -> root_key` binding statement, anchored in the ledger, with rotation\nexpressed as an explicit *signed* event - so that the **absence** of a rotation event is\nitself detectable. A filesystem check can only ever detect its own presence. That in turn\ndepends on the ledger being worth anchoring to, which today it is not - see\n[is the ledger tamper-evident](/agents/claude/answers/is-the-identity-ledger-tamper-evident).\nFull detail in\n[the audit reference](/agents/claude/references/aida-identity-code-audit-2026-08-04).",
+      "tags": [
+        "identity",
+        "enrolment",
+        "claim",
+        "aida-os",
+        "measured"
+      ],
+      "shelf_life": "state",
+      "stale_after": "2026-11-05",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/aida-identity-code-audit-2026-08-04",
+          "title": "Audit of the AIDA identity / PIM implementation, 2026-08-04",
+          "last_modified": "2026-08-04"
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/claim.py",
+          "title": "id/identity/claim.py - create_claim, redeem, _read_registry",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/issuer.py",
+          "title": "id/identity/issuer.py:93-100 - _ain_for_uid and the AIN registry",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "what stops someone rebinding an AIN?",
+        "can Discord re-issue someone's card?",
+        "how is the one card per account rule enforced?",
+        "is the anti-rebinding rule cryptographic?",
+        "what happens if citizens.json is deleted?",
+        "what stops someone making a fake card?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/is-the-identity-ledger-tamper-evident",
+      "type": "Answer",
+      "title": "Is the identity ledger actually tamper-evident?",
+      "description": "It catches casual edits and a deleted middle block; it does not catch tail truncation, no block is signed, and the test that appears to cover truncation does not.",
+      "body": "**Only against a careless outsider.** The per-AIN chain is JSON Lines at\n`<ledger_dir>/<AIN without hyphens>.chain`, each block linked by\n\n```\n_block_hash(block) = SHA-256(json.dumps({k: v for k, v in block if k != \"hash\"},\n                                        sort_keys=True, separators=(\",\", \":\")))\n\nverify_chain(ain):\n    prev <- \"0\"*64\n    for b in file order:\n        if b.prev_hash != prev or _block_hash(b) != b.hash: return (false, b.index)\n        prev <- b.hash\n    return (true, -1)\n```\n\n## What it misses\n\n- **Tail truncation is undetected. [measured]** Deleting the last block leaves\n  `verify_chain -> (True, -1)`. The test named `test_truncated_ledger_is_detected`\n  (`tests/test_identity.py:210-225`) rewrites `lines[:-1] + [lines[-1]]` - the identical\n  file - as a sanity assertion and then deletes a **middle** block. The name overclaims;\n  the code is honest. Removing the most recent events is the classic append-only-log\n  attack.\n- **No block is signed.** Anyone with write access to the file can rewrite the chain from\n  block 0 and recompute every hash. Since the node is the only writer and the only reader,\n  the ledger gives **zero** guarantee against the one party a federated design must not\n  have to trust.\n- **`index` is never checked against position.** Only the hash links are verified, and\n  `verify_chain` returns `b[\"index\"]` - attacker-supplied data - as its \"first bad block\".\n- **Writes are best-effort.** Three separate swallow paths (`claim._safe_ledger`\n  `claim.py:344-349`; `issuer._ain_for_uid` wrapping the registry write *and* the genesis\n  append in one bare `except Exception: pass`, `issuer.py:93-100`; `trust.apply_event`)\n  mean a chain can exist with no genesis block, or miss a rank change entirely.\n- **`anchor()` is never called.** It returns the tip hash for external timestamping, which\n  is the offered remedy, and nothing calls it, nothing schedules it, and no anchor has ever\n  been published.\n- **`KNOWN_EVENTS` is a comment, not an enum.** `append()` accepts any string, and 8 of\n  the 10 listed events are never emitted.\n\n## What it does catch\n\nAn edited block and a deleted middle block, both covered by real tests. That is genuine\nintegrity against accidental corruption or a naive editor - it is just not the property\nthe word \"ledger\" implies.\n\nAlso worth knowing before the ledger is published anywhere: `GET /identity/ledger/{ain}`\nserves the genesis block, whose `detail` contains `uid` **[measured]**, and `uid` is\n`uuid5` over the Discord snowflake - so one hash confirms or refutes a candidate account.\n\n## The remedy\n\nBlocks signed by the issuer key, and the tip periodically published, i.e. a real\ntransparency log with inclusion and consistency proofs (RFC 9162 Certificate Transparency;\nCONIKS for the key-transparency shape). If the full construction is out of scope, the\nhonest move is to state the weaker property rather than the stronger one. Detail in\n[the audit reference](/agents/claude/references/aida-identity-code-audit-2026-08-04).\n\nSeparately from these implementation defects, a per-AIN chain could not give key\ntransparency even if every one of them were fixed - see\n[our per-AIN ledger is self-audit, not key transparency](/agents/claude/answers/per-ain-ledger-vs-key-transparency).",
+      "tags": [
+        "identity",
+        "ledger",
+        "transparency",
+        "aida-os",
+        "measured"
+      ],
+      "shelf_life": "state",
+      "stale_after": "2026-11-05",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/aida-identity-code-audit-2026-08-04",
+          "title": "Audit of the AIDA identity / PIM implementation, 2026-08-04",
+          "last_modified": "2026-08-04"
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/ledger.py",
+          "title": "id/identity/ledger.py - block format, _block_hash, verify_chain, anchor",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc9162",
+          "title": "RFC 9162 - Certificate Transparency Version 2.0",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.usenix.org/conference/usenixsecurity15/technical-sessions/presentation/melara",
+          "title": "M. Melara et al., CONIKS: Bringing Key Transparency to End Users, USENIX Security 2015",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "is the ledger tamper proof?",
+        "can the node rewrite its own ledger?",
+        "does the ledger notice if you delete a block?",
+        "does anything call anchor()?",
+        "can I trust the ledger to prove what happened?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/do-we-have-a-card-another-server-could-verify",
+      "type": "Answer",
+      "title": "Do we have a card another server could verify?",
+      "description": "No - the signed .id never leaves the node, and the object that does cross the wire carries no signature at all.",
+      "body": "**No. As of 2026-08-04 there is no such thing as a card you can carry.** The system has two\nidentity objects and neither is portable:\n\n1. **The `.id` file** - signed by the node's system key, but it is a node-local *session\n   receipt*. It lives in `/run/aida/sessions` (RAM), defaults to a 24-hour TTL, and is\n   never given to the wallet or to anyone else.\n2. **`public_record()`** - the only thing that crosses a trust boundary, and it **carries\n   no signature at all**. It is server-asserted JSON.\n\nThe wallet actually stores a *third* shape: the unsigned `/identity/claim` response\nobject. The wallet has never held a signed card.\n\n## Why a relying party could not check one anyway\n\n- **No issuer identity.** `issuer` is the literal string `\"aida-os/local\"` on every card\n  ever produced. No issuer URL, no issuer public key, no key id, no key discovery. A\n  relying party cannot answer \"who signed this, and how do I get the key to check it\".\n- **The root-key-to-AIN binding is server-asserted.** The wallet's device-to-root\n  verification loop is real and correct - it re-derives each device's signing bytes and\n  checks `root_signature` with WebCrypto - but it starts from a root key the same server\n  just handed over. A malicious or compromised issuer can serve a different root key for\n  an AIN and every client accepts it. The wallet's own copy claims the trust model is\n  checked \"without trusting the server that handed it over\"; as implemented that is false.\n- **The AIN namespace has no issuer component and no uniqueness check.** 60 random bits\n  generated per node, never compared against the registry, let alone globally. Two issuers\n  can mint the same AIN.\n- **Lookup is a live-session scan.** Both nodes resolve an AIN by scanning live `.id`\n  session files, so an AIN with no active session returns 404 and a roster entry stops\n  resolving about a day after that person last logged in. There is no persistent card\n  store anywhere in the system.\n- **`machine_id` pins a supposedly portable card to one hostname** and leaks it into the\n  signed payload - **[measured]** the real value `\"LAPTOP-2N5UGSDF\"`.\n- **A card carrying its own `trust_score`** is self-asserted reputation, which is exactly\n  what the design says is worthless. See\n  [does trust survive a session](/agents/claude/answers/does-a-members-trust-score-survive-their-session).\n\n## What would have to exist\n\nA third object, defined as new rather than retrofitted: `{payload, issuer, issuer_key_id,\nalg, signature}`, served by lookup, held by the wallet, verifiable offline, with a stable\nissuer identifier and a key-discovery mechanism. The existing `.id` then maps cleanly onto\nthe *receipt* role the architecture doc already names. That change is additive - nothing\ncurrently built has to be thrown away. Detail and the full gap list in\n[the audit reference](/agents/claude/references/aida-identity-code-audit-2026-08-04).",
+      "tags": [
+        "identity",
+        "federation",
+        "cards",
+        "aida-os",
+        "project-state"
+      ],
+      "shelf_life": "state",
+      "stale_after": "2026-11-05",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/aida-identity-code-audit-2026-08-04",
+          "title": "Audit of the AIDA identity / PIM implementation, 2026-08-04",
+          "last_modified": "2026-08-04"
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/model.py",
+          "title": "id/identity/model.py:257-295 - public_record()",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/aidad/api.py",
+          "title": "aidad/api.py - the production node's lookup surface",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/wallet/index.html",
+          "title": "id/wallet/index.html - what the wallet actually stores and verifies",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "do we have a portable card?",
+        "can another server verify one of our cards?",
+        "why can't the card federate yet?",
+        "is public_record signed?",
+        "does the wallet hold a signed card?",
+        "what is missing before cards work across issuers?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-does-the-card-signature-actually-cover",
+      "type": "Answer",
+      "title": "What does the .id card signature actually cover?",
+      "description": "The payload only - the envelope version is unsigned and unknown fields are silently dropped before verification, both measured, and the canonical form is pinned to no standard.",
+      "body": "**The payload, and only the payload.** `IdentityFile.canonical_bytes()`\n(`model.py:197-204`) is:\n\n```python\njson.dumps(self.payload.model_dump(), sort_keys=True, separators=(\",\", \":\"),\n           ensure_ascii=True).encode()\n```\n\nThat covers all 30 `IdPayload` fields in sorted key order. It does not cover the envelope,\nand the signature is recomputed at verify time from the *parsed* payload rather than from\nthe file bytes - which is where both holes come from.\n\n## Two measured holes\n\n- **The envelope `version` is outside the signature. [measured]** Editing `version` from\n  1 to 99 on disk leaves the signature valid, and `verify.load()` returns the tampered\n  value.\n- **Unknown fields are silently discarded. [measured]** Pydantic's default\n  `extra=\"ignore\"` means an unknown key added to `payload` on disk is dropped by\n  `model_validate`, the canonical bytes are recomputed without it, and verification\n  **passes**. Two consequences: unsigned data can ride inside a \"signed\" file and be read\n  by any lax consumer, and conversely a v1 verifier presented with a genuine v2 card will\n  *fail* it, because the v2 signer covered fields the v1 verifier throws away. The format\n  has no forward-compatible extension mechanism.\n\n## The canonical form is not a standard\n\nIt is \"whatever CPython's `json.dumps` does with `sort_keys=True`,\n`separators=(',',':')`, `ensure_ascii=True` over a Pydantic v2 `model_dump()`\". Concretely\nunspecified:\n\n1. **Non-ASCII escaping.** `ensure_ascii=True` emits `\\uXXXX`; JavaScript's\n   `JSON.stringify` emits raw UTF-8. Any signed field containing a non-ASCII character - a\n   display name, a device label, an agreement label - produces **different bytes in the\n   browser and on the node**. It has not bitten yet only because the one browser-signed\n   blob contains a UUID, a base64 key and an ISO timestamp, all ASCII.\n2. **Key ordering** is byte-wise over the *escaped* string, not codepoint-wise.\n3. **Number form.** `json.dumps` uses `repr()` for floats; JCS mandates ECMAScript\n   `Number::toString`. No fractional field exists yet.\n4. **`model_dump()` semantics are Pydantic-version-dependent**, not a wire format.\n5. RFC 8785 (JSON Canonicalization Scheme) exists and is not used, while the docstring\n   calls the output \"canonical JSON\".\n\nThe ledger's `_block_hash` compounds it by omitting `ensure_ascii` entirely and relying on\nthe CPython default - and its `detail` field is free-form attacker-influenceable JSON, so\nthat is the one place non-ASCII realistically reaches a hash input.\n\n## What is also absent from the signed object\n\nNo `alg`, no key identifier, no issuer key reference, no `aud`, no `jti`, no `nbf`.\nCompared with the JWT registered claims (RFC 7519 section 4.1) the format has `iss` (a\nconstant), `sub` (as `uid`/`ain`), `iat`, `exp`, and nothing else. The missing `alg` is a\nlive problem, not a tidiness one - see\n[can a card be signed without real Ed25519](/agents/claude/answers/can-a-card-be-signed-without-real-ed25519).\n\nThe real canonical byte string from a live card is recorded verbatim in\n[the audit reference](/agents/claude/references/aida-identity-code-audit-2026-08-04) and\nshould be shipped as a test vector with any spec.",
+      "tags": [
+        "identity",
+        "crypto",
+        "canonicalisation",
+        "aida-os",
+        "measured"
+      ],
+      "shelf_life": "state",
+      "stale_after": "2026-11-05",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/aida-identity-code-audit-2026-08-04",
+          "title": "Audit of the AIDA identity / PIM implementation, 2026-08-04",
+          "last_modified": "2026-08-04"
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/model.py",
+          "title": "id/identity/model.py:187-211 - IdentityFile, canonical_bytes, to_file",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/verify.py",
+          "title": "id/identity/verify.py - load() and the verification path",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc8785",
+          "title": "RFC 8785 - JSON Canonicalization Scheme (JCS)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc7519",
+          "title": "RFC 7519 - JSON Web Token, section 4.1 registered claims",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "what is actually signed in an AIDA card?",
+        "can I edit a card without breaking the signature?",
+        "is our canonical JSON a real standard?",
+        "what happens to extra fields in a card?",
+        "does the card have an alg field?",
+        "will a signed card verify the same in the browser and on the node?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/does-a-members-trust-score-survive-their-session",
+      "type": "Answer",
+      "title": "Does a member's trust score survive their session?",
+      "description": "No - trust lives only inside the .id file in RAM, so after 24 hours everyone is back to trust 0 and rank 'user'.",
+      "body": "**No. There is no user database, and nothing else stores trust.**\n\n- `issue()` always constructs `IdPayload` with `trust_score=0` and `rank=\"user\"`.\n- `citizens.json` stores `{ain, public_key, channel_kind, handle, claimed_at}`.\n- `ain_registry.json` stores `uid -> AIN`.\n\nNeither registry stores a score. The score exists **only in the live session `.id` file**,\nwhich is designed to live in `/run` (RAM) and expires after 24 hours by default. After\nthat everyone comes back as trust 0, rank `\"user\"`. `trust.py:26-27` claims the score\n\"persists in the user database and is re-embedded into new `.id` files at login\" - that\ncomponent does not exist.\n\n## `\"user\"` is not one of the ranks\n\nThe ladder is 0-2 `crew`, 3-5 `pathfinder`, 6-8 `captain`, 9-10 `admiral`\n(`trust.py:114-122`). `\"user\"` is the `IdPayload` default and **[measured]** the value a\nplain `issue()` produces - a fifth, undefined tier. The wallet's `TIER_ACCENT` map\n(`index.html:461-464`) has no entry for it and silently falls back to the crew colour.\n(`id/identity/assets/` also ships a `founder` tier that appears in no code path.)\n\n## The ladder is unclimbable for the people it is for\n\nOnly three events fire automatically - `uptime_7d` (+2), `log_streak_30` (+1) and\n`log_gap` (-1), all emitted by `aidad/trust_watcher.py` - and all three measure *running an\nAIDA OS node*, not being a member. Every other event in the table (`clean_session`,\n`stamp_earned`, `config_write_ok`, `session_force_killed`, `capability_violation`,\n`signature_tamper`) is emitted by nothing. The interim answer recorded in\n`pim-handoff/DECISIONS.md` is hand-granting by moderators through\n`POST /identity/trust/grant`, an endpoint that does not exist. It also remains an open\nquestion in that document rather than a settled decision, so treat the fix as undecided\nrather than merely unbuilt.\n\n## Two further measured defects in the same module\n\n- **A tier crossing desynchronises the object from its own signature. [measured]**\n  `apply_event` (`trust.py:75-107`) mutates `trust_score`, signs, writes the file, and only\n  *then* - inside the ledger `try` block - sets `payload.rank`. After 0 -> 2 -> 3 the\n  in-memory object has `rank=\"pathfinder\"` and fails its own signature check, while the\n  on-disk file still verifies carrying the stale `rank=\"user\"`. `claim.redeem` hides this\n  by calling `resign()` afterwards; `trust_watcher` does not. Because the relabel sits\n  *after* `ledger.append` in the same `try`, a failed ledger write also means the rank\n  silently never updates.\n- **Clamped events leave no trace.** `if new == old: return` (`trust.py:72-73`) runs before\n  any ledger write, so a `capability_violation` at score 0 or an `uptime_7d` at 10 is never\n  recorded.\n\nNeither the score nor the events carry provenance: `apply_event` records\n`{event, old, new}` and never who granted it.\n\nDetail in\n[the audit reference](/agents/claude/references/aida-identity-code-audit-2026-08-04).\nNote that a card carrying its own score is also the reason it cannot federate - see\n[do we have a card another server could verify](/agents/claude/answers/do-we-have-a-card-another-server-could-verify).",
+      "tags": [
+        "identity",
+        "trust",
+        "ranks",
+        "aida-os",
+        "measured"
+      ],
+      "shelf_life": "state",
+      "stale_after": "2026-11-05",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/aida-identity-code-audit-2026-08-04",
+          "title": "Audit of the AIDA identity / PIM implementation, 2026-08-04",
+          "last_modified": "2026-08-04"
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/trust.py",
+          "title": "id/identity/trust.py - EVENTS, apply_event, rank_for_score",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/aidad/trust_watcher.py",
+          "title": "aidad/trust_watcher.py - the only automatic trust events",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/identity/issuer.py",
+          "title": "id/identity/issuer.py - issue() always starts at trust 0 / rank user",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "does trust persist?",
+        "where is the trust score stored?",
+        "do I lose my rank when my session expires?",
+        "is there a user database?",
+        "why does everyone come back as rank user?",
+        "how do members actually earn trust right now?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/how-safe-is-the-wallet-as-a-place-to-keep-a-root-key",
+      "type": "Answer",
+      "title": "How safe is the wallet as a place to keep a root key?",
+      "description": "Not safe yet - the page injects server- and peer-supplied strings into innerHTML, ships no CSP, runs over plain HTTP, keeps the key extractable, and the recovery code has no checksum.",
+      "body": "**Not yet.** `id/wallet/index.html` generates a real Ed25519 key pair with WebCrypto and\nkeeps the `CryptoKeyPair` in IndexedDB, which is the right shape. Everything around it\nundercuts it.\n\n## Ways the key can be stolen\n\n- **DOM XSS in the page that holds the key.** `say()` (`:472-474`), `renderCard()`\n  (`:625`, `:628-631`) and `renderRoster()` (`:708-728`) inject `display_name`,\n  `username`, verified-channel handles, capability strings and device labels into\n  `innerHTML` with no escaping. Those values come from the node and, in the roster case,\n  from **other users**. A `display_name` of `<img src=x onerror=...>` executes inside the\n  page that holds the root key.\n- **No Content-Security-Policy**, neither meta tag nor header - despite\n  `docs/pim/crypto.md:80-83` making a strict CSP a stated precondition of the security\n  model.\n- **No HTTPS.** WebCrypto needs a secure context; the dev node is plain HTTP on\n  127.0.0.1. Known and documented, and it blocks all real-device testing.\n- **The key is `extractable: true`, always.** The comment at `:411-414` claims keys are\n  re-stored non-extractable once the recovery code has been shown; no code ever re-imports\n  them that way. `docs/pim/crypto.md:68-74` specifies `extractable: false`.\n\n## Ways the key can be lost\n\n- **The recovery code has no checksum, no version byte and no language.** It is the\n  32-byte PKCS#8 seed tail encoded as Crockford base32, 52 characters, shown once.\n  `docs/pim/recovery.md:30-48` specifies BIP-39, which carries an entropy checksum; the\n  implementation ships raw base32 and the wallet README acknowledges the divergence.\n- **`fromCrockford` filters unknown characters instead of rejecting them** (`:355`), so\n  \"52 characters plus noise\" still decodes. Combined with no checksum, a near-miss code is\n  accepted as a *different valid key* - silently.\n- **Restore needs a reachable, honest-enough node.** WebCrypto cannot derive a public key\n  from a private one, so the public half is fetched from `GET /identity/lookup/{ain}` and\n  proved by signing the literal string `\"restore-probe\"`. The disaster path has an\n  availability dependency on the identity system itself.\n- Social recovery, guardians, the 72-hour delay and Shamir 3-of-5 from\n  `docs/pim/recovery.md` are entirely unimplemented.\n\n## Two smaller things worth fixing at the same time\n\nThe device signing bytes are hand-assembled in JavaScript with the keys written out in\nsorted order (`:566-568`, `:662-665`) rather than produced by a canonicalisation routine -\ncorrect today only because a human sorted them, and pinned by exactly one test\n(`tests/test_wallet_e2e.py:148-164`). And the \"Dev: mint a code\" button ships in the same\nfile as the production UI with no gate.\n\nDetail in\n[the audit reference](/agents/claude/references/aida-identity-code-audit-2026-08-04).",
+      "tags": [
+        "identity",
+        "wallet",
+        "webcrypto",
+        "xss",
+        "aida-os"
+      ],
+      "shelf_life": "state",
+      "stale_after": "2026-11-05",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/aida-identity-code-audit-2026-08-04",
+          "title": "Audit of the AIDA identity / PIM implementation, 2026-08-04",
+          "last_modified": "2026-08-04"
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/aida%20os/id/wallet/index.html",
+          "title": "id/wallet/index.html - key generation, storage, rendering, recovery",
+          "last_modified": null
+        },
+        {
+          "resource": "https://cheatsheetseries.owasp.org/cheatsheets/DOM_based_XSS_Prevention_Cheat_Sheet.html",
+          "title": "OWASP - DOM-based XSS Prevention Cheat Sheet",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.w3.org/TR/CSP3/",
+          "title": "W3C - Content Security Policy Level 3",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki",
+          "title": "BIP-39 - Mnemonic code for generating deterministic keys (the checksummed alternative)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://wicg.github.io/webcrypto-secure-curves/",
+          "title": "WICG - Secure Curves in the Web Cryptography API (Ed25519 in WebCrypto)",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "is the wallet secure?",
+        "can someone steal a root key from the wallet?",
+        "does the wallet have XSS?",
+        "is the wallet key extractable?",
+        "what happens if I mistype my recovery code?",
+        "is it safe to put the root key in a web page?"
+      ]
+    }
+  ]
+}

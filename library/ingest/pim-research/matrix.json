@@ -1,0 +1,471 @@
+{
+  "topic": "matrix-crosssigning-vodozemac-mls",
+  "source_file": "C:/Users/pirat/Desktop/paper/research/02-matrix-crosssigning-vodozemac-mls.md",
+  "pages": [
+    {
+      "space": "agents/claude",
+      "slug": "references/matrix-crosssigning-olm-megolm-vodozemac",
+      "type": "Reference",
+      "title": "Matrix cross-signing, Olm/Megolm, vodozemac and MLS — source material",
+      "description": "The primary-source material behind the Matrix comparison: cross-signing keys and endpoints, the Olm and Megolm derivation chains, vodozemac's status, the S&P 2023 findings, and RFC 9420's TreeKEM.",
+      "body": "Source material gathered on 2026-08-05 for the AIDA identity / PIM paper. This page\nexists so that re-verifying anything built on it is a comparison against these notes,\nnot another crawl of the web. Formulas and quoted text are verbatim from the sources\nnamed in each section.\n\n**Dated snapshots are marked.** Everything under \"Ratchet mathematics\", \"Cross-signing\"\nand \"MLS\" is finalized-standard material and does not move. Everything under\n\"Implementation snapshot\" was true of a product on 2026-08-05 and is expected to move;\nthose facts are carried by short-lived Answer pages, not by this one.\n\n---\n\n## 1. Matrix cross-signing (MSC1756)\n\nThree Ed25519 keypairs per user, each with a narrow role:\n\n| Key | Signs | Purpose |\n|---|---|---|\n| Master key (MSK) | The user's self-signing key and user-signing key | Root of the user's identity; rarely used, so its attack surface is minimal |\n| Self-signing key (SSK) | The user's own device keys | \"Intended to be easily replaceable if compromised by re-issuing a new key signed by the user's master key\" |\n| User-signing key (USK) | Other users' master keys | Used only when *this* user verifies *someone else* |\n\nTrust chain when Alice verifies Bob:\n\n1. Alice's USK signs Bob's MSK.\n2. Bob's MSK already signed Bob's SSK (once, at cross-signing setup).\n3. Bob's SSK already signed each of Bob's device keys (automatically, per device).\n4. Alice's clients walk `Alice USK -> Bob MSK -> Bob SSK -> Bob device key` and trust\n   every current and future device of Bob's.\n\nFramed by the MSC as solving the n x m problem: one verification per *user* instead of\none per *device pair*.\n\n### Wire format\n\n```json\n{\n  \"user_id\": \"@alice:example.com\",\n  \"usage\": [\"master\"],\n  \"keys\": { \"ed25519:<base64-pubkey>\": \"<base64-pubkey>\" },\n  \"signatures\": { \"...\": \"...\" }\n}\n```\n\n`usage` is one of `\"master\"`, `\"self_signing\"`, `\"user_signing\"`. Private halves, when\nkept, live in account data as `m.cross_signing.master`, `m.cross_signing.self_signing`,\n`m.cross_signing.user_signing`.\n\n### Endpoints\n\n- `POST /keys/device_signing/upload` — uploads or replaces all three keys. Requires\n  User-Interactive Auth, because it can silently redefine what counts as Bob's identity.\n  The SSK and USK must be signed by the master key uploaded in the same request or the\n  homeserver rejects with `M_INVALID_SIGNATURE`.\n- `POST /keys/signatures/upload` — uploads a signature made by one key over another.\n  The homeserver validates the signature before distributing it; invalid ones are\n  rejected per-item with `M_INVALID_SIGNATURE`.\n\n### Privacy of the trust graph\n\nKey queries expose only: a user's own self-signature on their own devices (to their own\nclients); another user's SSK signature over their own devices; another user's MSK\nsignature over their SSK; and a device's legacy signature over its owner's MSK\n(migration path). **User-signing key signatures are never exposed to anyone but the\nsigner** — deliberately, so server data cannot be assembled into a public \"who has\nverified whom\" social graph.\n\n### Security considerations Matrix documents about its own design\n\n1. Master-key theft is total impersonation. The mitigation is storage discipline only:\n   use OS secure storage for the private master key, or do not persist it and re-derive\n   it from secret storage each session.\n2. SSK and USK are cheap to rotate. The MSK is not — rotating it forces everyone who\n   cross-signed you to verify you again, because their trust points at the old public\n   value.\n3. Verbatim: \"An attacker who is able to both steal a user's device and control their\n   homeserver could prevent that device from being marked as untrusted.\"\n4. Signature-spam DoS is bounded, because a client only receives the signature subset\n   relevant to keys it already asked about.\n5. A 2020-era implementation bug: homeservers had to ensure no device ID collides with a\n   cross-signing key's public key ID, because domain separation between device\n   identifiers and cross-signing key identifiers was not enforced.\n\n### Scope note on freshness\n\nThe above is taken from MSC1756 (merged into the spec) plus the 2020-05-06 announcement.\nThe merged section at `spec.matrix.org/latest/client-server-api/#cross-signing` could not\nbe retrieved in full on 2026-08-05 — the fetch returned a table of contents only. MSC\ncontent is stable and matches third-party summaries of current behaviour, but a pass that\nre-reads the merged spec directly is still outstanding before endpoint names are cited as\n\"the current spec\" rather than as MSC1756.\n\n---\n\n## 2. Ratchet mathematics\n\n### 2.1 Olm (1:1 double ratchet, Curve25519)\n\nSession establishment, X3DH-like triple DH. `I` is a long-term identity key, `E_B` Bob's\npublished one-time key, `E_A` Alice's ephemeral base key:\n\n```\nS = ECDH(I_A, E_B) || ECDH(E_A, I_B) || ECDH(E_A, E_B)\n```\n\nRoot and chain key initialisation:\n\n```\nR_0 || C_{0,0} = HKDF(0, S, \"OLM_ROOT\", 64)\n```\n\nChain advance and message key, where new ratchet keys `T_i` are exchanged as the\nconversation progresses (even indices one party, odd the other) and the root key advances\nvia HKDF over a fresh ECDH of consecutive ratchet keys:\n\n```\nC_{i,j} = HMAC(C_{i,j-1}, \"\\x02\")      # chain-key advance\nM_{i,j} = HMAC(C_{i,j},   \"\\x01\")      # message key from chain key\n```\n\nPer-message symmetric material:\n\n```\nAES_KEY_{i,j} || HMAC_KEY_{i,j} || AES_IV_{i,j} = HKDF(0, M_{i,j}, \"OLM_KEYS\", 80)\n```\n\nEncryption is AES-256-CBC with PKCS#7 padding; authentication is HMAC-SHA-256\n**truncated to the first 8 bytes** and appended. Normal messages are version byte `\\x03`,\na key-value-encoded payload, then the 8-byte MAC. A pre-key message additionally carries\nBob's one-time key ID, Alice's base key, Alice's identity key, and an embedded normal Olm\nmessage — the first message of a session is both the handshake and the first ciphertext.\n\n*(Verbatim from `docs/olm.md`, gitlab.matrix.org/matrix-org/olm, master branch.)*\n\n### 2.2 Megolm (group ratchet)\n\nOlm is pairwise, so a room of N members would need O(N) Olm sessions per sender per\nmessage. Megolm gives each *sender* one forward-advancing ratchet per session; the\ncurrent ratchet state is shared once per recipient over Olm, and every later message\ncomes from advancing it.\n\nEach ratchet `R_i` is four 256-bit parts `R_{i,0..3}`, using four keyed hashes:\n\n```\nH_0(A) = HMAC(A, \"\\x00\")\nH_1(A) = HMAC(A, \"\\x01\")\nH_2(A) = HMAC(A, \"\\x02\")\nH_3(A) = HMAC(A, \"\\x03\")\n```\n\nThe parts reseed on a schedule so advancing n steps is not n hash operations: `R_{i,3}`\nreseeds from `R_{i,2}` every 2^8 iterations; `R_{i,2}` and `R_{i,3}` reseed from\n`R_{i,1}` every 2^16; all three reseed from `R_{i,0}` every 2^24. This bounds advancing\nthe ratchet by an arbitrary amount to **at most 1020 hash computations**.\n\nPer-message material:\n\n```\nAES_KEY_i || HMAC_KEY_i || AES_IV_i = HKDF(0, R_i, \"MEGOLM_KEYS\", 80)\n```\n\nEach session also carries an Ed25519 keypair generated at session start, and every\nmessage is signed with it, so recipients can verify the message came from the session's\ncreator. Olm gets this implicitly from pairwise DH; Megolm needs it explicit because many\nrecipients share one ratchet stream.\n\nWire formats, all version-byte prefixed:\n\n| Format | Version | Layout |\n|---|---|---|\n| Message | `\\x03` | `V(1) || Payload(N) || MAC(8) || Signature(64)`; payload is protobuf `{message-index, ciphertext}` |\n| Session sharing (to a new recipient, over Olm) | `\\x02` | `V(1) || i(4) || R_{i,0..3}(128) || K_pub(32) || Signature(64)`, 229 bytes |\n| Session export (client-side backup) | `\\x01` | `V(1) || i(4) || R_{i,0..3}(128) || K_pub(32)`, 165 bytes — omits the signature, since export is for the holder's own later use |\n\nForward secrecy is partial by explicit design: Megolm allows decrypting a message more\nthan once, so an untrusted server can hold ciphertext while the client holds only compact\nratchet state. Verbatim: \"once the key to a Megolm session is compromised, the attacker\ncan decrypt any message that was encrypted using a key derived from the compromised or\nsubsequent ratchet values\". The documented mitigation is operational — clients rotate to\na fresh Megolm session periodically and distribute the new key over Olm.\n\n*(Verbatim from `docs/megolm.md`, gitlab.matrix.org/matrix-org/olm.)*\n\n### 2.3 SAS device verification\n\nShort Authentication String verification, modelled on Phil Zimmermann's ZRTP handshake:\nhash commitment first — the initiator sends a hash of their DH share before seeing the\nother party's — which stops an attacker who sees both sides from choosing a contribution\nthat forces a particular SAS value. Two presentations: emoji (7 values, each an index\n0-63 into a fixed emoji+word table) and decimal (three 4-digit numbers). Decimal is\nmandatory to support: \"All clients that support SAS are expected to support at least\nnumerical verification.\" Method identifiers: `m.sas.v1`, `m.qr_code.scan.v1`,\n`m.qr_code.show.v1`.\n\n---\n\n## 3. Secure Secret Storage and Sharing (SSSS)\n\nSSSS is how a user stores secrets on the untrusted homeserver, encrypted, and retrieves\nthem on a brand-new device without another verified device being online. It carries the\ncross-signing private keys and the Megolm key-backup decryption key.\n\n- MSC1946 \"Secure server-side storage\" is the original design; MSC2472 \"Symmetric SSSS\"\n  changed the encryption from asymmetric (Curve25519-based) to symmetric (AES-based),\n  which is what shipped.\n- The master SSSS key comes either from a recovery key (raw key material shown once) or\n  from a passphrase via a KDF. Search results reference PBKDF2 for the passphrase step,\n  but no verbatim spec quote confirming iteration count or salt length was obtained —\n  **do not cite exact KDF parameters from these notes.**\n- The shipped algorithm identifier is `m.secret_storage.v1.aes-hmac-sha2` — AES (CTR\n  mode, per the S&P 2023 paper) plus HMAC-SHA-256.\n- Secrets live in the user's account data, one event type per secret (the Megolm backup\n  key under `m.megolm_backup.v1`), encrypted under the SSSS master key.\n- Which SSSS configuration to trust is established by requiring the \"default key\" pointer\n  to be signed by the user's master cross-signing key. SSSS's bootstrap trust therefore\n  rides on cross-signing.\n- A device holding the SSSS master key can share individual secrets directly to another\n  of the user's verified devices, independent of the server-stored copy. That is the\n  \"Sharing\" half of the name.\n\n---\n\n## 4. S&P 2023: Practically-exploitable Cryptographic Vulnerabilities in Matrix\n\n44th IEEE Symposium on Security and Privacy, 2023. Headline claim, verbatim from the\nabstract: the vulnerabilities \"invalidate the confidentiality and authentication\nguarantees claimed by Matrix against a malicious server.\"\n\n1. **No confidentiality against a malicious homeserver at the membership level.** A\n   hostile server can \"trivially add new users and devices to a room\"; absent\n   verification, legitimate clients then share Megolm session keys with the inserted\n   device.\n2. **Identifier confusion breaks Olm-level authentication.** \"An identifier confusion in\n   a separate protocol allows [one] to break authentication and thus confidentiality even\n   for the lowest level Olm channels.\" Same class as the 2020 device-ID / cross-signing-\n   key-ID collision, generalised.\n3. **SSSS and Megolm key backup do not achieve IND-CCA.** AES-CTR is used for both, but\n   the CTR initialization vector is not included in the MAC computation. Because the IV\n   is unauthenticated, \"an adversary is able to decrypt a challenge ciphertext by\n   querying encryption and decryption oracles, without requesting decryption of the\n   challenge ciphertext directly.\"\n4. **Root causes as the paper categorises them:** \"insecure by design, protocol\n   confusion, lack of domain separation, implementation bugs\", stated to be \"distributed\n   broadly across the different subprotocols and libraries that make up the cryptographic\n   core of Matrix and Element.\"\n5. The abstract calls for \"systematic and formal analysis of the cryptography in the\n   Matrix standard\" — i.e. per-component audits, which is what Matrix had, are not\n   enough.\n\n**Provenance limit:** this section comes from the IACR ePrint abstract page and\ncorroborating search-result snippets. The PDF at\n`nebuchadnezzar-megolm.github.io/static/paper.pdf` could not be text-extracted by the\nfetch tool used, so the full paper was **not** read. Do not take attack names or CVE\nnumbers from these notes; read the PDF or the accepted proceedings version first.\n\n---\n\n## 5. MLS — RFC 9420\n\nStandards Track, IETF, July 2023. From the abstract: MLS \"enable[s] efficient\nasynchronous group key establishment with forward secrecy and post-compromise security\nfor groups in size ranging from two to thousands.\"\n\nTreeKEM: members occupy the leaves of a conceptually perfect binary tree, and every node,\nleaf and internal, has an HPKE keypair. The tree invariant is that a member holds a\nnode's private key only if that node's subtree contains their leaf — each member knows\nthe private keys along their own path to the root and only public keys elsewhere. To\nre-key (add, remove, or self-rotate), the initiator generates a fresh path secret at\ntheir leaf and derives a chain up toward the root:\n\n```\npath_secret[0] = random\npath_secret[n] = DeriveSecret(path_secret[n-1], \"path\")\n```\n\nEach path secret becomes a fresh keypair for the corresponding node, and each new node\nsecret is encrypted under the public keys of the *other* subtree at that level, so only\nmembers who need a given secret can decrypt it. One re-key touches O(log N) nodes instead\nof the O(N) pairwise distribution Megolm implies. Changes are packaged as Add / Update /\nRemove proposals, bundled and applied atomically by a Commit, which also injects fresh\nentropy so that \"the epoch secret is confidential to the members in the current epoch\" —\npost-compromise security, stated concretely.\n\nCipher suites bundle KEM/KDF/AEAD via HPKE (RFC 9180), plus a hash, a MAC, and a\nsignature scheme (ECDSA or EdDSA). Implementations named alongside the RFC include\nOpenMLS (Rust) plus separate ones from Cisco, Mozilla and Meta — several independent\nlarge-organisation implementations, not one reference implementation.\n\n---\n\n## 6. Implementation snapshot — true on 2026-08-05, expected to move\n\n- **vodozemac**: pure Rust implementation of the Olm and Megolm ratchets, described by\n  Matrix as the reference Matrix E2EE implementation going forward. Apache-2.0. Published\n  version observed: 0.10.0. Modules: `olm`, `megolm`, `sas`, `ecies` (used for QR-code\n  login, MSC4108), `hpke`. Top-level types: `Curve25519PublicKey` / `Curve25519SecretKey`,\n  `Ed25519Keypair` / `Ed25519PublicKey` / `Ed25519SecretKey` / `Ed25519Signature`,\n  `KeyId`, `SharedSecret`, unpadded `base64_encode` / `base64_decode`, and\n  `PickleError` / `LibolmPickleError` — the latter exists so libolm session state can be\n  imported during migration.\n- **Rationale Matrix gives for the rewrite** (blog, 2022-05-16): memory safety first,\n  citing real memory bugs in the C/C++ libolm despite deliberate prevention effort, and\n  preserved \"type, memory and thread safety\" for embedding Rust programs; 5-6x faster\n  than libolm; \"best practice cryptographic primitives from the Rust community\" rather\n  than hand-rolled ones. libolm was not immediately deprecated — Matrix committed to\n  \"continue to support and maintain libolm for now though, at least until the majority of\n  folks have switched to vodozemac\".\n- **Audit**: Least Authority, partially funded by gematik in support of Matrix's adoption\n  in German healthcare. 10 valid findings, 8 fixed during the audit process, 2 left as\n  lower-priority follow-ups.\n- **Element Web's path to it**: Element does not call vodozemac directly. It calls\n  `matrix-sdk-crypto-wasm` (wasm-bindgen bindings over the `matrix-sdk-crypto` crate,\n  which wraps vodozemac). Published as `@matrix-org/matrix-sdk-crypto-wasm`, version\n  observed 18.2.0. The `.wasm` binary now ships as a separate file rather than\n  base64-inlined into JavaScript (matrix-sdk-crypto-wasm PR #167, merged 2 December 2024) so browsers can cache and\n  stream-compile it.\n- **Bundle size, approximate and secondhand**: one package tracker lists ~4.55 MB for the\n  wasm package; matrix-js-sdk#4154 reports a bare project doing only `createClient()`\n  weighing 8.89 MB and recommends dynamic `import()` of the crypto module. Neither is a\n  first-party measurement. Measure with `npm pack` before quoting a figure anywhere.\n- **API completeness caveat**: the rustdoc index enumerates modules and shared top-level\n  types but did not surface method signatures for `olm::Account`, `olm::Session`,\n  `megolm::GroupSession` or `megolm::InboundGroupSession`. Any interface table must come\n  from reading `src/olm/account/mod.rs`, `src/olm/session/mod.rs` and `src/megolm/*.rs`\n  directly, not from these notes.\n\n---\n\n## 7. Outstanding follow-ups\n\n- Re-read the merged cross-signing and secret-storage sections at\n  `spec.matrix.org/latest/client-server-api/` directly, un-summarised, to confirm no\n  material drift from MSC1756 / MSC1946 / MSC2472.\n- Read vodozemac's source for exact method signatures.\n- Read the full S&P 2023 PDF before citing specific attack mechanics or CVE numbers.\n- Confirm SSSS passphrase KDF parameters from spec text.\n- Take one first-party bundle-size measurement.",
+      "tags": [
+        "identity",
+        "crypto",
+        "matrix",
+        "e2ee",
+        "pim",
+        "research"
+      ],
+      "shelf_life": "vendor-fact",
+      "sources": [
+        {
+          "resource": "https://github.com/matrix-org/matrix-spec-proposals/blob/old_master/proposals/1756-cross-signing.md",
+          "title": "MSC1756 — Cross-signing devices with device signing keys",
+          "last_modified": null
+        },
+        {
+          "resource": "https://matrix.org/blog/2020/05/06/cross-signing-and-end-to-end-encryption-by-default-is-here/",
+          "title": "Cross-signing and End-to-end Encryption by Default is HERE!!! (Matrix.org blog)",
+          "last_modified": "2020-05-06"
+        },
+        {
+          "resource": "https://gitlab.matrix.org/matrix-org/olm/-/raw/master/docs/olm.md",
+          "title": "Olm: A Cryptographic Ratchet — canonical spec source (docs/olm.md)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://gitlab.matrix.org/matrix-org/olm/-/raw/master/docs/megolm.md",
+          "title": "Megolm group ratchet — canonical spec source (docs/megolm.md)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://spec.matrix.org/v1.17/olm-megolm/olm/",
+          "title": "Matrix spec v1.17 — Olm (rendered)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://spec.matrix.org/v1.17/olm-megolm/megolm/",
+          "title": "Matrix spec v1.17 — Megolm (rendered)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/matrix-org/vodozemac",
+          "title": "matrix-org/vodozemac — Rust Olm/Megolm implementation",
+          "last_modified": null
+        },
+        {
+          "resource": "https://matrix-org.github.io/vodozemac/vodozemac/index.html",
+          "title": "vodozemac rustdoc — crate index",
+          "last_modified": null
+        },
+        {
+          "resource": "https://matrix.org/blog/2022/05/16/independent-public-audit-of-vodozemac-a-native-rust-reference-implementation-of-matrix-end-to-end-encryption/",
+          "title": "Independent public audit of vodozemac (Matrix.org blog)",
+          "last_modified": "2022-05-16"
+        },
+        {
+          "resource": "https://github.com/matrix-org/matrix-sdk-crypto-wasm",
+          "title": "matrix-org/matrix-sdk-crypto-wasm — WASM bindings",
+          "last_modified": null
+        },
+        {
+          "resource": "https://eprint.iacr.org/2023/485",
+          "title": "Practically-exploitable Cryptographic Vulnerabilities in Matrix (IACR ePrint 2023/485)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://nebuchadnezzar-megolm.github.io/",
+          "title": "Nebuchadnezzar — project site for the S&P 2023 Matrix paper",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc9420.html",
+          "title": "RFC 9420 — The Messaging Layer Security (MLS) Protocol",
+          "last_modified": null
+        },
+        {
+          "resource": "file:///C:/Users/pirat/Desktop/paper/research/02-matrix-crosssigning-vodozemac-mls.md",
+          "title": "Research pass: Matrix cross-signing, Olm/Megolm, vodozemac, MLS",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "matrix cross-signing olm megolm vodozemac mls research notes",
+        "where are the olm and megolm formulas written down?",
+        "what did we find out about matrix encryption?"
+      ],
+      "stale_after": "2026-09-04"
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/matrix-cross-signing-three-keys",
+      "type": "Answer",
+      "title": "How Matrix cross-signing works: master, self-signing and user-signing keys",
+      "description": "The three Ed25519 keys Matrix gives each user, what each one signs, and the four-link chain that makes one verification cover every device someone owns.",
+      "body": "Matrix gives every user three Ed25519 keypairs, each with a deliberately narrow job.\n\n| Key | Signs | Why it exists |\n|---|---|---|\n| **Master key (MSK)** | The user's self-signing key and user-signing key | Root of that user's identity. Used rarely, so its attack surface stays small. Nothing signs it from above. |\n| **Self-signing key (SSK)** | The user's *own* device keys | \"Intended to be easily replaceable if compromised by re-issuing a new key signed by the user's master key\" |\n| **User-signing key (USK)** | *Other users'* master keys | Used only when this user verifies somebody else |\n\nWhen Alice verifies Bob, the chain is built out of signatures that mostly already exist:\n\n1. Alice's USK signs Bob's MSK. This is the only step that happens at verification time.\n2. Bob's MSK already signed Bob's SSK, once, when he set cross-signing up.\n3. Bob's SSK already signed each of Bob's device keys, automatically, as he added them.\n4. Any of Alice's clients can now walk `Alice USK -> Bob MSK -> Bob SSK -> Bob device key`.\n\nThe payoff is that Alice trusts every device Bob owns, including ones he has not bought\nyet, from a single act of verification. The MSC frames this as the n x m problem: without\nit, every device of every user must verify every device of every other user it talks to.\n\n**Publication format.** Keys are published as JSON with a `usage` field of `\"master\"`,\n`\"self_signing\"` or `\"user_signing\"`, keys under `\"ed25519:<base64-pubkey>\"`, and a\n`signatures` object. `POST /keys/device_signing/upload` uploads or replaces all three and\nrequires User-Interactive Auth, because that one call can silently redefine what counts\nas Bob's identity; the SSK and USK must be signed by the master key in the same request\nor the homeserver returns `M_INVALID_SIGNATURE`. `POST /keys/signatures/upload` carries a\nsignature made by one key over another, and the homeserver checks it cryptographically\nbefore distributing it.\n\n**The trust graph is deliberately not public.** Key queries return a user's MSK signature\nover their SSK, their SSK signature over their own devices, and legacy device signatures\nover the owner's MSK. **User-signing key signatures are never shown to anyone but the\nsigner.** That is a design choice, not an oversight: it stops anyone assembling server\ndata into a public map of who has verified whom.\n\n**Why the split at all.** The SSK and USK can each be thrown away and re-issued under the\nstill-safe master key without disturbing the other and without forcing contacts to\nre-verify. The master key cannot: rotating it means everyone who ever cross-signed you\npoints at a dead public value and must verify you again.\n\nOur own design collapses this chain — see [why our root key signs device keys directly](/agents/claude/answers/root-key-signs-device-keys-directly).\n\n*Provenance: MSC1756 as merged, plus the 2020 rollout announcement. The endpoint names above\nare MSC-accurate and have not been re-confirmed against the merged spec section at\n`spec.matrix.org/latest`. Check there before writing them into an implementation.*",
+      "tags": [
+        "identity",
+        "crypto",
+        "matrix",
+        "e2ee",
+        "cross-signing"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://github.com/matrix-org/matrix-spec-proposals/blob/old_master/proposals/1756-cross-signing.md",
+          "title": "MSC1756 — Cross-signing devices with device signing keys",
+          "last_modified": null
+        },
+        {
+          "resource": "https://matrix.org/blog/2020/05/06/cross-signing-and-end-to-end-encryption-by-default-is-here/",
+          "title": "Cross-signing and End-to-end Encryption by Default is HERE!!! (Matrix.org blog)",
+          "last_modified": "2020-05-06"
+        },
+        {
+          "resource": "alex://agents/claude/references/matrix-crosssigning-olm-megolm-vodozemac",
+          "title": "Matrix cross-signing, Olm/Megolm, vodozemac and MLS — source material",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "how does matrix cross-signing work?",
+        "what is a self-signing key in matrix?",
+        "what does the master key sign in matrix?",
+        "why does matrix have three identity keys?",
+        "how does verifying one matrix user cover all their devices?",
+        "what is a user-signing key?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/root-key-signs-device-keys-directly",
+      "type": "Answer",
+      "title": "Why the AIN root key signs device keys directly, with no self-signing key in between",
+      "description": "Matrix goes root -> self-signing key -> device; we go root -> device. Why the missing hop is a consequence of where our root key lives, not an omission.",
+      "body": "Matrix attests a device in two hops: master key signs a self-signing key, self-signing\nkey signs the device key. Our design does it in one: the AIN root key signs device\nsubkeys directly. Anyone who knows Matrix will ask where our self-signing key went, so\nhere is the answer.\n\n**What Matrix's self-signing key actually buys.** Not cheap device management — that is\nalready cheap in both designs. It buys cheap rotation of *the signing key itself*, so\nthat a compromised signing key can be re-issued under the still-safe master key without\nevery contact having to re-verify you. It exists because in Matrix the self-signing key\nis a device-class secret: it lives on ordinary devices with everyday exposure, and the\nmaster key must be kept away from that exposure because its compromise is total\nimpersonation.\n\n**Why we do not need it.**\n\n1. *Our root key already has the property Matrix's SSK exists to preserve.* The root key\n   is wallet-only and is not used for everyday operations — it signs a new device subkey\n   and otherwise sits still. That is exactly the \"rarely used, so its attack surface is\n   minimal\" profile Matrix ascribes to its **master** key, not to a routinely-exposed\n   signing key. Adding an SSK layer would be insulating a key that is already insulated\n   by construction.\n2. *There is nothing in the middle worth stealing.* In Matrix the SSK is a distinct\n   compromise event with a distinct, cheaper recovery than \"my identity is gone\". In our\n   model the equivalent event is \"one device subkey is compromised\", and that is already\n   cheap: revoke that device, the ledger records the removal, the root key is untouched\n   and nothing else re-verifies. There is no intermediate secret whose theft would reach\n   further than one device but not as far as the whole identity, because we did not\n   create one.\n\n**What we inherit anyway.** Root-key rotation is the same expensive case in both designs.\nMatrix's MSK cannot be rotated without every user who cross-signed you re-verifying;\nour root key rotation breaks everything downstream in the same way. Being one hop shorter\ndoes not help there, and the paper should not claim it does.\n\n**What we genuinely do not have.** Matrix's user-signing key is a *private*,\nper-relationship assertion — \"I personally confirmed this is really Bob\" — visible to\nnobody but the signer. Our trust model is per-issuer and per-server and explicitly does\nnot transfer, which is a different axis. Peer-to-peer verification as a distinct signal\nis not specified in PIM today. If it is deferred deliberately, it should be written down\nas a stated non-goal, because a Matrix-literate reviewer will look for it and read its\nabsence as a gap.\n\nBackground: [how Matrix cross-signing works](/agents/claude/answers/matrix-cross-signing-three-keys),\nand [a server in the loop can hide a device revocation](/agents/claude/answers/server-can-withhold-a-device-revocation),\nwhich is a risk the shorter chain does *not* remove.",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "aida",
+        "design-decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://github.com/matrix-org/matrix-spec-proposals/blob/old_master/proposals/1756-cross-signing.md",
+          "title": "MSC1756 — Cross-signing devices with device signing keys",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/matrix-crosssigning-olm-megolm-vodozemac",
+          "title": "Matrix cross-signing, Olm/Megolm, vodozemac and MLS — source material",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "why don't we have a self-signing key?",
+        "where is our equivalent of matrix's self-signing key?",
+        "is signing device keys with the root key a mistake?",
+        "why does the root key sign devices directly?",
+        "one hop or two hops from root to device?",
+        "does it matter that we have one fewer key than matrix?",
+        "are we missing a key that matrix has?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/server-can-withhold-a-device-revocation",
+      "type": "Answer",
+      "title": "A server in the loop can hide a device revocation",
+      "description": "If revocation is learned by querying one server, that server can simply not tell anyone — the risk Matrix documents about homeservers, and why our per-AIN ledger has the same shape.",
+      "body": "Nothing stops it, if the only way to learn about the revocation is to ask the server\nthat is withholding it.\n\nMatrix states the failure directly in its own security considerations: \"An attacker who\nis able to both steal a user's device and control their homeserver could prevent that\ndevice from being marked as untrusted.\" Device removal in Matrix is communicated by\npublishing updated key data to the homeserver. A malicious or coerced homeserver can hold\nthat update back, and every other user keeps walking a trust chain that still ends at a\ndevice its owner believes is dead. No signature is forged. Nothing is broken\ncryptographically. The attacker just declines to deliver a fact.\n\n**This is not a Matrix-specific bug.** It applies to any design where trust-chain updates\nare learned by querying a server rather than through an out-of-band or gossip-verified\nchannel. Our per-AIN append-only ledger is in that class. Append-only is meant to prevent rewriting\nhistory; it does not prevent *selective service* of history. In our case even the first half\nis weaker than the name suggests — no ledger block is signed and removing the newest block\ngoes undetected\n([is the ledger tamper-evident](/agents/claude/answers/is-the-identity-ledger-tamper-evident))\n— so withholding is the second problem rather than the only one. An issuer that hosts its own\nledger can serve a relying party a truncated view that stops one entry before the\nrevocation, and the relying party cannot tell a truncated view from an up-to-date one\nfrom the data alone.\n\nThe S&P 2023 Matrix paper generalises the same structural fact from the other end: a\nmalicious homeserver can \"trivially add new users and devices to a room\", because clients\nhave no independent way to learn membership. Whether the server adds a device that should\nnot be there or hides the removal of one that should not still be there, the root cause\nis identical — the server is trusted as the oracle for a fact nobody can check\nindependently.\n\n**Where our position is genuinely better, and where it is not.** Our federated model\nalready treats an issuing or hosting server as trusted per-issuer at a level the relying\nserver chooses, rather than as a universally trusted membership oracle, which is a\nstronger starting point than Matrix's default. That helps with *whose* claims you weigh.\nIt does nothing about withholding, because the withholding server is the one you already\ndecided to trust for that identity. Closing it needs the ledger to be mirrored or its\nheads gossiped, so that a stale or truncated view is detectable by comparison rather than\ntaken on faith. That is not currently specified, and this page is not claiming it is.\n\nRelated: [why our root key signs device keys directly](/agents/claude/answers/root-key-signs-device-keys-directly).",
+      "tags": [
+        "identity",
+        "crypto",
+        "security",
+        "pim",
+        "revocation"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://github.com/matrix-org/matrix-spec-proposals/blob/old_master/proposals/1756-cross-signing.md",
+          "title": "MSC1756 — Cross-signing devices with device signing keys (Security considerations)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://eprint.iacr.org/2023/485",
+          "title": "Practically-exploitable Cryptographic Vulnerabilities in Matrix (IACR ePrint 2023/485)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/matrix-crosssigning-olm-megolm-vodozemac",
+          "title": "Matrix cross-signing, Olm/Megolm, vodozemac and MLS — source material",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "what stops a server from hiding that i revoked a device?",
+        "can a server ignore a revocation?",
+        "if i remove a device does everyone actually find out?",
+        "is an append-only ledger enough to prove a device was revoked?",
+        "what happens if the issuing server is hostile?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/olm-session-key-derivation",
+      "type": "Answer",
+      "title": "How an Olm session is established and how its keys advance",
+      "description": "The triple-DH handshake, the root/chain/message key derivation chain, and the exact cipher and MAC Olm uses — the mathematics underneath vodozemac.",
+      "body": "Olm is Matrix's implementation of the Double Ratchet (the Signal family, designed by\nTrevor Perrin and Moxie Marlinspike) over Curve25519. These are the normative formulas,\nverbatim from the canonical spec source.\n\n**Session establishment (X3DH-like triple DH).** Each party has a long-term identity key\n`I`. Bob publishes a one-time key `E_B`; Alice generates an ephemeral base key `E_A`. The\nshared secret is three separate ECDH operations concatenated:\n\n```\nS = ECDH(I_A, E_B) || ECDH(E_A, I_B) || ECDH(E_A, E_B)\n```\n\nThat mixes both identity keys with both ephemeral keys, which is what gives the session\nmutual authentication — each side proves possession of the private key behind a\nlong-term public identity — plus a fresh ephemeral component per session.\n\n**Root and first chain key:**\n\n```\nR_0 || C_{0,0} = HKDF(0, S, \"OLM_ROOT\", 64)\n```\n\n**Ratcheting.** New DH ratchet keys `T_i` are exchanged as the conversation proceeds,\neven indices used by one party and odd by the other; the root key advances via HKDF over\na fresh ECDH of consecutive ratchet keys. Within a chain:\n\n```\nC_{i,j} = HMAC(C_{i,j-1}, \"\\x02\")      # advance the chain key\nM_{i,j} = HMAC(C_{i,j},   \"\\x01\")      # message key from the chain key\n```\n\n**Per-message symmetric material** — one HKDF call yields key, MAC key and IV together:\n\n```\nAES_KEY_{i,j} || HMAC_KEY_{i,j} || AES_IV_{i,j} = HKDF(0, M_{i,j}, \"OLM_KEYS\", 80)\n```\n\n**Cipher and MAC.** AES-256-CBC with PKCS#7 padding, authenticated with HMAC-SHA-256\n**truncated to the first 8 bytes** and appended to the message.\n\n**Wire format.** A normal post-handshake message is version byte `\\x03`, then a\nkey-value-encoded payload, then the 8-byte MAC. A pre-key message — the one that\nestablishes the session — additionally carries Bob's one-time key ID, Alice's base key,\nAlice's identity key, and an embedded normal Olm message. The first message of a session\nis therefore both the handshake and the first ciphertext, which is what makes the\nprotocol asynchronous: Alice does not need Bob online to start.\n\nOlm is inherently pairwise, which is why group messaging needs a second construction —\nsee [what forward secrecy Megolm actually gives](/agents/claude/answers/megolm-forward-secrecy-limits).",
+      "tags": [
+        "crypto",
+        "matrix",
+        "olm",
+        "e2ee",
+        "ratchet",
+        "math"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://gitlab.matrix.org/matrix-org/olm/-/raw/master/docs/olm.md",
+          "title": "Olm: A Cryptographic Ratchet — canonical spec source (docs/olm.md)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://spec.matrix.org/v1.17/olm-megolm/olm/",
+          "title": "Matrix spec v1.17 — Olm (rendered)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/matrix-crosssigning-olm-megolm-vodozemac",
+          "title": "Matrix cross-signing, Olm/Megolm, vodozemac and MLS — source material",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "how does olm establish a session?",
+        "what is the olm key derivation chain?",
+        "what cipher does olm use?",
+        "what is the triple diffie-hellman in olm?",
+        "how does the double ratchet advance in matrix?",
+        "what does olm's pre-key message contain?",
+        "how does matrix actually encrypt a one to one chat?",
+        "what maths is underneath vodozemac?",
+        "how do two matrix users end up with the same secret key?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/megolm-forward-secrecy-limits",
+      "type": "Answer",
+      "title": "What forward secrecy Megolm gives, and what it does not",
+      "description": "Megolm protects messages before a compromise and none after it, within a session — a deliberate trade, bounded only by rotating sessions.",
+      "body": "Megolm gives forward secrecy in one direction only, and the spec says so plainly.\nCompromise the stored ratchet value at index `i` and you get every message from `i`\nonward until the sender starts a new session. Verbatim: \"once the key to a Megolm session\nis compromised, the attacker can decrypt any message that was encrypted using a key\nderived from the compromised or subsequent ratchet values.\"\n\n**Why it is built that way.** Megolm deliberately allows a given message to be decrypted\nmore than once, so that an untrusted server can hold the ciphertext while the client\nstores only compact ratchet state and re-derives keys on demand. That property is\nincompatible with deleting key material as you go, which is what would buy secrecy in the\nother direction. It is a trade made on purpose, not an oversight.\n\n**The mechanism, minimally.** Each Megolm session ratchet `R_i` is four 256-bit parts\n`R_{i,0..3}` advanced by four keyed hashes `H_0..H_3(A) = HMAC(A, \"\\x00\"..\"\\x03\")`. The\nparts reseed on a schedule so that jumping ahead is cheap: `R_{i,3}` reseeds from\n`R_{i,2}` every 2^8 iterations, `R_{i,2}` and `R_{i,3}` from `R_{i,1}` every 2^16, all\nthree from `R_{i,0}` every 2^24 — bounding an arbitrary advance to **at most 1020 hash\ncomputations**. Per-message material is one HKDF call:\n\n```\nAES_KEY_i || HMAC_KEY_i || AES_IV_i = HKDF(0, R_i, \"MEGOLM_KEYS\", 80)\n```\n\nEach session also carries an Ed25519 keypair made at session start, and every message is\nsigned with it. Olm gets sender authentication implicitly from pairwise DH; Megolm has to\nstate it, because many recipients share one ratchet stream and none of them individually\ndid a DH with the sender for this message.\n\n**The only bound on exposure is operational.** Clients rotate to a fresh Megolm session\nperiodically and distribute the new session key over Olm. How often they rotate *is* the\nsecurity parameter. A design that ships Megolm and never rotates has, in practice, no\nforward secrecy after the first compromise.\n\n**What this means for how we write our own claims.** Do not write \"PIM has forward\nsecrecy\". Write which direction is guaranteed within a session, which is not, and what\noperational practice bounds the exposure — Megolm's spec is the right level of precision\nto copy. If large-group re-keying ever becomes the constraint, that is the argument for\n[MLS](/agents/claude/answers/should-we-use-mls-instead-of-megolm), not for a tweak here.\n\nPairwise sessions are a different construction: [how an Olm session is established](/agents/claude/answers/olm-session-key-derivation).",
+      "tags": [
+        "crypto",
+        "matrix",
+        "megolm",
+        "e2ee",
+        "forward-secrecy"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://gitlab.matrix.org/matrix-org/olm/-/raw/master/docs/megolm.md",
+          "title": "Megolm group ratchet — canonical spec source (docs/megolm.md)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://spec.matrix.org/v1.17/olm-megolm/megolm/",
+          "title": "Matrix spec v1.17 — Megolm (rendered)",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/matrix-crosssigning-olm-megolm-vodozemac",
+          "title": "Matrix cross-signing, Olm/Megolm, vodozemac and MLS — source material",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "does megolm have forward secrecy?",
+        "what happens if a megolm session key leaks?",
+        "why do matrix clients rotate megolm sessions?",
+        "can old messages be read if my key is stolen?",
+        "what is backward secrecy and does megolm have it?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/never-hand-roll-aes-ctr-hmac",
+      "type": "Answer",
+      "title": "Why we never write our own AES-CTR plus HMAC construction",
+      "description": "Matrix's own team shipped exactly that for key backup, left the CTR IV out of the MAC, and lost IND-CCA security — published at IEEE S&P 2023.",
+      "body": "Because Matrix already ran the experiment, with a real cryptography team, on a\nconstruction that looks about as simple as encryption gets, and it broke.\n\nMatrix's Secure Secret Storage and Sharing and its symmetric Megolm key backup both use\nAES-CTR under an algorithm identifier literally named `m.secret_storage.v1.aes-hmac-sha2`\n— encrypt with AES-CTR, authenticate with HMAC-SHA-256. **The CTR initialization vector\nis not included in the MAC computation.** Because the IV is unauthenticated, the paper\nshows \"an adversary is able to decrypt a challenge ciphertext by querying encryption and\ndecryption oracles, without requesting decryption of the challenge ciphertext directly.\"\nThe scheme is not IND-CCA secure. This is textbook IV malleability under an\nencrypt-then-MAC that MACs the ciphertext but not the nonce, and it sat in shipped code\nprotecting the very keys that protect everything else: cross-signing private keys and the\nMegolm backup decryption key.\n\nThat is one finding in \"Practically-exploitable Cryptographic Vulnerabilities in Matrix\"\n(44th IEEE Symposium on Security and Privacy, 2023), whose abstract states the results\n\"invalidate the confidentiality and authentication guarantees claimed by Matrix against a\nmalicious server.\" The authors categorise the root causes as \"insecure by design,\nprotocol confusion, lack of domain separation, implementation bugs\", and note they are\n\"distributed broadly across the different subprotocols and libraries that make up the\ncryptographic core of Matrix and Element\" — not concentrated in one careless component.\n\n**The rule this justifies.** `docs/pim/crypto.md` already says we do not implement\nratchets and we do not implement primitives. This is the evidence for that rule rather\nthan a matter of taste. The specific trap is not \"writing a ratchet is hard\" — everyone\nalready believes that. It is that *the small glue construction next to the ratchet* looks\nsafe enough to write by hand. \"Encrypt this backup key with AES and MAC it\" is exactly\nthe shape of task that gets hand-rolled, and it is exactly what failed here. Use an AEAD\nfrom an audited library, or an audited implementation of a specified construction, and\nnever assemble cipher-plus-MAC yourself. The same rule one level up, for the ratchet itself,\nis [do we write our own ratchet, or adopt one](/agents/claude/answers/why-we-do-not-write-our-own-ratchet).\n\n**The second lesson, about audits.** The paper's own recommendation is a call for\n\"systematic and formal analysis of the cryptography in the Matrix standard\". Matrix had\nper-component review, including an external audit of vodozemac, and these findings still\nsurvived. A clean audit of one component is not evidence about the system that embeds it\n— relevant to how much comfort we take from\n[vodozemac's audit](/agents/claude/answers/vodozemac-not-libolm).\n\n*Provenance: the IACR ePrint abstract page and corroborating summaries, not the full paper.\nDo not cite attack names or CVE numbers from this page — read the proceedings version\nfirst.*",
+      "tags": [
+        "crypto",
+        "security",
+        "matrix",
+        "pim",
+        "design-rule"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://eprint.iacr.org/2023/485",
+          "title": "Practically-exploitable Cryptographic Vulnerabilities in Matrix (IACR ePrint 2023/485)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://nebuchadnezzar-megolm.github.io/",
+          "title": "Nebuchadnezzar — project site for the S&P 2023 Matrix paper",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/matrix-crosssigning-olm-megolm-vodozemac",
+          "title": "Matrix cross-signing, Olm/Megolm, vodozemac and MLS — source material",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "why can't we just use aes and hmac ourselves?",
+        "what went wrong with matrix key backup?",
+        "is it ok to hand-roll crypto if it's simple?",
+        "what was the s&p 2023 matrix paper about?",
+        "why does crypto.md say we never implement primitives?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/vodozemac-not-libolm",
+      "type": "Answer",
+      "title": "Which Matrix ratchet implementation to use, and why vodozemac over libolm",
+      "description": "vodozemac is the Rust reimplementation Matrix now treats as its reference E2EE implementation; libolm is the C/C++ original it replaced, and the reasons for the rewrite are ours too.",
+      "body": "Use **vodozemac**, the pure Rust implementation of the Olm and Megolm ratchets. Matrix\ndescribes it as the reference Matrix E2EE implementation going forward. libolm is the\noriginal C/C++ implementation it replaced.\n\n**Matrix's stated reasons for the rewrite**, which are the same reasons that apply to us:\n\n- **Memory safety first.** The announcement cites real memory bugs that appeared in\n  libolm despite deliberate effort to prevent them in a C/C++ codebase, and states that\n  vodozemac preserves type, memory and thread safety both internally and for any Rust\n  program embedding it.\n- **Performance, second.** Benchmarked at 5-6x faster than libolm.\n- **No hand-rolled primitives.** It uses \"best practice cryptographic primitives from the\n  Rust community\" rather than its own. That is the same rule as\n  [never hand-roll AES-CTR plus HMAC](/agents/claude/answers/never-hand-roll-aes-ctr-hmac),\n  applied one layer down.\n\n**Audit.** Least Authority carried out an independent public audit, partially funded by\ngematik in support of Matrix's adoption in German healthcare: **10 valid findings, 8\nfixed during the audit**, 2 left as lower-priority follow-ups. Licence is Apache-2.0. Do\nnot over-read this — a clean-ish audit of one crate is not a statement about the system\naround it, which is precisely what the S&P 2023 paper demonstrated.\n\n**libolm was not killed off.** Matrix committed to \"continue to support and maintain\nlibolm for now though, at least until the majority of folks have switched to vodozemac\"\n— a managed migration. vodozemac ships `LibolmPickleError` specifically so existing\nlibolm session state can be imported rather than re-established.\n\n**What the crate exposes** (module level): `olm` (the 1:1 double ratchet), `megolm` (the\ngroup ratchet), `sas` (Short Authentication String verification — directly useful for a\n\"compare safety numbers\" flow), `ecies` (used for QR-code login, MSC4108), and `hpke`.\nTop-level types include `Curve25519PublicKey`/`Curve25519SecretKey`, the Ed25519 keypair,\npublic key, secret key and signature types, `KeyId`, `SharedSecret`, and unpadded base64\nhelpers.\n\n**Two things this page does not settle.**\n\n1. **Version.** 0.10.0 was the published version observed on 2026-08-05. Check before\n   quoting it.\n2. **Method signatures.** This page covers the module layout, not the API surface. Do not\n   build a wrapper interface table from it — read `src/olm/account/mod.rs`,\n   `src/olm/session/mod.rs` and `src/megolm/*.rs` first.\n\nNote that Element Web does not call vodozemac directly; it goes through\n`matrix-sdk-crypto-wasm`, one layer higher than we need. That layer is where the\n[bundle-size question](/agents/claude/answers/matrix-crypto-wasm-bundle-size) lives.",
+      "tags": [
+        "crypto",
+        "matrix",
+        "vodozemac",
+        "e2ee",
+        "library-choice"
+      ],
+      "shelf_life": "vendor-fact",
+      "sources": [
+        {
+          "resource": "https://matrix.org/blog/2022/05/16/independent-public-audit-of-vodozemac-a-native-rust-reference-implementation-of-matrix-end-to-end-encryption/",
+          "title": "Independent public audit of vodozemac (Matrix.org blog)",
+          "last_modified": "2022-05-16"
+        },
+        {
+          "resource": "https://github.com/matrix-org/vodozemac",
+          "title": "matrix-org/vodozemac — Rust Olm/Megolm implementation",
+          "last_modified": null
+        },
+        {
+          "resource": "https://matrix-org.github.io/vodozemac/vodozemac/index.html",
+          "title": "vodozemac rustdoc — crate index",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/matrix-crosssigning-olm-megolm-vodozemac",
+          "title": "Matrix cross-signing, Olm/Megolm, vodozemac and MLS — source material",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "should we use vodozemac or libolm?",
+        "what is vodozemac?",
+        "has vodozemac been audited?",
+        "is libolm dead?",
+        "which library do we use for the ratchet?",
+        "why did matrix rewrite olm in rust?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/should-we-use-mls-instead-of-megolm",
+      "type": "Answer",
+      "title": "Should we use MLS instead of Olm/Megolm?",
+      "description": "Not now: MLS is the better-standardised group protocol, but its advantage is large-group re-keying and our day-one need is two-person DMs.",
+      "body": "Not now. MLS stays the documented fallback, with OpenMLS as the swap-in candidate.\n\n**What MLS is.** RFC 9420, \"The Messaging Layer Security (MLS) Protocol\", IETF Standards\nTrack, July 2023. From the abstract, it enables \"efficient asynchronous group key\nestablishment with forward secrecy and post-compromise security for groups in size\nranging from two to thousands.\" It went through full IETF process, which is meaningfully\nstronger provenance than Olm and Megolm, which are Matrix-authored specs.\n\n**TreeKEM, the reason it scales.** Members sit at the leaves of a conceptually perfect\nbinary tree, and every node, leaf and internal, has an HPKE keypair. The tree invariant:\na member holds a node's private key only if that node's subtree contains their leaf — so\neach member knows the private keys along their own path to the root and only the public\nkeys elsewhere. To re-key (add a member, remove one, or rotate your own key), the\ninitiator generates a fresh path secret at their leaf and derives a chain upward:\n\n```\npath_secret[0] = random\npath_secret[n] = DeriveSecret(path_secret[n-1], \"path\")\n```\n\nEach path secret becomes a fresh keypair for the corresponding node, and each new node\nsecret is encrypted under the public keys of the *other* subtree at that level, so only\nthe members who need a secret can decrypt it. One re-key touches **O(log N)** nodes,\nagainst the effectively **O(N)** pairwise distribution Megolm needs when a group changes.\nChanges are packaged as Add / Update / Remove proposals and applied atomically by a\nCommit, which injects fresh entropy so that \"the epoch secret is confidential to the\nmembers in the current epoch\" — that is post-compromise security stated concretely, and\nit is what excludes someone just removed from the group.\n\nCipher suites bundle KEM, KDF and AEAD via HPKE (RFC 9180) plus a hash, a MAC and a\nsignature scheme (ECDSA or EdDSA). Implementations named alongside the RFC include\nOpenMLS in Rust plus separate ones from Cisco, Mozilla and Meta — several independent\nimplementations, which is a different maturity signal from \"there is a reference\nimplementation\".\n\n**Why we are not switching.** PIM's day-one requirement is two-person DMs, not\nthousand-member rooms, and TreeKEM's entire advantage is efficient re-key at group scale.\nOpenMLS is younger, has fewer worked examples, and its group-first design is more\nmachinery than a DM needs. vodozemac already runs 1:1 sessions in production at Element's\nscale.\n\n**What would change it:** needing large rooms with real membership churn, where Megolm's\nper-change key redistribution and its\n[operational-only forward-secrecy bound](/agents/claude/answers/megolm-forward-secrecy-limits)\nstop being acceptable.",
+      "tags": [
+        "crypto",
+        "mls",
+        "e2ee",
+        "pim",
+        "design-decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "https://www.rfc-editor.org/rfc/rfc9420.html",
+          "title": "RFC 9420 — The Messaging Layer Security (MLS) Protocol",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/matrix-crosssigning-olm-megolm-vodozemac",
+          "title": "Matrix cross-signing, Olm/Megolm, vodozemac and MLS — source material",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "should we use mls?",
+        "what is treekem?",
+        "is mls better than megolm?",
+        "why not openmls?",
+        "what is rfc 9420?",
+        "when would we switch to mls?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/matrix-crypto-wasm-bundle-size",
+      "type": "Answer",
+      "title": "How big is the Matrix crypto WASM bundle?",
+      "description": "There is no first-party number we can cite; here are the two secondhand figures, why neither is quotable, and how to measure it properly.",
+      "body": "We do not have a number worth citing, and this page exists so nobody researches it\nagain and reaches the same non-answer.\n\n**What is actually established.** Element Web does not embed vodozemac directly — it uses\n`@matrix-org/matrix-sdk-crypto-wasm`, wasm-bindgen bindings over the `matrix-sdk-crypto`\ncrate, which itself wraps vodozemac. That package now ships the `.wasm` binary as a\nseparate file rather than base64-inlined into JavaScript (matrix-sdk-crypto-wasm PR #167,\nmerged 2 December 2024), a deliberate change so browsers can cache it and stream-compile\nit instead of carrying it as base64 text inside the JS bundle. Version observed on 2026-08-05: 18.2.0.\n\n**The two figures in circulation, and why neither is usable.**\n\n| Figure | Where it comes from | Why not to quote it |\n|---|---|---|\n| ~4.55 MB for the wasm package | a package-usage tracker | third-party index, not a measurement of the artifact we would ship |\n| 8.89 MB for a bare app doing only `createClient()` | matrix-js-sdk issue 4154 | an aside in a bug report, and it measures a whole SDK app, not the crypto layer |\n\nNeither is first-party and neither distinguishes the compressed transfer size from the\ndecompressed artifact. **Do not put either number in the paper.**\n\n**How to get a real one.** `npm pack @matrix-org/matrix-sdk-crypto-wasm` and measure the\n`.wasm` file, or better, build vodozemac's own WASM target and measure that — we would\nbind one layer lower than matrix-sdk-crypto-wasm, so its size is not our size anyway.\nMeasure both raw and gzip/brotli, because that is the number that reaches a browser.\n\n**What the evidence does settle, which is the useful part.** The bundle-size risk is\nreal, not a checkbox on a spike list. Matrix's own client team has an open, named issue\nabout crypto WASM weight in production at Element's scale, and its recommended mitigation\nis dynamic `import()` of the crypto module so apps that do not need E2EE immediately do\nnot pay for it up front. That is a second, independent reason to lazy-load the ratchet\nmodule in the wallet — the first being that\n[the wrapper has to stay swappable](/agents/claude/answers/vodozemac-not-libolm) — and it\nshould shape the wallet's entry point regardless of what the measurement comes back as.",
+      "tags": [
+        "crypto",
+        "wasm",
+        "matrix",
+        "performance",
+        "pim"
+      ],
+      "shelf_life": "vendor-fact",
+      "sources": [
+        {
+          "resource": "https://github.com/matrix-org/matrix-sdk-crypto-wasm",
+          "title": "matrix-org/matrix-sdk-crypto-wasm — WASM bindings",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/matrix-org/matrix-sdk-crypto-wasm/pull/167",
+          "title": "matrix-sdk-crypto-wasm PR #167 — \"Publish a dual CJS/ESM package with platform-specific loaders\" (merged 2 December 2024)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://github.com/matrix-org/matrix-js-sdk/issues/4154",
+          "title": "matrix-js-sdk #4154 — rust-crypto is included by default which leads to bundle size growth",
+          "last_modified": null
+        },
+        {
+          "resource": "alex://agents/claude/references/matrix-crosssigning-olm-megolm-vodozemac",
+          "title": "Matrix cross-signing, Olm/Megolm, vodozemac and MLS — source material",
+          "last_modified": "2026-08-05"
+        }
+      ],
+      "questions": [
+        "how big is the matrix crypto wasm bundle?",
+        "how much will the encryption library add to the wallet bundle?",
+        "is the wasm crypto too big for the browser?",
+        "do we need to lazy load the ratchet?",
+        "what does matrix-sdk-crypto-wasm weigh?"
+      ]
+    }
+  ]
+}

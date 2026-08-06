@@ -1,0 +1,3025 @@
+"""
+Tests for the AIDA-ID v1 ledger.
+
+Two halves. The **synthetic** half mints its own keys and its own chain, so
+every rejection can be provoked precisely: a tamper at genesis, a tamper in
+the middle, a truncated tail, an event outside the vocabulary, a `detail`
+missing a preimage member, an index that disagrees with its position, a block
+signed by a key outside its validity window. The **vector-driven** half runs
+the same code against the paper's published chain, checkpoints and key
+history, loaded at runtime through the harness -- no value from `VECTORS.md`
+is written down here, and a vector the paper has not published yet produces a
+skip rather than a pass.
+
+The truncation tests are the ones worth reading. A hash chain cannot detect
+its own truncation: the shortened chain verifies perfectly, and that is
+asserted rather than glossed over. What detects it is a remembered checkpoint,
+so the pair of tests shows the property arriving exactly when the pin does.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from aida_id import ain as ain_mod
+from aida_id import ledger as ledger_mod
+from aida_id.errors import AidaIdError
+from aida_id.keys import SigningKey
+from aida_id.ledger import (
+    EVENTS,
+    KEYCHAIN,
+    KEYCHAIN_EVENTS,
+    LEDGER_CHAIN,
+    ZERO_HASH,
+    ChainError,
+    Consistency,
+    IssuerKey,
+    KeySet,
+    LedgerStore,
+    LedgerWriteError,
+    Pin,
+    block_body,
+    block_hash,
+    block_preimage,
+    check_consistency,
+    check_detail_members,
+    checkpoint_for,
+    default_store_root,
+    detail_conforms,
+    make_block,
+    make_checkpoint,
+    make_keychain_block,
+    pin_survives_revocation,
+    reconstruct_preimages,
+    seal_block,
+    unresolved_recoveries,
+    verify_chain,
+    verify_checkpoint,
+    verify_keychain,
+)
+from aida_id.tags import TAG_BINDING, TAG_DEVICE, TAG_LEDGER, Signer
+
+ISSUER = "https://id.example.test"
+
+
+def _ain(body: str) -> str:
+    """A canonical AIN over a chosen body, with the check character computed.
+
+    No AIN in this suite is transcribed from the published vector set: the
+    twelve body symbols are arbitrary, the thirteenth is recomputed here, and
+    a regenerated vector file therefore cannot change what these tests mean.
+    """
+    return ain_mod.normalize("AIDA" + body + ain_mod.check_char(body))
+
+
+AIN = _ain("TESTCHA1N001")
+OTHER_AIN = _ain("0THERCHA1N00")
+
+T0 = "2026-03-01T10:00:00Z"
+T1 = "2026-03-01T10:00:05Z"
+T2 = "2026-03-02T09:00:00Z"
+T3 = "2026-03-03T09:00:00Z"
+KEY_START = "2026-01-01T00:00:00Z"
+
+
+# --------------------------------------------------------------------------
+# a synthetic chain, minted here so every rejection can be provoked exactly
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Chain:
+    """One issuer, one holder, one device and the blocks they produce."""
+
+    issuer_key: SigningKey
+    root_key: SigningKey
+    device_key: SigningKey
+    dh_key: str
+    blocks: list[dict]
+
+    @property
+    def key_set(self) -> KeySet:
+        return KeySet(
+            [
+                IssuerKey(
+                    key_id=self.issuer_key.fingerprint,
+                    public_key=self.issuer_key.public_key,
+                    not_before=KEY_START,
+                )
+            ]
+        )
+
+    @property
+    def device_id(self) -> str:
+        return self.device_key.fingerprint
+
+    def sealed(self, index: int, event: str, detail: dict, ts: str) -> dict:
+        prev = self.blocks[index - 1]["hash"] if index else ZERO_HASH
+        body = make_block(
+            index=index,
+            subject=AIN,
+            issuer_key_id=self.issuer_key.fingerprint,
+            event=event,
+            detail=detail,
+            ts=ts,
+            prev_hash=prev,
+        )
+        return seal_block(body, self.issuer_key)
+
+    def reseal(self, block: dict) -> dict:
+        """Re-hash and re-sign a mutated block, so only the mutation is on trial."""
+        return seal_block(block_body(block), self.issuer_key)
+
+
+def _binding_detail(root: SigningKey) -> dict:
+    statement = {
+        "ain": AIN,
+        "issuer": ISSUER,
+        "root_key": root.public_key,
+        "generation": 1,
+        "bound_at": T0,
+    }
+    return {
+        "issuer": ISSUER,
+        "root_key": root.public_key,
+        "generation": 1,
+        "bound_at": T0,
+        "binding_sig": root.sign(TAG_BINDING, statement, signer=Signer.ROOT_KEY),
+    }
+
+
+def _device_detail(root: SigningKey, device: SigningKey, dh_key: str) -> dict:
+    attestation = {
+        "ain": AIN,
+        "issuer": ISSUER,
+        "id": device.fingerprint,
+        "sign_key": device.public_key,
+        "dh_key": dh_key,
+        "added_at": T1,
+    }
+    return {
+        "issuer": ISSUER,
+        "device_id": device.fingerprint,
+        "sign_key": device.public_key,
+        "dh_key": dh_key,
+        "added_at": T1,
+        "root_sig": root.sign(TAG_DEVICE, attestation, signer=Signer.ROOT_KEY),
+    }
+
+
+@pytest.fixture
+def chain() -> Chain:
+    """A four-block chain: binding, device_added, login, trust_event."""
+    from aida_id.keys import derive_x25519_from_seed
+
+    built = Chain(
+        issuer_key=SigningKey.generate(),
+        root_key=SigningKey.generate(),
+        device_key=SigningKey.generate(),
+        dh_key=derive_x25519_from_seed(bytes(range(32)), label="device 1").public_key,
+        blocks=[],
+    )
+    built.blocks.append(built.sealed(0, "binding", _binding_detail(built.root_key), T0))
+    built.blocks.append(
+        built.sealed(
+            1,
+            "device_added",
+            _device_detail(built.root_key, built.device_key, built.dh_key),
+            T1,
+        )
+    )
+    built.blocks.append(
+        built.sealed(
+            2,
+            "login",
+            {"audience": "https://members.example.test", "device_id": built.device_id},
+            T2,
+        )
+    )
+    built.blocks.append(
+        built.sealed(
+            3,
+            "trust_event",
+            {"event": "first_login", "old": 0, "new": 0, "granted_by": "automatic"},
+            T3,
+        )
+    )
+    return built
+
+
+@pytest.fixture
+def keychain() -> tuple[list[dict], SigningKey, SigningKey]:
+    """A three-block key history: genesis, a rollover, and the retirement."""
+    old = SigningKey.generate()
+    new = SigningKey.generate()
+
+    def block(index, issuer_key_id, event, detail, ts, prev, signer):
+        body = make_keychain_block(
+            index=index,
+            subject=ISSUER,
+            issuer_key_id=issuer_key_id,
+            event=event,
+            detail=detail,
+            ts=ts,
+            prev_hash=prev,
+        )
+        return seal_block(body, signer, KEYCHAIN)
+
+    genesis = block(
+        0,
+        old.fingerprint,
+        "issuer_key_added",
+        {
+            "key_id": old.fingerprint,
+            "public_key": old.public_key,
+            "alg": "ed25519",
+            "not_before": "2025-01-01T00:00:00Z",
+            "self_signed": True,
+        },
+        "2025-01-01T00:00:00Z",
+        ZERO_HASH,
+        old,
+    )
+    rollover = block(
+        1,
+        old.fingerprint,
+        "issuer_key_added",
+        {
+            "key_id": new.fingerprint,
+            "public_key": new.public_key,
+            "alg": "ed25519",
+            "not_before": KEY_START,
+        },
+        KEY_START,
+        genesis["hash"],
+        old,
+    )
+    retirement = block(
+        2,
+        new.fingerprint,
+        "issuer_key_retired",
+        {"key_id": old.fingerprint, "not_after": KEY_START},
+        KEY_START,
+        rollover["hash"],
+        new,
+    )
+    return [genesis, rollover, retirement], old, new
+
+
+# --------------------------------------------------------------------------
+# the block, the hash and the signature
+# --------------------------------------------------------------------------
+
+
+def test_a_block_has_exactly_nine_members(chain: Chain):
+    assert set(chain.blocks[0]) == set(LEDGER_CHAIN.members)
+    assert len(LEDGER_CHAIN.members) == 9
+
+
+def test_hash_and_signature_cover_the_same_bytes(chain: Chain):
+    block = chain.blocks[1]
+    preimage = block_preimage(block)
+    assert preimage.startswith(TAG_LEDGER.encode() + b"\x00")
+    assert block["hash"] == hashlib.sha256(preimage).hexdigest()
+    assert block["hash"] == block_hash(block)
+
+
+def test_the_hash_does_not_cover_the_signature(chain: Chain):
+    block = dict(chain.blocks[1])
+    block["sig"] = chain.blocks[0]["sig"]
+    assert block_hash(block) == chain.blocks[1]["hash"]
+
+
+def test_an_unsigned_block_cannot_be_produced_without_a_signing_key(chain: Chain):
+    body = block_body(chain.blocks[0])
+    with pytest.raises(ChainError):
+        seal_block(body, "not-a-key")  # type: ignore[arg-type]
+
+
+def test_blocks_are_signed_so_a_rewrite_needs_the_issuer_key(chain: Chain):
+    """The v0 defect: anyone with write access could rewrite and re-hash."""
+    attacker = SigningKey.generate()
+    forged = list(chain.blocks)
+    tampered = dict(forged[3])
+    tampered["detail"] = dict(tampered["detail"], new=9)
+    forged[3] = seal_block(block_body(tampered), attacker)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(forged, key_set=chain.key_set)
+    assert excinfo.value.index == 3
+
+
+# --------------------------------------------------------------------------
+# the closed event vocabulary
+# --------------------------------------------------------------------------
+
+
+def test_the_vocabulary_is_closed_at_eleven_events():
+    assert len(EVENTS) == 11
+    assert "logout" not in EVENTS
+    assert "rebind_matured" not in EVENTS
+    assert "enrolled" not in EVENTS
+
+
+def test_the_keychain_vocabulary_is_closed_at_three_events():
+    assert set(KEYCHAIN_EVENTS) == {
+        "issuer_key_added",
+        "issuer_key_retired",
+        "issuer_key_revoked",
+    }
+    assert not set(KEYCHAIN_EVENTS) & set(EVENTS)
+
+
+@pytest.mark.parametrize("event", ["logout", "rebind_matured", "enrolled", "lookup", ""])
+def test_an_event_outside_the_vocabulary_is_refused_at_construction(
+    chain: Chain, event: str
+):
+    with pytest.raises(ChainError) as excinfo:
+        make_block(
+            index=4,
+            subject=AIN,
+            issuer_key_id=chain.issuer_key.fingerprint,
+            event=event,
+            detail={"audience": "https://x.example.test", "device_id": chain.device_id},
+            ts=T3,
+            prev_hash=chain.blocks[3]["hash"],
+        )
+    assert "closed" in excinfo.value.rule
+
+
+def test_an_event_outside_the_vocabulary_is_refused_by_the_verifier(chain: Chain):
+    rogue = dict(chain.blocks[3])
+    rogue["event"] = "logout"
+    forged = chain.blocks[:3] + [chain.reseal(rogue)]
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(forged, key_set=chain.key_set)
+    assert "logout" in excinfo.value.message
+
+
+def test_a_keychain_event_is_not_a_ledger_event(chain: Chain):
+    rogue = dict(chain.blocks[3])
+    rogue["event"] = "issuer_key_added"
+    with pytest.raises(ChainError):
+        verify_chain(chain.blocks[:3] + [chain.reseal(rogue)], key_set=chain.key_set)
+
+
+# --------------------------------------------------------------------------
+# detail: the closed whitelist
+# --------------------------------------------------------------------------
+
+
+def test_an_unregistered_detail_member_is_invalid(chain: Chain):
+    leaky = dict(chain.blocks[2])
+    leaky["detail"] = dict(leaky["detail"], uid="discord:pirateben")
+    with pytest.raises(ChainError) as excinfo:
+        check_detail_members(leaky)
+    assert "uid" in excinfo.value.message
+
+
+def test_a_missing_detail_member_is_invalid(chain: Chain):
+    thin = dict(chain.blocks[2])
+    thin["detail"] = {"audience": "https://members.example.test"}
+    with pytest.raises(ChainError) as excinfo:
+        check_detail_members(thin)
+    assert "device_id" in excinfo.value.message
+
+
+def test_a_non_canonical_timestamp_inside_a_block_is_not_normalized(chain: Chain):
+    block = dict(chain.blocks[0])
+    block["detail"] = dict(block["detail"], bound_at="2026-03-01T10:00:00.000Z")
+    with pytest.raises(ChainError) as excinfo:
+        check_detail_members(block)
+    assert "canonical-in" in excinfo.value.rule
+
+
+def test_device_id_is_recomputed_from_sign_key(chain: Chain):
+    block = dict(chain.blocks[1])
+    block["detail"] = dict(block["detail"], device_id=chain.root_key.fingerprint)
+    with pytest.raises(ChainError) as excinfo:
+        check_detail_members(block)
+    assert "fingerprint of sign_key" in excinfo.value.message
+
+
+def test_a_float_never_reaches_a_signed_block(chain: Chain):
+    block = dict(chain.blocks[3])
+    block["detail"] = dict(block["detail"], new=1.0)
+    with pytest.raises(ChainError):
+        check_detail_members(block)
+
+
+# --------------------------------------------------------------------------
+# detail_conforms: the preimage rebuilt from the block alone
+# --------------------------------------------------------------------------
+
+
+def test_genesis_preimage_is_rebuilt_from_the_block_with_nothing_else(chain: Chain):
+    named = reconstruct_preimages(chain.blocks[0])
+    assert [item.member for item in named] == ["binding_sig"]
+    statement = named[0]
+    assert set(statement.obj) == {"ain", "issuer", "root_key", "generation", "bound_at"}
+    assert statement.tag == TAG_BINDING
+    assert statement.public_key == chain.root_key.public_key
+    assert statement.preimage.startswith(TAG_BINDING.encode() + b"\x00")
+    assert detail_conforms(chain.blocks[0]) == ()
+
+
+def test_device_attestation_preimage_is_six_members_with_id_renamed(chain: Chain):
+    named = reconstruct_preimages(chain.blocks[1])[0]
+    assert set(named.obj) == {"ain", "issuer", "id", "sign_key", "dh_key", "added_at"}
+    assert named.obj["id"] == chain.blocks[1]["detail"]["device_id"]
+    assert named.tag == TAG_DEVICE
+
+
+def test_a_detail_missing_a_preimage_member_fails_detail_conforms(chain: Chain):
+    """`issuer` is in the signed bytes and is not a block member; without it the
+    six-member attestation is unreconstructible and the block is invalid."""
+    stripped = dict(chain.blocks[1])
+    stripped["detail"] = {
+        name: value
+        for name, value in stripped["detail"].items()
+        if name != "issuer"
+    }
+    resealed = chain.reseal(stripped)
+    with pytest.raises(ChainError) as excinfo:
+        detail_conforms(resealed, keys=_holder(chain))
+    assert "issuer" in excinfo.value.message
+    with pytest.raises(ChainError):
+        verify_chain(chain.blocks[:1] + [resealed], key_set=chain.key_set)
+
+
+def test_a_detail_whose_preimage_no_longer_matches_fails_detail_conforms(chain: Chain):
+    """The member set is intact; only a covered value moved. The rebuild catches it."""
+    moved = dict(chain.blocks[1])
+    moved["detail"] = dict(moved["detail"], added_at=T2)
+    resealed = chain.reseal(moved)
+    check_detail_members(resealed)
+    with pytest.raises(ChainError) as excinfo:
+        detail_conforms(resealed, keys=_holder(chain))
+    assert "does not verify" in excinfo.value.message
+
+
+def test_a_fabricated_holder_signature_is_detected(chain: Chain):
+    forged = dict(chain.blocks[1])
+    forged["detail"] = dict(forged["detail"], root_sig="A" * 85 + "A")
+    with pytest.raises(ChainError):
+        detail_conforms(chain.reseal(forged), keys=_holder(chain))
+
+
+def test_a_holder_signature_by_the_wrong_key_is_detected(chain: Chain):
+    impostor = SigningKey.generate()
+    attestation = {
+        "ain": AIN,
+        "issuer": ISSUER,
+        "id": chain.device_id,
+        "sign_key": chain.device_key.public_key,
+        "dh_key": chain.dh_key,
+        "added_at": T1,
+    }
+    forged = dict(chain.blocks[1])
+    forged["detail"] = dict(
+        forged["detail"], root_sig=impostor.sign(TAG_DEVICE, attestation, signer=Signer.ROOT_KEY)
+    )
+    with pytest.raises(ChainError):
+        verify_chain(chain.blocks[:1] + [chain.reseal(forged)], key_set=chain.key_set)
+
+
+def test_there_is_no_declared_preimage_exception():
+    """Charter v1.5 REVERSES v1.2: `guardian_policy` was the one exception and
+    there is now none.
+
+    The withheld preimage was the load-bearing member of a forgery -- the
+    signature it withheld is the one that fixes `threshold`, so an issuer could
+    publish `policy_seq: 1, threshold: 1, n: 1` under a signature no reader can
+    check and then exercise the authority that policy grants. That is the exact
+    residual FIX-ORDERS-2's Ruling 3 named and said it could not close in code;
+    the charter closed it by splitting the signed object instead.
+    """
+    row = EVENTS["guardian_policy"]
+    assert row.exempt == ()
+    assert row.signs == ("root_sig",)
+    assert "issuer" in row.required
+    exempt = [name for name, item in EVENTS.items() if item.exempt]
+    assert exempt == [], f"{exempt} still withhold a preimage"
+
+
+def _holder(chain: Chain) -> ledger_mod.HolderKeys:
+    keys = ledger_mod.HolderKeys(root_key=chain.root_key.public_key)
+    keys.learn(chain.root_key.public_key)
+    keys.learn(chain.device_key.public_key)
+    return keys
+
+
+# --------------------------------------------------------------------------
+# chain verification
+# --------------------------------------------------------------------------
+
+
+def test_a_well_formed_chain_verifies(chain: Chain):
+    verdict = verify_chain(chain.blocks, key_set=chain.key_set, subject=AIN)
+    assert verdict.tip_index == 3
+    assert verdict.tip_hash == chain.blocks[3]["hash"]
+    assert verdict.generation == 1
+    assert verdict.root_key == chain.root_key.public_key
+    assert verdict.active_devices == (chain.device_id,)
+    assert verdict.unverified == ()
+
+
+def test_an_empty_chain_is_invalid():
+    with pytest.raises(ChainError):
+        verify_chain([], key_set=KeySet())
+
+
+def test_a_chain_whose_genesis_is_not_a_binding_is_invalid(chain: Chain):
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(chain.blocks[1:], key_set=chain.key_set)
+    assert excinfo.value.index == 0
+
+
+def test_tampering_at_genesis_is_detected(chain: Chain):
+    """A substituted root key breaks the binding preimage before it breaks a hash."""
+    attacker = SigningKey.generate()
+    tampered = dict(chain.blocks[0])
+    tampered["detail"] = dict(tampered["detail"], root_key=attacker.public_key)
+    forged = [chain.reseal(tampered)] + chain.blocks[1:]
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(forged, key_set=chain.key_set)
+    assert excinfo.value.index == 0
+
+
+def test_tampering_at_genesis_breaks_the_hash_when_left_unsealed(chain: Chain):
+    tampered = dict(chain.blocks[0])
+    tampered["ts"] = T1
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain([tampered] + chain.blocks[1:], key_set=chain.key_set)
+    assert "hash" in excinfo.value.message
+
+
+def test_tampering_in_the_middle_breaks_the_link(chain: Chain):
+    tampered = dict(chain.blocks[2])
+    tampered["detail"] = dict(tampered["detail"], audience="https://evil.example.test")
+    forged = chain.blocks[:2] + [chain.reseal(tampered)] + chain.blocks[3:]
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(forged, key_set=chain.key_set)
+    assert excinfo.value.index == 3
+    assert "prev_hash" in excinfo.value.message
+
+
+def test_tampering_in_the_middle_without_resealing_breaks_the_hash(chain: Chain):
+    tampered = dict(chain.blocks[2])
+    tampered["detail"] = dict(tampered["detail"], audience="https://evil.example.test")
+    forged = chain.blocks[:2] + [tampered] + chain.blocks[3:]
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(forged, key_set=chain.key_set)
+    assert excinfo.value.index == 2
+
+
+def test_an_index_that_disagrees_with_its_position_is_invalid(chain: Chain):
+    lying = dict(chain.blocks[2])
+    lying["index"] = 7
+    forged = chain.blocks[:2] + [chain.reseal(lying)] + chain.blocks[3:]
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(forged, key_set=chain.key_set)
+    assert excinfo.value.index == 2
+    assert "position" in excinfo.value.rule
+
+
+def test_a_reordered_chain_is_invalid(chain: Chain):
+    swapped = [chain.blocks[0], chain.blocks[2], chain.blocks[1], chain.blocks[3]]
+    with pytest.raises(ChainError):
+        verify_chain(swapped, key_set=chain.key_set)
+
+
+def test_a_non_monotonic_timestamp_is_invalid(chain: Chain):
+    early = dict(chain.blocks[3])
+    early["ts"] = T0
+    forged = chain.blocks[:3] + [chain.reseal(early)]
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(forged, key_set=chain.key_set)
+    assert "non-decreasing" in excinfo.value.rule
+
+
+def test_a_second_ain_in_one_chain_is_invalid(chain: Chain):
+    other = dict(chain.blocks[3])
+    other["ain"] = OTHER_AIN
+    forged = chain.blocks[:3] + [chain.reseal(other)]
+    with pytest.raises(ChainError):
+        verify_chain(forged, key_set=chain.key_set)
+
+
+def test_a_chain_for_another_ain_is_refused(chain: Chain):
+    with pytest.raises(ChainError):
+        verify_chain(chain.blocks, key_set=chain.key_set, subject=OTHER_AIN)
+
+
+def test_a_device_revoked_without_a_device_added_is_invalid(chain: Chain):
+    revoke_stmt = {
+        "ain": AIN,
+        "issuer": ISSUER,
+        "nonce": "PtIhwqQGjHXNq5cnhMvSTA",
+        "requested_at": T3,
+        "target_device_id": chain.root_key.fingerprint,
+    }
+    detail = {
+        "authority": "root",
+        "device_id": chain.root_key.fingerprint,
+        "revoked_at": T3,
+        "revoke_stmt": revoke_stmt,
+        "revoke_sig": chain.root_key.sign(
+            "aida-id.v1.device_revoke", revoke_stmt, signer=Signer.ROOT_KEY
+        ),
+        "revoked_by": chain.device_id,
+    }
+    forged = chain.blocks + [chain.sealed(4, "device_revoked", detail, T3)]
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(forged, key_set=chain.key_set)
+    assert excinfo.value.index == 4
+
+
+# --------------------------------------------------------------------------
+# key selection, status and validity window
+# --------------------------------------------------------------------------
+
+
+def test_key_selection_is_by_identifier_never_by_trial(chain: Chain):
+    other = SigningKey.generate()
+    key_set = KeySet(
+        [
+            IssuerKey(
+                key_id=other.fingerprint,
+                public_key=other.public_key,
+                not_before=KEY_START,
+            )
+        ]
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(chain.blocks, key_set=key_set)
+    assert "not in the resolved key set" in excinfo.value.message
+
+
+def test_a_block_signed_by_a_key_outside_its_validity_window_is_invalid(chain: Chain):
+    late = KeySet(
+        [
+            IssuerKey(
+                key_id=chain.issuer_key.fingerprint,
+                public_key=chain.issuer_key.public_key,
+                not_before="2026-06-01T00:00:00Z",
+            )
+        ]
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(chain.blocks, key_set=late)
+    assert "window" in excinfo.value.rule
+    assert excinfo.value.index == 0
+
+
+def test_a_block_after_a_keys_not_after_is_invalid(chain: Chain):
+    """Block 1 is five seconds past `not_after` and survives on the skew
+    tolerance; block 2 is a day past it and does not."""
+    retired = KeySet(
+        [
+            IssuerKey(
+                key_id=chain.issuer_key.fingerprint,
+                public_key=chain.issuer_key.public_key,
+                not_before=KEY_START,
+                not_after=T0,
+                status="retired",
+            )
+        ]
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(chain.blocks, key_set=retired)
+    assert excinfo.value.index == 2
+    assert "window" in excinfo.value.rule
+    assert verify_chain(chain.blocks[:2], key_set=retired).tip_index == 1
+
+
+def test_a_retired_key_still_verifies_inside_its_window(chain: Chain):
+    retired = KeySet(
+        [
+            IssuerKey(
+                key_id=chain.issuer_key.fingerprint,
+                public_key=chain.issuer_key.public_key,
+                not_before=KEY_START,
+                not_after="2026-06-01T00:00:00Z",
+                status="retired",
+            )
+        ]
+    )
+    assert verify_chain(chain.blocks, key_set=retired).tip_index == 3
+
+
+def test_a_revoked_key_verifies_nothing_ever(chain: Chain):
+    revoked = KeySet(
+        [
+            IssuerKey(
+                key_id=chain.issuer_key.fingerprint,
+                public_key=chain.issuer_key.public_key,
+                not_before=KEY_START,
+                status="revoked",
+                revoked_at=T2,
+            )
+        ]
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(chain.blocks, key_set=revoked)
+    assert "revoked" in excinfo.value.rule
+
+
+def test_a_key_id_that_is_not_its_public_keys_fingerprint_is_refused(chain: Chain):
+    with pytest.raises(ChainError):
+        IssuerKey(
+            key_id=chain.root_key.fingerprint, public_key=chain.issuer_key.public_key
+        )
+
+
+def test_a_key_set_refuses_a_duplicate_key_id(chain: Chain):
+    key = IssuerKey(
+        key_id=chain.issuer_key.fingerprint, public_key=chain.issuer_key.public_key
+    )
+    key_set = KeySet([key])
+    with pytest.raises(ChainError):
+        key_set.add(key)
+
+
+def test_a_non_ed25519_alg_is_refused(chain: Chain):
+    with pytest.raises(ChainError):
+        IssuerKey(
+            key_id=chain.issuer_key.fingerprint,
+            public_key=chain.issuer_key.public_key,
+            alg="hmac-sha256",
+        )
+
+
+# --------------------------------------------------------------------------
+# the issuer key-history chain
+# --------------------------------------------------------------------------
+
+
+def test_a_key_history_chain_verifies_and_yields_its_key_set(keychain):
+    blocks, old, new = keychain
+    verdict = verify_keychain(blocks, subject=ISSUER)
+    assert verdict.subject == ISSUER
+    assert verdict.tip_index == 2
+    assert verdict.key_chain_tip == blocks[2]["hash"]
+    assert verdict.key_set.select(old.fingerprint).status == "retired"
+    assert verdict.key_set.select(new.fingerprint).status == "active"
+
+
+def test_the_keychain_carries_subject_not_ain(keychain):
+    blocks, _, _ = keychain
+    assert KEYCHAIN.subject_member == "subject"
+    assert blocks[0]["subject"] == ISSUER
+    assert "ain" not in blocks[0]
+    with pytest.raises(ChainError):
+        verify_chain(blocks, key_set=KeySet(), spec=LEDGER_CHAIN)
+
+
+def test_genesis_is_identified_structurally_not_by_its_flag(keychain):
+    """A block at position 0 that does not carry the zero `prev_hash` is not
+    genesis, whatever its `detail` declares -- the structure decides."""
+    blocks, old, _ = keychain
+    detached = dict(blocks[0])
+    detached["prev_hash"] = "a" * 64
+    detached["detail"] = {
+        name: value
+        for name, value in detached["detail"].items()
+        if name != "self_signed"
+    }
+    forged = [seal_block(block_body(detached, KEYCHAIN), old, KEYCHAIN)] + blocks[1:]
+    with pytest.raises(ChainError) as excinfo:
+        verify_keychain(forged)
+    assert "genesis" in excinfo.value.rule
+
+
+def test_a_declared_genesis_at_a_non_genesis_position_is_refused(keychain):
+    """The declaration alone buys nothing: keeping `self_signed` while moving
+    off the zero `prev_hash` fails the whitelist instead."""
+    blocks, old, _ = keychain
+    detached = dict(blocks[0])
+    detached["prev_hash"] = "a" * 64
+    forged = [seal_block(block_body(detached, KEYCHAIN), old, KEYCHAIN)] + blocks[1:]
+    with pytest.raises(ChainError) as excinfo:
+        verify_keychain(forged)
+    assert "self_signed" in excinfo.value.message
+
+
+def test_a_later_block_claiming_the_genesis_mark_is_invalid(keychain):
+    blocks, old, new = keychain
+    marked = dict(blocks[2])
+    marked["prev_hash"] = ZERO_HASH
+    forged = blocks[:2] + [seal_block(block_body(marked, KEYCHAIN), new, KEYCHAIN)]
+    with pytest.raises(ChainError):
+        verify_keychain(forged)
+
+
+def test_genesis_must_declare_self_signed(keychain):
+    blocks, old, _ = keychain
+    quiet = dict(blocks[0])
+    quiet["detail"] = {
+        name: value for name, value in quiet["detail"].items() if name != "self_signed"
+    }
+    forged = [seal_block(block_body(quiet, KEYCHAIN), old, KEYCHAIN)] + blocks[1:]
+    with pytest.raises(ChainError) as excinfo:
+        verify_keychain(forged)
+    assert "self_signed" in excinfo.value.message
+
+
+def test_a_false_self_signed_declaration_is_refused(keychain):
+    blocks, old, _ = keychain
+    lying = dict(blocks[0])
+    lying["detail"] = dict(lying["detail"], self_signed=False)
+    forged = [seal_block(block_body(lying, KEYCHAIN), old, KEYCHAIN)] + blocks[1:]
+    with pytest.raises(ChainError):
+        verify_keychain(forged)
+
+
+def test_self_signed_must_not_appear_after_genesis(keychain):
+    blocks, old, _ = keychain
+    noisy = dict(blocks[1])
+    noisy["detail"] = dict(noisy["detail"], self_signed=True)
+    forged = [blocks[0], seal_block(block_body(noisy, KEYCHAIN), old, KEYCHAIN)]
+    with pytest.raises(ChainError) as excinfo:
+        verify_keychain(forged)
+    assert "self_signed" in excinfo.value.message
+
+
+def test_genesis_issuer_key_id_must_be_the_fingerprint_of_its_public_key(keychain):
+    blocks, old, new = keychain
+    mislabelled = dict(blocks[0])
+    mislabelled["issuer_key_id"] = new.fingerprint
+    forged = [seal_block(block_body(mislabelled, KEYCHAIN), old, KEYCHAIN)] + blocks[1:]
+    with pytest.raises(ChainError) as excinfo:
+        verify_keychain(forged)
+    assert "FPR(detail.public_key)" in excinfo.value.message
+
+
+def test_a_genesis_signed_by_another_key_is_refused(keychain):
+    blocks, _, new = keychain
+    forged = [seal_block(block_body(blocks[0], KEYCHAIN), new, KEYCHAIN)] + blocks[1:]
+    with pytest.raises(ChainError) as excinfo:
+        verify_keychain(forged)
+    assert "genesis" in excinfo.value.rule
+
+
+def test_a_key_signed_in_by_a_key_nobody_attested_is_refused(keychain):
+    blocks, _, new = keychain
+    self_added = dict(blocks[1])
+    self_added["issuer_key_id"] = new.fingerprint
+    forged = [blocks[0], seal_block(block_body(self_added, KEYCHAIN), new, KEYCHAIN)]
+    with pytest.raises(ChainError) as excinfo:
+        verify_keychain(forged)
+    assert "not in the resolved key set" in excinfo.value.message
+
+
+def test_only_genesis_is_self_signed(keychain):
+    blocks, old, _ = keychain
+    self_added = dict(blocks[1])
+    self_added["detail"] = {
+        "key_id": old.fingerprint,
+        "public_key": old.public_key,
+        "alg": "ed25519",
+        "not_before": KEY_START,
+    }
+    forged = [blocks[0], seal_block(block_body(self_added, KEYCHAIN), old, KEYCHAIN)]
+    with pytest.raises(ChainError) as excinfo:
+        verify_keychain(forged)
+    assert "old key signs new" in excinfo.value.rule
+
+
+def test_a_revoked_issuer_key_stops_verifying_its_own_history(keychain):
+    blocks, old, new = keychain
+    revocation = make_block(
+        index=3,
+        subject=ISSUER,
+        issuer_key_id=new.fingerprint,
+        event="issuer_key_revoked",
+        detail={
+            "key_id": old.fingerprint,
+            "revoked_at": T0,
+            "reason": "key material disclosed in a backup",
+        },
+        ts=T0,
+        prev_hash=blocks[2]["hash"],
+        spec=KEYCHAIN,
+    )
+    extended = blocks + [seal_block(revocation, new, KEYCHAIN)]
+    verdict = verify_keychain(extended)
+    assert verdict.key_set.select(old.fingerprint).status == "revoked"
+    with pytest.raises(ChainError):
+        verdict.key_set.check(old.fingerprint, T0)
+
+
+# --------------------------------------------------------------------------
+# checkpoints
+# --------------------------------------------------------------------------
+
+
+def test_a_checkpoint_commits_to_a_prefix_and_verifies(chain: Chain):
+    checkpoint = checkpoint_for(
+        chain.blocks,
+        key=chain.issuer_key,
+        issuer_key_id=chain.issuer_key.fingerprint,
+        issuer=ISSUER,
+        ts=T3,
+        index=1,
+    )
+    assert checkpoint["index"] == 1
+    assert checkpoint["tip_hash"] == chain.blocks[1]["hash"]
+    key = verify_checkpoint(checkpoint, key_set=chain.key_set, subject=AIN)
+    assert key.key_id == chain.issuer_key.fingerprint
+
+
+def test_a_checkpoint_carries_issuer_and_issuer_key_id_inside_its_signed_bytes(
+    chain: Chain,
+):
+    checkpoint = checkpoint_for(
+        chain.blocks,
+        key=chain.issuer_key,
+        issuer_key_id=chain.issuer_key.fingerprint,
+        issuer=ISSUER,
+        ts=T3,
+    )
+    assert set(checkpoint) == {
+        "ain",
+        "index",
+        "issuer",
+        "issuer_key_id",
+        "tip_hash",
+        "ts",
+        "sig",
+    }
+
+
+def test_a_per_ain_checkpoint_without_an_issuer_cannot_be_built(chain: Chain):
+    with pytest.raises(ChainError) as excinfo:
+        make_checkpoint(
+            subject=AIN,
+            index=0,
+            tip_hash=chain.blocks[0]["hash"],
+            ts=T0,
+            issuer_key_id=chain.issuer_key.fingerprint,
+        )
+    assert "issuer" in excinfo.value.message
+    keychain_checkpoint = make_checkpoint(
+        subject=ISSUER,
+        index=0,
+        tip_hash=chain.blocks[0]["hash"],
+        ts=T0,
+        issuer_key_id=chain.issuer_key.fingerprint,
+        spec=KEYCHAIN,
+    )
+    assert set(keychain_checkpoint) == {
+        "subject",
+        "index",
+        "issuer_key_id",
+        "tip_hash",
+        "ts",
+    }
+
+
+def test_a_checkpoint_with_an_extra_member_is_refused(chain: Chain):
+    checkpoint = checkpoint_for(
+        chain.blocks,
+        key=chain.issuer_key,
+        issuer_key_id=chain.issuer_key.fingerprint,
+        issuer=ISSUER,
+        ts=T3,
+    )
+    with pytest.raises(ChainError):
+        verify_checkpoint({**checkpoint, "note": "hello"}, key_set=chain.key_set)
+
+
+def test_a_checkpoint_without_an_ain_is_refused(chain: Chain):
+    checkpoint = checkpoint_for(
+        chain.blocks,
+        key=chain.issuer_key,
+        issuer_key_id=chain.issuer_key.fingerprint,
+        issuer=ISSUER,
+        ts=T3,
+    )
+    del checkpoint["ain"]
+    with pytest.raises(ChainError):
+        verify_checkpoint(checkpoint, key_set=chain.key_set)
+
+
+def test_a_tampered_checkpoint_does_not_verify(chain: Chain):
+    checkpoint = checkpoint_for(
+        chain.blocks,
+        key=chain.issuer_key,
+        issuer_key_id=chain.issuer_key.fingerprint,
+        issuer=ISSUER,
+        ts=T3,
+    )
+    checkpoint["tip_hash"] = chain.blocks[0]["hash"]
+    with pytest.raises(ChainError) as excinfo:
+        verify_checkpoint(checkpoint, key_set=chain.key_set)
+    assert "does not verify" in excinfo.value.message
+
+
+# --------------------------------------------------------------------------
+# the consistency rule -- and truncation
+# --------------------------------------------------------------------------
+
+
+def _pin(chain: Chain, index: int, ts: str = T3) -> Pin:
+    return Pin.from_checkpoint(
+        checkpoint_for(
+            chain.blocks,
+            key=chain.issuer_key,
+            issuer_key_id=chain.issuer_key.fingerprint,
+            issuer=ISSUER,
+            ts=ts,
+            index=index,
+        )
+    )
+
+
+def test_a_truncated_chain_still_verifies_which_is_why_pins_exist(chain: Chain):
+    """Stated rather than glossed: the hash chain alone cannot see its own tail go."""
+    verdict = verify_chain(chain.blocks[:2], key_set=chain.key_set)
+    assert verdict.tip_index == 1
+
+
+def test_tail_truncation_is_an_alarm_against_a_remembered_checkpoint(chain: Chain):
+    pin = _pin(chain, 3)
+    result = check_consistency(pin, blocks=chain.blocks[:2])
+    assert result.verdict is Consistency.ALARM_ROLLBACK
+    assert result.is_alarm
+    with pytest.raises(ChainError):
+        result.require_consistent()
+
+
+def test_tail_truncation_is_an_alarm_against_a_shorter_checkpoint(chain: Chain):
+    pin = _pin(chain, 3)
+    shorter = checkpoint_for(
+        chain.blocks,
+        key=chain.issuer_key,
+        issuer_key_id=chain.issuer_key.fingerprint,
+        issuer=ISSUER,
+        ts=T3,
+        index=1,
+    )
+    assert check_consistency(pin, checkpoint=shorter).verdict is Consistency.ALARM_ROLLBACK
+
+
+def test_a_fork_at_the_pinned_index_is_an_alarm(chain: Chain):
+    pin = _pin(chain, 3)
+    forked = dict(
+        checkpoint_for(
+            chain.blocks,
+            key=chain.issuer_key,
+            issuer_key_id=chain.issuer_key.fingerprint,
+            issuer=ISSUER,
+            ts=T3,
+        )
+    )
+    forked["tip_hash"] = "b" * 64
+    assert check_consistency(pin, checkpoint=forked).verdict is Consistency.ALARM_FORK
+
+
+def test_a_rewritten_history_beneath_a_longer_chain_is_an_alarm(chain: Chain):
+    pin = _pin(chain, 2)
+    rewritten = list(chain.blocks)
+    swapped = dict(rewritten[2])
+    swapped["detail"] = dict(swapped["detail"], audience="https://evil.example.test")
+    rewritten[2] = chain.reseal(swapped)
+    result = check_consistency(pin, blocks=rewritten)
+    assert result.verdict is Consistency.ALARM_REWRITE
+    assert result.pin == pin
+
+
+def test_a_confirmed_extension_advances_the_pin(chain: Chain):
+    pin = _pin(chain, 1)
+    tip = checkpoint_for(
+        chain.blocks,
+        key=chain.issuer_key,
+        issuer_key_id=chain.issuer_key.fingerprint,
+        issuer=ISSUER,
+        ts=T3,
+    )
+    result = check_consistency(pin, checkpoint=tip, blocks=chain.blocks)
+    assert result.verdict is Consistency.EXTENDED
+    assert result.verdict.advances_pin
+    assert result.pin.index == 3
+    assert result.pin.tip_hash == chain.blocks[3]["hash"]
+
+
+def test_a_longer_checkpoint_with_no_chain_does_not_advance_the_pin(chain: Chain):
+    pin = _pin(chain, 1)
+    tip = checkpoint_for(
+        chain.blocks,
+        key=chain.issuer_key,
+        issuer_key_id=chain.issuer_key.fingerprint,
+        issuer=ISSUER,
+        ts=T3,
+    )
+    result = check_consistency(pin, checkpoint=tip)
+    assert result.verdict is Consistency.UNCONFIRMED
+    assert not result.verdict.advances_pin
+    assert result.pin == pin
+
+
+def test_a_heartbeat_at_the_same_tip_is_not_an_alarm(chain: Chain):
+    pin = _pin(chain, 3, ts=T3)
+    heartbeat = checkpoint_for(
+        chain.blocks,
+        key=chain.issuer_key,
+        issuer_key_id=chain.issuer_key.fingerprint,
+        issuer=ISSUER,
+        ts="2026-03-04T09:00:00Z",
+    )
+    assert check_consistency(pin, checkpoint=heartbeat).verdict is Consistency.UNCHANGED
+
+
+def test_nothing_retrievable_retains_the_pin(chain: Chain):
+    pin = _pin(chain, 3)
+    result = check_consistency(pin)
+    assert result.verdict is Consistency.UNAVAILABLE
+    assert not result.is_alarm
+    assert result.pin == pin
+
+
+def test_a_pin_yields_to_a_revocation_of_the_key_that_signed_it(chain: Chain):
+    pin = _pin(chain, 3, ts=T3)
+    assert not pin_survives_revocation(
+        pin, revoked_key_id=pin.issuer_key_id, compromised_at=T0
+    )
+    assert pin_survives_revocation(
+        pin, revoked_key_id=pin.issuer_key_id, compromised_at="2026-04-01T00:00:00Z"
+    )
+    assert pin_survives_revocation(
+        pin, revoked_key_id=chain.root_key.fingerprint, compromised_at=T0
+    )
+
+
+# --------------------------------------------------------------------------
+# storage: configurable root, fail-closed writes
+# --------------------------------------------------------------------------
+
+
+def test_the_store_root_is_configurable_and_has_no_compiled_in_path(tmp_path: Path):
+    explicit = tmp_path / "elsewhere"
+    store = LedgerStore(explicit)
+    assert store.root == explicit
+    assert store.chain_path(AIN).is_relative_to(explicit)
+
+
+def test_the_default_root_comes_from_the_environment(store_root: Path):
+    assert default_store_root() == store_root
+    assert LedgerStore().root == store_root
+
+
+def test_the_default_root_never_falls_back_to_a_posix_literal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    for name in ledger_mod.STORE_ROOT_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    assert default_store_root() == tmp_path / "xdg" / "aida-id"
+    monkeypatch.delenv("XDG_DATA_HOME")
+    assert default_store_root().is_absolute()
+    assert not str(default_store_root()).lower().startswith("c:\\var")
+
+
+def test_a_chain_file_is_named_by_its_canonical_ain(store_root: Path):
+    """A path is a lookup key, not a signed value, so input is normalized once
+    at the boundary and the canonical form is what everything downstream sees."""
+    store = LedgerStore()
+    assert store.chain_path(AIN).name == f"{AIN}.chain"
+    assert store.chain_path(AIN.replace("-", "").lower()).name == f"{AIN}.chain"
+    assert store.chain_path(AIN.lower()).name == f"{AIN}.chain"
+    with pytest.raises(ChainError):
+        store.chain_path("not-an-ain")
+
+
+def test_a_keychain_file_name_carries_no_reserved_characters(store_root: Path):
+    name = LedgerStore().keychain_path("https://id.example.org:8443").name
+    assert ":" not in name and "/" not in name
+
+
+def test_append_and_verify_round_trip(chain: Chain, store_root: Path):
+    store = LedgerStore()
+    store.append(AIN, "binding", _binding_detail(chain.root_key), key=chain.issuer_key, ts=T0)
+    store.append(
+        AIN,
+        "device_added",
+        _device_detail(chain.root_key, chain.device_key, chain.dh_key),
+        key=chain.issuer_key,
+        ts=T1,
+    )
+    blocks = store.read(AIN)
+    assert [block["index"] for block in blocks] == [0, 1]
+    assert blocks[0]["prev_hash"] == ZERO_HASH
+    assert blocks[1]["prev_hash"] == blocks[0]["hash"]
+    verdict = store.verify(AIN, key_set=chain.key_set)
+    assert verdict.tip_index == 1
+    assert store.tip(AIN) == (1, blocks[1]["hash"])
+
+
+def test_an_empty_store_reports_an_empty_tip(store_root: Path):
+    store = LedgerStore()
+    assert store.read(AIN) == []
+    assert store.tip(AIN) == (-1, ZERO_HASH)
+
+
+def test_a_stored_block_is_written_canonically(chain: Chain, store_root: Path):
+    store = LedgerStore()
+    block = store.append(
+        AIN, "binding", _binding_detail(chain.root_key), key=chain.issuer_key, ts=T0
+    )
+    raw = store.chain_path(AIN).read_text(encoding="utf-8").strip()
+    assert json.loads(raw) == block
+    assert raw == json.dumps(block, sort_keys=True, separators=(",", ":"))
+
+
+def test_an_append_that_cannot_be_flushed_fails_the_operation(
+    chain: Chain, store_root: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """v0 logged and continued; the observable result was a chain with no genesis."""
+    store = LedgerStore()
+    store.append(AIN, "binding", _binding_detail(chain.root_key), key=chain.issuer_key, ts=T0)
+    before = store.chain_path(AIN).read_bytes()
+
+    def refuse(_fd):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(os, "fsync", refuse)
+    with pytest.raises(LedgerWriteError):
+        store.append(
+            AIN,
+            "device_added",
+            _device_detail(chain.root_key, chain.device_key, chain.dh_key),
+            key=chain.issuer_key,
+            ts=T1,
+        )
+    monkeypatch.undo()
+    assert store.chain_path(AIN).read_bytes() == before
+    assert store.verify(AIN, key_set=chain.key_set).tip_index == 0
+
+
+def test_an_append_into_an_unusable_location_raises_rather_than_logging(
+    chain: Chain, store_root: Path
+):
+    store = LedgerStore()
+    blocked = store.root / "ledger"
+    blocked.parent.mkdir(parents=True, exist_ok=True)
+    blocked.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(LedgerWriteError):
+        store.append(
+            AIN, "binding", _binding_detail(chain.root_key), key=chain.issuer_key, ts=T0
+        )
+
+
+def test_an_append_with_an_earlier_timestamp_is_refused(chain: Chain, store_root: Path):
+    store = LedgerStore()
+    store.append(AIN, "binding", _binding_detail(chain.root_key), key=chain.issuer_key, ts=T2)
+    with pytest.raises(ChainError):
+        store.append(
+            AIN,
+            "device_added",
+            _device_detail(chain.root_key, chain.device_key, chain.dh_key),
+            key=chain.issuer_key,
+            ts=T0,
+        )
+
+
+def test_a_prebuilt_block_that_does_not_link_is_refused(chain: Chain, store_root: Path):
+    store = LedgerStore()
+    store.append_block(chain.blocks[0])
+    with pytest.raises(ChainError):
+        store.append_block(chain.blocks[2])
+    assert store.append_block(chain.blocks[1])["index"] == 1
+
+
+def test_a_malformed_chain_file_is_rejected_not_partially_read(
+    chain: Chain, store_root: Path
+):
+    store = LedgerStore()
+    store.append(AIN, "binding", _binding_detail(chain.root_key), key=chain.issuer_key, ts=T0)
+    with store.chain_path(AIN).open("a", encoding="utf-8") as handle:
+        handle.write("{not json\n")
+    with pytest.raises(ChainError):
+        store.read(AIN)
+
+
+def test_a_pin_round_trips_through_the_store(chain: Chain, store_root: Path):
+    store = LedgerStore()
+    pin = _pin(chain, 3)
+    store.write_pin(pin)
+    assert store.read_pin(ISSUER, AIN) == pin
+    assert store.read_pin(ISSUER, OTHER_AIN) is None
+
+
+def test_a_checkpoint_round_trips_through_the_store(chain: Chain, store_root: Path):
+    store = LedgerStore()
+    checkpoint = checkpoint_for(
+        chain.blocks,
+        key=chain.issuer_key,
+        issuer_key_id=chain.issuer_key.fingerprint,
+        issuer=ISSUER,
+        ts=T3,
+    )
+    store.write_checkpoint(checkpoint)
+    assert store.read_checkpoint(AIN) == checkpoint
+    assert verify_checkpoint(
+        store.read_checkpoint(AIN), key_set=chain.key_set, subject=AIN
+    )
+
+
+def test_a_concurrent_append_cannot_produce_two_blocks_at_one_index(
+    chain: Chain, store_root: Path
+):
+    """A lock held by a live writer keeps the second one out.
+
+    The lock record names its holder and the instant it was taken, so this
+    writes one that is live rather than the ownerless marker the first draft
+    used -- an anonymous marker is now correctly treated as broken, which is
+    the whole of B-7.
+    """
+    import os as _os
+    import time as _time
+
+    store = LedgerStore()
+    path = store.chain_path(AIN)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".lock")
+    lock.write_text(
+        json.dumps({"pid": _os.getpid(), "taken_at": int(_time.time())}),
+        encoding="utf-8",
+    )
+    try:
+        with pytest.raises(LedgerWriteError):
+            ledger_mod._exclusive(path, timeout=0.05).__enter__()
+    finally:
+        lock.unlink()
+
+
+# --------------------------------------------------------------------------
+# the published vectors, through the harness
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def published_keychain(vector):
+    blocks = [part.object for part in vector("V17").parts]
+    if not blocks:
+        pytest.skip("V17 publishes no blocks")
+    return blocks
+
+
+@pytest.fixture
+def published_chain(vector):
+    blocks = [part.object for part in vector("V15").parts]
+    if not blocks:
+        pytest.skip("V15 publishes no blocks")
+    return blocks
+
+
+@pytest.fixture
+def published_key_set(published_keychain):
+    return verify_keychain(published_keychain).key_set
+
+
+def test_the_published_key_history_verifies(published_keychain, vector):
+    verdict = verify_keychain(published_keychain)
+    assert verdict.tip_index == len(published_keychain) - 1
+    assert verdict.tip_hash == published_keychain[-1]["hash"]
+    declared = vector("V17").get("tip")
+    if declared:
+        assert verdict.key_chain_tip == declared
+
+
+def test_the_published_chain_verifies_under_the_published_key_history(
+    published_chain, published_key_set, vector_set
+):
+    guardians = {
+        row["fingerprint"]: row["public_key"] for row in vector_set.key_material
+    }
+    verdict = verify_chain(
+        published_chain,
+        key_set=published_key_set,
+        guardian_keys=guardians,
+        require_guardian_keys=True,
+    )
+    assert verdict.tip_index == len(published_chain) - 1
+    assert verdict.tip_hash == published_chain[-1]["hash"]
+    assert verdict.unverified == ()
+
+
+def test_every_published_block_hashes_to_its_published_hash(published_chain):
+    for block in published_chain:
+        assert block_hash(block) == block["hash"]
+
+
+def test_every_published_block_reproduces_its_published_signing_bytes(vector):
+    published = vector("V15")
+    checked = 0
+    for part in published.parts:
+        if part.signing_bytes is None:
+            continue
+        checked += 1
+        assert block_preimage(part.object) == part.signing_bytes
+        declared = part.get("preimage_len")
+        if declared:
+            assert int(declared) == len(part.signing_bytes)
+    if not checked:
+        pytest.skip("V15 publishes no signing bytes")
+
+
+def test_every_published_block_rebuilds_its_holder_preimages(
+    published_chain, vector_set
+):
+    keys = {row["fingerprint"]: row["public_key"] for row in vector_set.key_material}
+    holder = ledger_mod.HolderKeys(require_guardian_keys=True)
+    for public_key in keys.values():
+        holder.learn(public_key)
+    holder.root_key = published_chain[0]["detail"]["root_key"]
+    rebuilt = 0
+    for block in published_chain:
+        for named in reconstruct_preimages(block):
+            rebuilt += 1
+            assert named.preimage.startswith(named.tag.encode() + b"\x00")
+        if block["event"] == "rebind":
+            holder.root_key = block["detail"]["new_root_key"]
+        assert detail_conforms(block, keys=holder) == ()
+    assert rebuilt >= 5
+
+
+def test_the_published_chain_stays_inside_the_closed_vocabulary(published_chain):
+    events = {block["event"] for block in published_chain}
+    assert events <= set(EVENTS)
+    assert len(events) >= 9
+
+
+def test_the_published_guardian_signatures_are_unverified_without_their_keys(
+    published_chain, published_key_set
+):
+    verdict = verify_chain(published_chain, key_set=published_key_set)
+    rebinds = [b for b in published_chain if b["event"] == "rebind"]
+    if not rebinds:
+        pytest.skip("the published chain has no rebind block")
+    assert verdict.unverified
+    assert all("guardian_sigs" in member for member in verdict.unverified)
+
+
+def test_the_published_checkpoints_verify_over_the_published_chain(
+    vector, published_chain, published_key_set
+):
+    checkpoints = [
+        part for part in vector("V16").parts if part.object and "tip_hash" in part.object
+    ]
+    if not checkpoints:
+        pytest.skip("V16 publishes no checkpoints")
+    ain = published_chain[0]["ain"]
+    for part in checkpoints:
+        checkpoint = part.object
+        verify_checkpoint(checkpoint, key_set=published_key_set, subject=ain)
+        assert checkpoint["tip_hash"] == published_chain[checkpoint["index"]]["hash"]
+
+
+def test_a_published_checkpoint_commits_to_a_prefix_of_its_chain(
+    vector, published_chain, published_key_set
+):
+    checkpoints = [
+        part.object
+        for part in vector("V16").parts
+        if part.object and "tip_hash" in part.object
+    ]
+    if not checkpoints:
+        pytest.skip("V16 publishes no checkpoints")
+    earliest = min(checkpoints, key=lambda item: item["index"])
+    prefix = published_chain[: earliest["index"] + 1]
+    assert verify_chain(prefix, key_set=published_key_set).tip_hash == earliest["tip_hash"]
+
+
+def test_truncating_the_published_chain_is_caught_by_the_published_tip_checkpoint(
+    vector, published_chain, published_key_set
+):
+    checkpoints = [
+        part.object
+        for part in vector("V16").parts
+        if part.object and "tip_hash" in part.object
+    ]
+    if not checkpoints:
+        pytest.skip("V16 publishes no checkpoints")
+    tip = max(checkpoints, key=lambda item: item["index"])
+    pin = Pin.from_checkpoint(tip)
+    truncated = published_chain[: tip["index"]]
+    assert verify_chain(truncated, key_set=published_key_set).tip_index == tip["index"] - 1
+    result = check_consistency(pin, blocks=truncated)
+    assert result.verdict is Consistency.ALARM_ROLLBACK
+    with pytest.raises(ChainError):
+        result.require_consistent()
+
+
+def test_tampering_with_a_published_middle_block_is_detected(
+    published_chain, published_key_set
+):
+    middle = len(published_chain) // 2
+    forged = list(published_chain)
+    tampered = dict(forged[middle])
+    tampered["ts"] = "2027-01-01T00:00:00Z"
+    forged[middle] = tampered
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(forged, key_set=published_key_set)
+    assert excinfo.value.index == middle
+
+
+def test_tampering_with_the_published_genesis_is_detected(
+    published_chain, published_key_set
+):
+    forged = list(published_chain)
+    tampered = dict(forged[0])
+    tampered["detail"] = dict(tampered["detail"], generation=1, bound_at="2026-08-04T12:19:51Z")
+    forged[0] = tampered
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(forged, key_set=published_key_set)
+    assert excinfo.value.index == 0
+
+
+def test_an_index_lie_on_the_published_chain_is_detected(
+    published_chain, published_key_set
+):
+    forged = list(published_chain)
+    lying = dict(forged[2])
+    lying["index"] = 9
+    forged[2] = lying
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(forged, key_set=published_key_set)
+    assert "position" in excinfo.value.rule
+
+
+def test_the_published_chain_leaves_no_recovery_unresolved(published_chain):
+    long_after = "2030-01-01T00:00:00Z"
+    assert unresolved_recoveries(published_chain, now=long_after) == ()
+    opened = [b for b in published_chain if b["event"] == "rebind_requested"]
+    if not opened:
+        pytest.skip("the published chain opens no recovery")
+    stalled = [b for b in published_chain if b["event"] != "rebind"]
+    assert unresolved_recoveries(stalled, now=long_after)
+
+
+def test_the_published_blocks_are_signed_by_a_key_inside_its_window(
+    published_chain, published_key_set
+):
+    for block in published_chain:
+        key = published_key_set.check(block["issuer_key_id"], block["ts"])
+        assert key.status in ("active", "retired")
+
+
+def test_a_published_block_outside_its_keys_window_is_refused(
+    published_chain, published_keychain
+):
+    verdict = verify_keychain(published_keychain)
+    key = verdict.key_set.select(published_chain[0]["issuer_key_id"])
+    narrowed = KeySet(
+        [
+            IssuerKey(
+                key_id=key.key_id,
+                public_key=key.public_key,
+                not_before="2030-01-01T00:00:00Z",
+            )
+        ]
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(published_chain, key_set=narrowed)
+    assert "window" in excinfo.value.rule
+
+
+def test_every_error_this_module_raises_names_its_rule(chain: Chain):
+    with pytest.raises(AidaIdError) as excinfo:
+        verify_chain(chain.blocks[1:], key_set=chain.key_set)
+    assert excinfo.value.rule
+    assert "[rule:" in str(excinfo.value)
+
+
+# --------------------------------------------------------------------------
+# Cluster B regressions: advisory revocation, revoked-key authority, the
+# registry's signer column, the writer/verifier agreement, the recovery
+# predicate's clock, the recovery invariants, and the chain lock.
+#
+# Every chain below is minted here from freshly generated keys. Nothing is
+# transcribed from the published vector set and no timestamp is a literal
+# taken from anywhere: `_shift` computes them all from one base instant.
+# --------------------------------------------------------------------------
+
+import time  # noqa: E402  (section-local, kept beside its use)
+from datetime import timedelta  # noqa: E402
+
+from aida_id.keys import derive_x25519_from_seed  # noqa: E402
+from aida_id.tags import (  # noqa: E402
+    REGISTRY,
+    TAG_AGREEMENT,
+    TAG_CANCEL,
+    TAG_DEVICE_REVOKE,
+    TAG_GUARDIANS,
+    TAG_REBIND,
+    Signer,
+)
+from aida_id.tags import row as tag_row  # noqa: E402
+from aida_id.timefmt import SKEW_SECONDS, format_ts, parse_ts  # noqa: E402
+
+BASE_TS = "2026-03-01T09:00:00Z"
+_GENESIS_RULE = "genesis is block 0 and only block 0"
+
+
+def _shift(ts: str, seconds: int) -> str:
+    """A canonical timestamp `seconds` after `ts`, computed rather than typed."""
+    return format_ts(parse_ts(ts) + timedelta(seconds=seconds))
+
+
+def _device(seed: int) -> tuple[SigningKey, str]:
+    key = SigningKey.generate()
+    dh = derive_x25519_from_seed(bytes([seed]) * 32, label=f"device {seed}").public_key
+    return key, dh
+
+
+class Built:
+    """A chain under construction, one issuer key and one live root key."""
+
+    def __init__(self) -> None:
+        self.issuer_key = SigningKey.generate()
+        self.root_key = SigningKey.generate()
+        self.blocks: list[dict] = []
+        self.clock = BASE_TS
+
+    @property
+    def key_set(self) -> KeySet:
+        return KeySet(
+            [
+                IssuerKey(
+                    key_id=self.issuer_key.fingerprint,
+                    public_key=self.issuer_key.public_key,
+                    not_before=KEY_START,
+                )
+            ]
+        )
+
+    def tick(self, seconds: int = 60) -> str:
+        self.clock = _shift(self.clock, seconds)
+        return self.clock
+
+    def nonce(self) -> str:
+        return f"nonce-{len(self.blocks)}"
+
+    def add(self, event: str, detail: dict, ts: str) -> dict:
+        index = len(self.blocks)
+        body = make_block(
+            index=index,
+            subject=AIN,
+            issuer_key_id=self.issuer_key.fingerprint,
+            event=event,
+            detail=detail,
+            ts=ts,
+            prev_hash=self.blocks[-1]["hash"] if index else ZERO_HASH,
+        )
+        block = seal_block(body, self.issuer_key)
+        self.blocks.append(block)
+        return block
+
+    def seal_unchecked(self, event: str, detail: dict, ts: str) -> dict:
+        """Seal a block WITHOUT `make_block`'s row check, and append it.
+
+        `add` goes through `make_block`, so the writer refuses a malformed
+        `detail` before a block exists -- which is correct, and which would
+        hide whether the *verifier* refuses it too. A block an attacker
+        assembles by hand never passes through this package's writer, so a
+        must-reject fixture that only ever fails at `make_block` proves the
+        writer is careful and nothing about `verify_chain`. This is the forged
+        block: hash and signature are real and cover the same bytes, and only
+        the row check is skipped.
+        """
+        block = {
+            "index": len(self.blocks),
+            "ain": AIN,
+            "issuer_key_id": self.issuer_key.fingerprint,
+            "event": event,
+            "detail": dict(detail),
+            "ts": ts,
+            "prev_hash": self.blocks[-1]["hash"] if self.blocks else ZERO_HASH,
+        }
+        sealed = seal_block(block, self.issuer_key)
+        self.blocks.append(sealed)
+        return sealed
+
+    # -- the events these regressions need ---------------------------------
+
+    def binding(self) -> dict:
+        ts = self.clock
+        statement = {
+            "ain": AIN,
+            "issuer": ISSUER,
+            "root_key": self.root_key.public_key,
+            "generation": 1,
+            "bound_at": ts,
+        }
+        return self.add(
+            "binding",
+            {
+                "issuer": ISSUER,
+                "root_key": self.root_key.public_key,
+                "generation": 1,
+                "bound_at": ts,
+                "binding_sig": self.root_key.sign(TAG_BINDING, statement, signer=Signer.ROOT_KEY),
+            },
+            ts,
+        )
+
+    def device_added(self, key: SigningKey, dh: str, ts: str | None = None) -> dict:
+        ts = ts or self.tick()
+        attestation = {
+            "ain": AIN,
+            "issuer": ISSUER,
+            "id": key.fingerprint,
+            "sign_key": key.public_key,
+            "dh_key": dh,
+            "added_at": ts,
+        }
+        return self.add(
+            "device_added",
+            {
+                "issuer": ISSUER,
+                "device_id": key.fingerprint,
+                "sign_key": key.public_key,
+                "dh_key": dh,
+                "added_at": ts,
+                "root_sig": self.root_key.sign(TAG_DEVICE, attestation, signer=Signer.ROOT_KEY),
+            },
+            ts,
+        )
+
+    def revoke_statement(self, target: str, ts: str) -> dict:
+        return {
+            "ain": AIN,
+            "issuer": ISSUER,
+            "target_device_id": target,
+            "nonce": self.nonce(),
+            "requested_at": ts,
+        }
+
+    def device_revoked(
+        self,
+        target: str,
+        signer: SigningKey,
+        revoked_by: str,
+        ts: str | None = None,
+        role: Signer = Signer.ROOT_KEY,
+    ) -> dict:
+        ts = ts or self.tick()
+        statement = self.revoke_statement(target, ts)
+        return self.add(
+            "device_revoked",
+            {
+                "device_id": target,
+                "revoked_at": ts,
+                "authority": "root",
+                "revoke_stmt": statement,
+                "revoke_sig": signer.sign(TAG_DEVICE_REVOKE, statement, signer=role),
+                "revoked_by": revoked_by,
+            },
+            ts,
+        )
+
+    def device_revoked_by_guardians(
+        self, target: str, guardians: list, ts: str | None = None, *,
+        forged: bool = False,
+    ) -> dict:
+        """The MUST-REJECT fixture: a `device_revoked` claiming `guardians`.
+
+        Charter v1.5 deletes this authority from the event (Ruling 5), so the
+        builder is kept as the thing the tree has to refuse rather than as a
+        way to build a chain -- deleting it would erase the record that the
+        branch existed and was once reachable.
+
+        Two layers refuse it, and the fixture is built to reach the second.
+        `.device_revoke`'s registry row no longer attributes a signature to a
+        guardian role at all, so `sign(TAG_DEVICE_REVOKE, ...,
+        signer=GUARDIAN_ROOT_KEY)` is a `PolicyError` before any block exists.
+        The approvals are therefore minted under `Signer.ROOT_KEY`, which the
+        row does name -- each guardian's key signing in its own right, real
+        Ed25519 through `tags.py`, the strongest form of this block v1.5 still
+        lets anyone construct. It is refused anyway, and that is the point.
+
+        `forged=True` skips the writer's row check so the *verifier* is the
+        thing under test; the default asserts the writer refuses it first.
+        """
+        ts = ts or self.tick()
+        statement = self.revoke_statement(target, ts)
+        detail = {
+            "device_id": target,
+            "revoked_at": ts,
+            "authority": "guardians",
+            "revoke_stmt": statement,
+            "guardian_sigs": [
+                {
+                    "fpr": guardian.fingerprint,
+                    "sig": guardian.sign(
+                        TAG_DEVICE_REVOKE,
+                        statement,
+                        signer=Signer.ROOT_KEY,
+                    ),
+                }
+                for guardian in guardians
+            ],
+        }
+        if forged:
+            return self.seal_unchecked("device_revoked", detail, ts)
+        return self.add("device_revoked", detail, ts)
+
+    def advisory_revoked(
+        self, target: str, reason: str = "operational", ts: str | None = None
+    ) -> dict:
+        ts = ts or self.tick()
+        return self.add(
+            "device_revoked",
+            {
+                "device_id": target,
+                "revoked_at": ts,
+                "authority": "issuer",
+                "reason": reason,
+            },
+            ts,
+        )
+
+    def guardian_policy(
+        self,
+        policy_seq: int,
+        ts: str | None = None,
+        *,
+        threshold: int = 2,
+        n: int = 3,
+        effective_at: str | None = None,
+    ) -> dict:
+        """Publish a policy commitment. `effective_at` defaults to the block's `ts`.
+
+        `threshold`, `n` and `effective_at` are parameters because Rulings 3 and
+        4 make the published policy the thing every quorum is measured against,
+        so a regression needs to move them independently of the block that
+        exercises them.
+        """
+        ts = ts or self.tick()
+        effective_at = effective_at or ts
+        policy_hash = hashlib.sha256(f"policy {policy_seq}".encode()).hexdigest()
+        # Charter v1.5: the tag signs the seven-member *public statement*, not
+        # the withheld membership object, and `root_sig` MUST verify over it.
+        # `issuer` is a REQUIRED member of the block because the statement
+        # needs it and the block is all a mirror reader has.
+        statement = {
+            "ain": AIN,
+            "issuer": ISSUER,
+            "policy_seq": policy_seq,
+            "threshold": threshold,
+            "n": n,
+            "effective_at": effective_at,
+            "policy_hash": policy_hash,
+        }
+        return self.add(
+            "guardian_policy",
+            {
+                "recovery_id": f"policy-{policy_seq}",
+                "issuer": ISSUER,
+                "policy_hash": policy_hash,
+                "policy_seq": policy_seq,
+                "threshold": threshold,
+                "n": n,
+                "effective_at": effective_at,
+                "root_sig": self.root_key.sign(
+                    TAG_GUARDIANS, statement, signer=Signer.ROOT_KEY
+                ),
+            },
+            ts,
+        )
+
+    def rebind(
+        self,
+        recovery_id: str,
+        guardians: list,
+        *,
+        request: dict,
+        policy_hash: str,
+        threshold: int,
+        new_root: SigningKey | None = None,
+        ts: str | None = None,
+    ) -> SigningKey:
+        """Execute `request`'s recovery, returning the new root key.
+
+        Everything the block declares about the policy -- `policy_hash` and
+        `threshold` -- is a parameter, because the whole of Ruling 4 is that a
+        block declaring them is not evidence for them.
+        """
+        ts = ts or self.tick()
+        new_root = new_root or SigningKey.generate()
+        opened = request["detail"]
+        statement = {
+            "ain": AIN,
+            "issuer": ISSUER,
+            "new_root_key": new_root.public_key,
+            "generation": opened["generation"],
+            "requested_at": opened["requested_at"],
+            "expires_at": opened["expires_at"],
+            "recovery_id": recovery_id,
+        }
+        new_binding = {
+            "ain": AIN,
+            "issuer": ISSUER,
+            "root_key": new_root.public_key,
+            "generation": opened["generation"],
+            "bound_at": ts,
+        }
+        self.add(
+            "rebind",
+            {
+                "method": "guardian_recovery",
+                "recovery_id": recovery_id,
+                "generation": opened["generation"],
+                "old_root_fpr": self.root_key.fingerprint,
+                "new_root_key": new_root.public_key,
+                "policy_hash": policy_hash,
+                "threshold": threshold,
+                "statement": statement,
+                "guardian_sigs": [
+                    {
+                        "fpr": guardian.fingerprint,
+                        "sig": guardian.sign(TAG_REBIND, statement, signer=Signer.GUARDIAN_ROOT_KEY),
+                    }
+                    for guardian in guardians
+                ],
+                "pop_sig": new_root.sign(TAG_REBIND, statement, signer=Signer.NEW_ROOT_KEY),
+                "binding_sig": new_root.sign(TAG_BINDING, new_binding, signer=Signer.ROOT_KEY),
+                "bound_at": ts,
+                "requested_at": opened["requested_at"],
+                "quorum_at": ts,
+                "effective_at": ts,
+                "executed_at": ts,
+            },
+            ts,
+        )
+        return new_root
+
+    def login(self, device_id: str, ts: str | None = None) -> dict:
+        ts = ts or self.tick()
+        return self.add(
+            "login",
+            {"audience": "https://members.example.test", "device_id": device_id},
+            ts,
+        )
+
+    def rebind_requested(
+        self,
+        recovery_id: str,
+        generation: int = 2,
+        window: int = 7 * 24 * 3600,
+        ts: str | None = None,
+    ) -> dict:
+        ts = ts or self.tick()
+        return self.add(
+            "rebind_requested",
+            {
+                "recovery_id": recovery_id,
+                "requested_at": ts,
+                "expires_at": _shift(ts, window),
+                "generation": generation,
+                "guardian_count": 3,
+            },
+            ts,
+        )
+
+    def rebind_cancelled(
+        self,
+        recovery_id: str,
+        actor: SigningKey,
+        actor_class: str = "device",
+        ts: str | None = None,
+    ) -> dict:
+        ts = ts or self.tick()
+        statement = {
+            "ain": AIN,
+            "issuer": ISSUER,
+            "recovery_id": recovery_id,
+            "cancelled_at": ts,
+            "nonce": self.nonce(),
+        }
+        return self.add(
+            "rebind_cancelled",
+            {
+                "recovery_id": recovery_id,
+                "cancelled_at": ts,
+                "actor_class": actor_class,
+                "cancel_stmt": statement,
+                "cancel_sig": actor.sign(TAG_CANCEL, statement, signer=Signer.GUARDIAN_ROOT_KEY),
+                "actor_fpr": actor.fingerprint,
+            },
+            ts,
+        )
+
+
+def _one_device_chain() -> tuple[Built, SigningKey]:
+    built = Built()
+    built.binding()
+    key, dh = _device(1)
+    built.device_added(key, dh)
+    return built, key
+
+
+# -- B-1: an issuer-authority revocation is advisory ------------------------
+
+
+def test_an_issuer_authority_revocation_leaves_the_device_active():
+    """Charter section 9: a verifier MUST NOT by itself invalidate a device."""
+    built, device = _one_device_chain()
+    built.advisory_revoked(device.fingerprint, "operational")
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.active_devices == (device.fingerprint,)
+    assert verdict.devices[device.fingerprint].revoked_at is None
+    advisory = verdict.advisory_revocations[device.fingerprint]
+    assert advisory.reason == "operational"
+    assert advisory.index == 2
+    assert advisory.device_id == device.fingerprint
+
+
+def test_a_device_advisorily_revoked_by_its_issuer_can_be_re_attested():
+    """An advisory retires nothing, so the holder can re-attest the same key."""
+    built, device = _one_device_chain()
+    built.advisory_revoked(device.fingerprint)
+    _unused, dh = _device(1)
+    built.device_added(device, dh)
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.active_devices == (device.fingerprint,)
+    assert verdict.advisory_revocations == {}
+
+
+def test_a_holder_authority_revocation_still_retires_the_identifier():
+    """The correction MUST NOT reach root- or guardian-authorized revocations."""
+    built, device = _one_device_chain()
+    built.device_revoked(
+        device.fingerprint, built.root_key, built.root_key.fingerprint
+    )
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.active_devices == ()
+    assert verdict.devices[device.fingerprint].revoked_at is not None
+    _unused, dh = _device(1)
+    built.device_added(device, dh)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert "re-added" in excinfo.value.message
+
+
+# -- B-2: a revoked device key authorizes nothing ---------------------------
+
+
+def test_a_revoked_device_cannot_authorize_a_further_revocation():
+    """Device 1 is revoked at index 3 and used at index 4 to revoke device 2."""
+    built = Built()
+    built.binding()
+    first, first_dh = _device(1)
+    second, second_dh = _device(2)
+    built.device_added(first, first_dh)
+    built.device_added(second, second_dh)
+    built.device_revoked(
+        first.fingerprint, built.root_key, built.root_key.fingerprint
+    )
+    built.device_revoked(second.fingerprint, first, first.fingerprint)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.index == 4
+    assert "revoked device key authorizes nothing" in excinfo.value.rule
+
+
+def test_a_revoked_device_cannot_veto_a_recovery():
+    """The same authority, reached through `rebind_cancelled.actor_fpr`."""
+    built = Built()
+    built.binding()
+    first, first_dh = _device(3)
+    built.device_added(first, first_dh)
+    built.device_revoked(
+        first.fingerprint, built.root_key, built.root_key.fingerprint
+    )
+    built.rebind_requested("recovery-a")
+    built.rebind_cancelled("recovery-a", first)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.index == 4
+    assert "revoked device key authorizes nothing" in excinfo.value.rule
+
+
+# -- B-3: the registry's signer column is read, not decoration --------------
+
+
+def _signing_chain() -> Built:
+    """One block of every event that names a holder signature, on one chain.
+
+    Returns the builder rather than the blocks, so a caller can reach the
+    issuer key set and hold the corpus to being a chain that verifies.
+    """
+    built = Built()
+    built.binding()
+    first, first_dh = _device(4)
+    second, second_dh = _device(5)
+    built.device_added(first, first_dh)
+    built.device_added(second, second_dh)
+    guardians = [SigningKey.generate() for _ in range(2)]
+    policy = built.guardian_policy(1, threshold=2, n=3)
+    built.device_revoked(
+        first.fingerprint, built.root_key, built.root_key.fingerprint
+    )
+    # `second` used to leave the set by a guardians-authority revocation. That
+    # authority is gone (Ruling 5), and `device_revoked` is still represented
+    # here by the root-authority block above, which is now the only branch that
+    # names a signature at all. The guardian keys stay: they sign the `rebind`
+    # below, which is where `Signer.GUARDIAN_ROOT_KEY` still belongs.
+    signed_at = built.tick()
+    agreement = {
+        "type": "agreement",
+        "ain": AIN,
+        "issuer": ISSUER,
+        "agreement_id": "terms-v1",
+        "doc_sha256": hashlib.sha256(b"the terms").hexdigest(),
+        "signed_at": signed_at,
+    }
+    built.add(
+        "agreement_signed",
+        {
+            "agreement": agreement,
+            "root_sig": built.root_key.sign(TAG_AGREEMENT, agreement, signer=Signer.ROOT_KEY),
+        },
+        signed_at,
+    )
+    third, third_dh = _device(6)
+    built.device_added(third, third_dh)
+    built.rebind_requested("recovery-b")
+    built.rebind_cancelled("recovery-b", third)
+
+    requested_at = built.tick()
+    expires_at = _shift(requested_at, 7 * 24 * 3600)
+    built.add(
+        "rebind_requested",
+        {
+            "recovery_id": "recovery-c",
+            "requested_at": requested_at,
+            "expires_at": expires_at,
+            "generation": 2,
+            "guardian_count": 3,
+        },
+        requested_at,
+    )
+    new_root = SigningKey.generate()
+    executed_at = built.tick()
+    statement = {
+        "ain": AIN,
+        "issuer": ISSUER,
+        "new_root_key": new_root.public_key,
+        "generation": 2,
+        "requested_at": requested_at,
+        "expires_at": expires_at,
+        "recovery_id": "recovery-c",
+    }
+    new_binding = {
+        "ain": AIN,
+        "issuer": ISSUER,
+        "root_key": new_root.public_key,
+        "generation": 2,
+        "bound_at": executed_at,
+    }
+    built.add(
+        "rebind",
+        {
+            "method": "guardian_recovery",
+            "recovery_id": "recovery-c",
+            "generation": 2,
+            "old_root_fpr": built.root_key.fingerprint,
+            "new_root_key": new_root.public_key,
+            "policy_hash": policy["detail"]["policy_hash"],
+            "threshold": policy["detail"]["threshold"],
+            "statement": statement,
+            "guardian_sigs": [
+                {
+                    "fpr": guardian.fingerprint,
+                    "sig": guardian.sign(TAG_REBIND, statement, signer=Signer.GUARDIAN_ROOT_KEY),
+                }
+                for guardian in guardians
+            ],
+            "pop_sig": new_root.sign(TAG_REBIND, statement, signer=Signer.NEW_ROOT_KEY),
+            "binding_sig": new_root.sign(TAG_BINDING, new_binding, signer=Signer.ROOT_KEY),
+            "bound_at": executed_at,
+            "requested_at": requested_at,
+            "quorum_at": executed_at,
+            "effective_at": executed_at,
+            "executed_at": executed_at,
+        },
+        executed_at,
+    )
+    return built
+
+
+def _signing_blocks() -> list[dict]:
+    return _signing_chain().blocks
+
+
+def test_every_named_signature_role_is_in_its_registry_row():
+    """A row and a call site can no longer disagree without this failing."""
+    events = set()
+    checked = 0
+    for block in _signing_blocks():
+        for named in reconstruct_preimages(block):
+            checked += 1
+            events.add(block["event"])
+            assert named.signers, f"{block['event']}.{named.member} names no signer role"
+            assert set(named.signers) <= set(tag_row(named.tag).signers), (
+                f"{block['event']}.{named.member} claims {named.signers},"
+                f" outside {tag_row(named.tag).signers}"
+            )
+    assert checked >= 8
+    assert events == {
+        "binding",
+        "device_added",
+        "device_revoked",
+        "agreement_signed",
+        "guardian_policy",
+        "rebind_cancelled",
+        "rebind",
+    }
+
+
+def test_the_signature_corpus_is_a_chain_that_actually_verifies():
+    """The corpus claims to be one block of every signing event; hold it to that.
+
+    Before Ruling 3 and Ruling 4 it carried a guardian revocation with no
+    published policy and a `rebind` naming a commitment nothing had published,
+    and nothing noticed because the corpus is only ever walked for its
+    preimages. A corpus that could not verify is a trap for the next reader.
+    """
+    built = _signing_chain()
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.generation == 2
+    assert verdict.guardian_policy is not None
+
+
+def test_the_device_revoke_row_no_longer_names_the_guardian_role():
+    """Ruling 5 / charter v1.5 section 3.1: the column narrows back to two roles.
+
+    Replaces `test_the_device_revoke_row_names_the_guardian_role`, which
+    asserted the v1.4 widening. The second half is the guard against an
+    over-broad edit: `Signer.GUARDIAN_ROOT_KEY` stays in the enum and stays on
+    `.rebind` and `.cancel`, where recovery still lives, and no published count
+    moves.
+    """
+    assert tuple(tag_row(TAG_DEVICE_REVOKE).signers) == (
+        Signer.ROOT_KEY,
+        Signer.DEVICE_KEY,
+    )
+    assert Signer.GUARDIAN_ROOT_KEY in tag_row(TAG_REBIND).signers
+    assert Signer.GUARDIAN_ROOT_KEY in tag_row(TAG_CANCEL).signers
+    assert len(REGISTRY) == 17
+
+
+# -- A-4: the `guardians` authority leaves `device_revoked` (Ruling 5) -------
+
+
+def _names_the_deleted_authority(error: ChainError) -> None:
+    """The refusal is the row's closed set, not a quorum and not a signature."""
+    assert "device_revoked.detail.authority" in error.message
+    assert "'guardians'" in error.message
+    assert "['issuer', 'root']" in error.message
+    assert error.rule == "detail carries exactly the members its event's row lists"
+
+
+def test_a_guardians_authority_revocation_is_no_longer_a_permitted_value():
+    """Charter v1.5 section 1 / 3.1: `authority` is `{root, issuer}` and nothing else.
+
+    This is the chain that VERIFIED before this ruling: a `guardian_policy` in
+    force at the block's `ts` declaring `threshold: 1`, and one approval
+    against it, which is the quorum Ruling 3 demanded. Red before the edit and
+    green after, which is the only proof that matters here -- a chain that was
+    already refused for its quorum would prove nothing about the branch being
+    gone.
+    """
+    built, device, _policy = _guarded_chain(threshold=1, n=1)
+    forged = built.device_revoked_by_guardians(
+        device.fingerprint, [SigningKey.generate()], forged=True
+    )
+    assert forged["detail"]["authority"] == "guardians"
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    _names_the_deleted_authority(excinfo.value)
+
+
+def test_the_writer_refuses_a_guardians_authority_revocation_too():
+    """The same block, offered to `make_block` instead of to the verifier."""
+    built, device, _policy = _guarded_chain(threshold=1, n=1)
+    with pytest.raises(ChainError) as excinfo:
+        built.device_revoked_by_guardians(
+            device.fingerprint, [SigningKey.generate()]
+        )
+    _names_the_deleted_authority(excinfo.value)
+
+
+def test_a_device_revoked_block_may_not_carry_guardian_sigs():
+    """`guardian_sigs` is not a member of any `device_revoked` branch.
+
+    `authority: "root"`, a complete and correct root revocation, plus a
+    well-formed `guardian_sigs` array alongside it. Section 9.6's whitelist
+    rejects it on sight as an unregistered member, so there is no route by
+    which a `device_revoked` block carries guardian approvals at all.
+    """
+    built, device = _one_device_chain()
+    ts = built.tick()
+    statement = built.revoke_statement(device.fingerprint, ts)
+    guardian = SigningKey.generate()
+    detail = {
+        "device_id": device.fingerprint,
+        "revoked_at": ts,
+        "authority": "root",
+        "revoke_stmt": statement,
+        "revoke_sig": built.root_key.sign(
+            TAG_DEVICE_REVOKE, statement, signer=Signer.ROOT_KEY
+        ),
+        "revoked_by": built.root_key.fingerprint,
+        "guardian_sigs": [
+            {
+                "fpr": guardian.fingerprint,
+                "sig": guardian.sign(
+                    TAG_DEVICE_REVOKE, statement, signer=Signer.ROOT_KEY
+                ),
+            }
+        ],
+    }
+    built.seal_unchecked("device_revoked", detail, ts)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert "unregistered: ['guardian_sigs']" in excinfo.value.message
+
+
+def test_a_root_authority_revocation_without_a_revoked_by_moves_no_state():
+    """The slack A-4 left behind, closed: absence must not skip the check.
+
+    `_state_device_revoked` guarded the `revoked_by` liveness check with
+    `if revoked_by is not None`, and that guard was load-bearing while the
+    `guardians` branch existed -- that branch carried no `revoked_by`. With the
+    branch gone the guard can only ever *skip* the check that decides whether
+    the revoking key was live, which is standing rule 1's exact shape: the
+    omitted member removing the check.
+
+    The row's whitelist makes it unreachable from `verify_chain`, so the
+    handler is called directly. That is the point: a second whitelist is not
+    what makes a state rule safe, and this is the layer that retires the
+    identifier.
+    """
+    built, device = _one_device_chain()
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    holder = ledger_mod.HolderKeys()
+    holder.root_key = built.root_key.public_key
+    state = ledger_mod._ChainState()
+    state.devices.update(verdict.devices)
+    block = {"ts": built.clock}
+    detail = {
+        "device_id": device.fingerprint,
+        "revoked_at": built.clock,
+        "authority": "root",
+    }
+    with pytest.raises(ChainError) as excinfo:
+        ledger_mod._STATE_RULES["device_revoked"](block, detail, holder, state, 2)
+    assert "revoked_by" in excinfo.value.message
+    assert state.devices[device.fingerprint].revoked_at is None
+    assert device.fingerprint not in state.retired_device_ids
+
+
+def test_a_device_revoked_block_names_no_guardian_preimage():
+    """`_device_revoked_preimages` has no guardian fan-out left to reach.
+
+    The forged block carries `guardian_sigs` and no `revoke_sig`; the rebuild
+    returns nothing rather than minting named signatures under a role
+    `.device_revoke` no longer lists. If the fan-out came back, this is where
+    it would show, without depending on the row's whitelist to hide it.
+    """
+    built, device = _one_device_chain()
+    forged = built.device_revoked_by_guardians(
+        device.fingerprint, [SigningKey.generate()], forged=True
+    )
+    assert reconstruct_preimages(forged) == ()
+
+
+# -- B-4: the writer refuses what its own verifier would reject -------------
+
+
+def test_the_writer_refuses_a_second_binding_block(chain: Chain, store_root: Path):
+    """Deterministic twin of the reviewer's F-02: two sequential genesis appends."""
+    store = LedgerStore()
+    detail = _binding_detail(chain.root_key)
+    store.append(AIN, "binding", detail, key=chain.issuer_key, ts=T0)
+    with pytest.raises(ChainError) as excinfo:
+        store.append(AIN, "binding", detail, key=chain.issuer_key, ts=T1)
+    assert excinfo.value.rule == _GENESIS_RULE
+    assert len(store.read(AIN)) == 1
+
+
+def _refusal_rule(action) -> str | None:
+    """The rule a rejection names, or None when the action was accepted."""
+    try:
+        action()
+    except ChainError as exc:
+        return exc.rule
+    return None
+
+
+def _agree(writer: str | None, verifier: str | None, where: str) -> bool:
+    """The writer never accepts what the verifier rejects for a genesis reason.
+
+    Nor does it reject what the verifier accepts. When the verifier rejects for
+    some *other* reason the two are unconstrained: `append` does not run
+    `_advance_state`, so a login naming an unknown device stays a verify-time
+    rejection, and that is not what this corpus is about.
+    """
+    if verifier == _GENESIS_RULE:
+        assert writer == _GENESIS_RULE, f"{where}: verifier {verifier}, writer {writer}"
+        return True
+    if verifier is None:
+        assert writer is None, f"{where}: verifier accepted, writer said {writer}"
+    return False
+
+
+def test_append_and_verify_chain_agree_on_one_corpus(chain: Chain, store_root: Path):
+    """At index 0 and at index 1, the writer's genesis verdict is the verifier's.
+
+    Scoped to the genesis predicate, which is the position-dependent rule the
+    writer was missing. `append` still does not run `_advance_state`, so the
+    later state rules (a login naming an unknown device, say) remain verify-time
+    only and are deliberately not what this corpus compares.
+    """
+    details = {
+        "binding": _binding_detail(chain.root_key),
+        "device_added": _device_detail(chain.root_key, chain.device_key, chain.dh_key),
+        "login": {
+            "audience": "https://members.example.test",
+            "device_id": chain.device_id,
+        },
+        "trust_event": {
+            "event": "first_login",
+            "old": 0,
+            "new": 1,
+            "granted_by": "automatic",
+        },
+        "ain_recheck": {"old_ain": AIN, "new_ain": AIN},
+    }
+    assert set(details) <= set(EVENTS)
+    genesis = chain.blocks[0]
+    genesis_rule_seen = 0
+    for event in sorted(details):
+        detail = details[event]
+        store = LedgerStore(store_root / f"corpus-{event}-0")
+        writer_at_0 = _refusal_rule(
+            lambda: store.append(AIN, event, detail, key=chain.issuer_key, ts=T0)
+        )
+        block_at_0 = seal_block(
+            make_block(
+                index=0,
+                subject=AIN,
+                issuer_key_id=chain.issuer_key.fingerprint,
+                event=event,
+                detail=detail,
+                ts=T0,
+                prev_hash=ZERO_HASH,
+            ),
+            chain.issuer_key,
+        )
+        verifier_at_0 = _refusal_rule(
+            lambda: verify_chain([block_at_0], key_set=chain.key_set)
+        )
+        genesis_rule_seen += _agree(writer_at_0, verifier_at_0, f"{event} at index 0")
+
+        later = LedgerStore(store_root / f"corpus-{event}-1")
+        later.append_block(genesis)
+        writer_at_1 = _refusal_rule(
+            lambda: later.append(AIN, event, detail, key=chain.issuer_key, ts=T1)
+        )
+        block_at_1 = seal_block(
+            make_block(
+                index=1,
+                subject=AIN,
+                issuer_key_id=chain.issuer_key.fingerprint,
+                event=event,
+                detail=detail,
+                ts=T1,
+                prev_hash=genesis["hash"],
+            ),
+            chain.issuer_key,
+        )
+        verifier_at_1 = _refusal_rule(
+            lambda: verify_chain([genesis, block_at_1], key_set=chain.key_set)
+        )
+        genesis_rule_seen += _agree(writer_at_1, verifier_at_1, f"{event} at index 1")
+    assert genesis_rule_seen >= 4, "the corpus never reached the genesis rule"
+
+
+# -- B-5: `unresolved_recoveries` takes a clock ----------------------------
+
+
+def test_an_open_immature_recovery_is_not_reported_unresolved():
+    """A recovery inside its approval window is open, not unresolved."""
+    built, _device_key = _one_device_chain()
+    requested_at = built.tick()
+    built.rebind_requested("recovery-open", window=3600, ts=requested_at)
+    assert unresolved_recoveries(built.blocks, now=requested_at) == ()
+    assert unresolved_recoveries(built.blocks, now=_shift(requested_at, 3600)) == ()
+
+
+def test_a_matured_unresolved_recovery_is_reported():
+    built, _device_key = _one_device_chain()
+    requested_at = built.tick()
+    built.rebind_requested("recovery-open", window=3600, ts=requested_at)
+    expires_at = _shift(requested_at, 3600)
+    matured = _shift(expires_at, ledger_mod.REBIND_DELAY_SECONDS + SKEW_SECONDS + 1)
+    assert unresolved_recoveries(built.blocks, now=matured) == ("recovery-open",)
+
+
+def test_unresolved_recoveries_refuses_to_report_without_a_clock():
+    built, _device_key = _one_device_chain()
+    with pytest.raises(TypeError):
+        unresolved_recoveries(built.blocks)
+
+
+def test_a_rebind_requested_without_a_canonical_expiry_is_malformed():
+    built, _device_key = _one_device_chain()
+    built.rebind_requested("recovery-open")
+    broken = list(built.blocks)
+    tail = dict(broken[-1])
+    tail["detail"] = {
+        name: value for name, value in tail["detail"].items() if name != "expires_at"
+    }
+    broken[-1] = tail
+    with pytest.raises(ChainError):
+        unresolved_recoveries(broken, now=_shift(BASE_TS, 10 * 24 * 3600))
+
+
+def test_a_block_without_a_recovery_id_is_skipped_not_a_type_error():
+    built, _device_key = _one_device_chain()
+    assert unresolved_recoveries(built.blocks, now=_shift(BASE_TS, 3600)) == ()
+
+
+# -- B-6: the two unenforced recovery invariants ---------------------------
+
+
+def test_policy_seq_never_goes_backwards():
+    built, _device_key = _one_device_chain()
+    built.guardian_policy(5)
+    built.guardian_policy(2)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.index == 3
+    assert "policy_seq" in excinfo.value.message
+
+
+def test_a_cancellation_names_a_recovery_that_was_opened():
+    built, device = _one_device_chain()
+    built.rebind_cancelled("never-opened", device)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.index == 2
+    assert "never-opened" in excinfo.value.message
+
+
+def test_a_device_added_after_the_request_may_not_veto_it():
+    """Charter section 10: a device attested after `requested_at` cannot veto."""
+    built, _first = _one_device_chain()
+    built.rebind_requested("recovery-late")
+    latecomer, dh = _device(7)
+    built.device_added(latecomer, dh)
+    built.rebind_cancelled("recovery-late", latecomer)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.index == 4
+    assert "veto" in excinfo.value.rule or "veto" in excinfo.value.message
+
+
+def test_a_device_added_before_the_request_may_veto_it():
+    """Guards against over-correcting: the ordinary veto still works."""
+    built, first = _one_device_chain()
+    built.rebind_requested("recovery-ok")
+    built.rebind_cancelled("recovery-ok", first)
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.open_recoveries == ()
+    assert verdict.policy_seq == 0
+
+
+def test_the_policy_sequence_and_open_recoveries_reach_the_verdict():
+    built, _first = _one_device_chain()
+    built.guardian_policy(1)
+    built.guardian_policy(4)
+    built.rebind_requested("recovery-still-open")
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.policy_seq == 4
+    assert verdict.open_recoveries == ("recovery-still-open",)
+
+
+# -- B-7: the chain lock has an owner and a staleness rule -----------------
+
+
+def test_a_dead_writers_chain_lock_does_not_block_forever(
+    chain: Chain, store_root: Path
+):
+    """A process that died holding the lock must not kill the AIN."""
+    store = LedgerStore()
+    path = store.chain_path(AIN)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".lock")
+    lock.write_text(
+        json.dumps({"pid": 999999, "taken_at": int(time.time()) - 3600}),
+        encoding="utf-8",
+    )
+    block = store.append(
+        AIN, "binding", _binding_detail(chain.root_key), key=chain.issuer_key, ts=T0
+    )
+    assert block["index"] == 0
+    assert len(store.read(AIN)) == 1
+
+
+def test_a_live_chain_lock_still_serializes_writers(chain: Chain, store_root: Path):
+    """Guards against over-correcting: a fresh lock is not broken."""
+    store = LedgerStore()
+    path = store.chain_path(AIN)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".lock")
+    lock.write_text(
+        json.dumps({"pid": os.getpid(), "taken_at": int(time.time())}),
+        encoding="utf-8",
+    )
+    with pytest.raises(LedgerWriteError):
+        with ledger_mod._exclusive(path, timeout=0.2):
+            pass
+
+
+# --------------------------------------------------------------------------
+# Cluster A regressions (round 2): the policy in force is the thing a quorum
+# is measured against, and a login is a record the chain may contradict.
+#
+# Every chain here is minted from freshly generated keys and every timestamp
+# is computed by `_shift` from one base instant. No value is transcribed from
+# the published vector set.
+# --------------------------------------------------------------------------
+
+
+def _guarded_chain(
+    *, threshold: int = 3, n: int = 5, effective_at: str | None = None
+) -> tuple[Built, SigningKey, dict]:
+    """binding, device_added, guardian_policy -- and the policy block itself."""
+    built, device = _one_device_chain()
+    policy = built.guardian_policy(
+        1, threshold=threshold, n=n, effective_at=effective_at
+    )
+    return built, device, policy
+
+
+# -- A-1, CONVERTED by A-4: the branch these six constrained is now gone -----
+#
+# Ruling 3 bound a guardians-authority revocation to the policy the chain
+# published, and these six tests are the record of that. Charter v1.5 answers
+# the same question by deleting the authority (Ruling 5), so each one now
+# asserts that its chain is refused for the *authority* rather than for the
+# quorum. They are converted and not deleted: deleting them would erase the
+# record that this branch existed, was reachable, and retired an identifier
+# permanently on signatures nobody could verify. Every one of them is a chain
+# that got further into the verifier before this edit than it does after it.
+#
+# The device-state outcomes these once asserted -- retirement, `revoked_at`,
+# the burned identifier -- are held by
+# `test_a_holder_authority_revocation_still_retires_the_identifier` on the
+# `root` branch, which is where charter v1.5 leaves them. The
+# `policy_in_force` predicate itself is unchanged and is exercised by the
+# `rebind` tests below, which are now its only caller.
+
+
+def test_a_guardian_authority_revocation_needs_a_published_policy():
+    """Converted. N1's chain: one self-minted keypair and no policy anywhere.
+
+    Once accepted outright, then refused for its missing policy, and now
+    refused one step earlier -- before any state handler runs -- for naming an
+    authority the event no longer has.
+    """
+    built, device = _one_device_chain()
+    built.device_revoked_by_guardians(
+        device.fingerprint, [SigningKey.generate()], forged=True
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.index == 2
+    _names_the_deleted_authority(excinfo.value)
+
+
+def test_a_guardian_authority_revocation_meets_the_published_threshold():
+    """Converted. One approval against a published `threshold: 3`.
+
+    Ruling 3 refused this for the quorum. There is no quorum rule on this event
+    any more, and there must not be a *weaker* one: the refusal has to name the
+    authority, so a reader can tell the branch is closed rather than merely
+    hard to satisfy.
+    """
+    built, device, _policy = _guarded_chain(threshold=3, n=5)
+    built.device_revoked_by_guardians(
+        device.fingerprint, [SigningKey.generate()], forged=True
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.index == 3
+    assert excinfo.value.rule != "k-of-n quorum"
+    _names_the_deleted_authority(excinfo.value)
+
+
+def test_a_guardian_authority_revocation_with_a_full_quorum_no_longer_retires():
+    """Converted, and it is the one that changes meaning rather than message.
+
+    Three approvals against a published `threshold: 3` was the accepted chain
+    under Ruling 3 -- it retired the identifier and reported all three
+    approvals in `unverified`, which is to say it took the identity on
+    signatures that verified zero times. Under charter v1.5 it is refused, and
+    the device it named is still active on the chain that refused it.
+    """
+    built, device, _policy = _guarded_chain(threshold=3, n=5)
+    guardians = [SigningKey.generate() for _ in range(3)]
+    built.device_revoked_by_guardians(device.fingerprint, guardians, forged=True)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    _names_the_deleted_authority(excinfo.value)
+    before = verify_chain(built.blocks[:-1], key_set=built.key_set, subject=AIN)
+    assert before.active_devices == (device.fingerprint,)
+
+
+def test_a_policy_not_yet_effective_is_not_in_force():
+    """Converted. The pending-policy chain is refused for the authority now.
+
+    `policy_in_force`'s no-skew boundary is charter v1.5 section 9 and is still
+    enforced -- on `rebind`, which is its only caller. See
+    `test_a_rebind_against_a_policy_not_yet_effective_is_refused`.
+    """
+    built, device = _one_device_chain()
+    later = _shift(built.clock, 7 * 24 * 3600)
+    built.guardian_policy(1, threshold=1, n=1, effective_at=later)
+    built.device_revoked_by_guardians(
+        device.fingerprint, [SigningKey.generate()], forged=True
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    _names_the_deleted_authority(excinfo.value)
+
+
+def test_a_policy_effective_at_the_instant_is_in_force():
+    """Converted. The instant-boundary chain, which used to be accepted.
+
+    The predicate it exercised -- inclusive at `effective_at == ts` -- is
+    asserted directly against `_ChainState.policy_in_force` here, because no
+    `device_revoked` block reaches it any more and a rule with no test is a
+    rule the next round deletes.
+    """
+    built, device = _one_device_chain()
+    at = built.tick()
+    built.guardian_policy(1, at, threshold=1, n=1, effective_at=at)
+    built.device_revoked_by_guardians(
+        device.fingerprint, [SigningKey.generate()], ts=at, forged=True
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    _names_the_deleted_authority(excinfo.value)
+
+    state = ledger_mod._ChainState()
+    state.policies.append(
+        ledger_mod.GuardianPolicy(
+            policy_seq=1,
+            policy_hash=hashlib.sha256(b"policy 1").hexdigest(),
+            threshold=1,
+            n=1,
+            effective_at=at,
+            recovery_id="policy-1",
+            index=2,
+        )
+    )
+    assert state.policy_in_force(at) is not None
+    assert state.policy_in_force(_shift(at, -1)) is None
+
+
+def test_the_policy_in_force_is_the_highest_sequence_that_has_taken_effect():
+    """Converted. Two policies, the higher one pending, and no `device_revoked`.
+
+    The chain keeps both `guardian_policy` blocks and drops the revocation that
+    used to demonstrate which one governed. What it now asserts is the verdict:
+    `policy_seq` reports the highest published sequence and
+    `guardian_policy` reports the one actually in force at the tip, and they
+    disagree -- which is the distinction `ChainVerdict` carries two members to
+    make, and which survives Ruling 5 untouched.
+    """
+    built, _device = _one_device_chain()
+    built.guardian_policy(1, threshold=1, n=1)
+    pending_from = _shift(built.clock, 7 * 24 * 3600)
+    built.guardian_policy(2, threshold=5, n=5, effective_at=pending_from)
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.policy_seq == 2
+    assert verdict.guardian_policy is not None
+    assert verdict.guardian_policy.policy_seq == 1
+
+
+# -- A-2: a rebind proves its quorum against the policy in force ------------
+
+
+def test_a_rebind_names_the_policy_the_chain_published():
+    """N2: a `policy_hash` no block on this chain ever published."""
+    built, _device, _policy = _guarded_chain(threshold=3, n=5)
+    request = built.rebind_requested("recovery-n2")
+    built.rebind(
+        "recovery-n2",
+        [SigningKey.generate()],
+        request=request,
+        policy_hash=hashlib.sha256(b"a commitment nobody published").hexdigest(),
+        threshold=1,
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert "policy_hash" in excinfo.value.message
+
+
+def test_a_rebind_with_a_matching_hash_and_a_lowered_threshold_is_refused():
+    """The block's own `threshold` is not evidence for the quorum it needs."""
+    built, _device, policy = _guarded_chain(threshold=3, n=5)
+    request = built.rebind_requested("recovery-low")
+    built.rebind(
+        "recovery-low",
+        [SigningKey.generate()],
+        request=request,
+        policy_hash=policy["detail"]["policy_hash"],
+        threshold=1,
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert "threshold" in excinfo.value.message
+
+
+def test_a_rebind_meets_the_published_threshold():
+    """Two approvals against a published `threshold: 3`.
+
+    This one is refused before any chain state exists: `_check_rebind`'s
+    self-consistency count sees `2 < 3` at construction, which is the cheap
+    rejection Ruling 4 deliberately keeps. It therefore passes against the
+    unrepaired tree too, and it is recorded as a pin rather than claimed as a
+    regression. The quorum rule that needs the chain is the one the test above
+    exercises, where the block's own numbers agree with each other and
+    disagree with the policy the chain published.
+    """
+    built, _device, policy = _guarded_chain(threshold=3, n=5)
+    request = built.rebind_requested("recovery-two")
+    with pytest.raises(ChainError) as excinfo:
+        built.rebind(
+            "recovery-two",
+            [SigningKey.generate(), SigningKey.generate()],
+            request=request,
+            policy_hash=policy["detail"]["policy_hash"],
+            threshold=3,
+        )
+    assert excinfo.value.rule == "k-of-n quorum"
+
+
+def test_a_rebind_on_a_chain_with_no_policy_is_refused():
+    """Absence of the deciding input is a refusal, never the permissive answer."""
+    built, _device = _one_device_chain()
+    request = built.rebind_requested("recovery-none")
+    built.rebind(
+        "recovery-none",
+        [SigningKey.generate()],
+        request=request,
+        policy_hash=hashlib.sha256(b"whatever").hexdigest(),
+        threshold=1,
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert "no guardian policy in force" in excinfo.value.message
+
+
+def test_a_rebind_against_a_policy_not_yet_effective_is_refused():
+    """Charter v1.5 section 9: `effective_at <= ts`, inclusive, with NO skew.
+
+    The policy is published a week ahead of the block that would exercise it.
+    `rebind` is the only caller of `policy_in_force` left after Ruling 5, so
+    the no-skew boundary the charter rules on is exercised here or nowhere.
+    """
+    built, _device = _one_device_chain()
+    pending_from = _shift(built.clock, 7 * 24 * 3600)
+    policy = built.guardian_policy(
+        1, threshold=1, n=1, effective_at=pending_from
+    )
+    request = built.rebind_requested("recovery-pending")
+    built.rebind(
+        "recovery-pending",
+        [SigningKey.generate()],
+        request=request,
+        policy_hash=policy["detail"]["policy_hash"],
+        threshold=1,
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert "no guardian policy in force" in excinfo.value.message
+
+
+def test_a_rebind_against_the_policy_in_force_is_accepted():
+    """Guards the new code path: everything matching, a full quorum."""
+    built, device, policy = _guarded_chain(threshold=3, n=5)
+    request = built.rebind_requested("recovery-ok")
+    new_root = built.rebind(
+        "recovery-ok",
+        [SigningKey.generate() for _ in range(3)],
+        request=request,
+        policy_hash=policy["detail"]["policy_hash"],
+        threshold=3,
+    )
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.generation == 2
+    assert verdict.root_key == new_root.public_key
+    assert verdict.devices == {}
+    assert verdict.open_recoveries == ()
+
+
+def test_a_rebind_may_carry_its_own_recovery_timeline_effective_at():
+    """`rebind.effective_at` is `quorum_at + 72 h`, not the policy's instant.
+
+    Charter section 10.5.2 fixes `effective_at = quorum_at + 259200`, and the
+    published chain's `rebind` carries an `effective_at` two months after its
+    policy's. The two members share a name and nothing else, so the policy
+    check MUST NOT compare them -- see the note in `_state_rebind`.
+    """
+    built, _device, policy = _guarded_chain(threshold=2, n=3)
+    request = built.rebind_requested("recovery-timeline")
+    quorum_at = built.tick()
+    executed_at = _shift(quorum_at, 72 * 3600)
+    built.clock = executed_at
+    built.rebind(
+        "recovery-timeline",
+        [SigningKey.generate() for _ in range(2)],
+        request=request,
+        policy_hash=policy["detail"]["policy_hash"],
+        threshold=2,
+        ts=executed_at,
+    )
+    tail = built.blocks[-1]["detail"]
+    assert tail["effective_at"] != policy["detail"]["effective_at"]
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.generation == 2
+
+
+def test_a_rebind_restates_the_requested_at_the_chain_published():
+    """The sweep's own find: `requested_at` was restated and never compared.
+
+    `_close_recovery` has always returned the `requested_at` the
+    `rebind_requested` block published and `_state_rebind` discarded it, so the
+    executing block could name a different instant than the one the chain
+    opened -- the same shape as the threshold, one member over. Charter section
+    9.5's reason applies verbatim: a value the issuer would restate is a value
+    the issuer could restate differently.
+    """
+    built, _device, policy = _guarded_chain(threshold=2, n=3)
+    request = built.rebind_requested("recovery-drift")
+    moved = dict(request["detail"])
+    moved["requested_at"] = _shift(moved["requested_at"], -3600)
+    built.rebind(
+        "recovery-drift",
+        [SigningKey.generate() for _ in range(2)],
+        request={"detail": moved},
+        policy_hash=policy["detail"]["policy_hash"],
+        threshold=2,
+    )
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert "requested_at" in excinfo.value.message
+
+
+# -- A-3: a login may not name a device the chain has revoked ---------------
+
+
+def test_a_login_block_may_not_name_a_revoked_device():
+    """N4: a record the chain contradicts, which `verify_chain` rejects."""
+    built, device = _one_device_chain()
+    built.device_revoked(
+        device.fingerprint, built.root_key, built.root_key.fingerprint
+    )
+    built.login(device.fingerprint)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert excinfo.value.index == 3
+    assert "after it was revoked" in excinfo.value.message
+    assert excinfo.value.rule == "a revoked device key authorizes nothing"
+
+
+def test_a_login_naming_a_device_the_chain_never_introduced_says_so():
+    """The two messages stay distinct: an operator needs to know which chain."""
+    built, _device = _one_device_chain()
+    built.login(SigningKey.generate().fingerprint)
+    with pytest.raises(ChainError) as excinfo:
+        verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert "without an attestation" in excinfo.value.message
+
+
+def test_a_login_by_a_device_carrying_only_an_advisory_is_still_accepted():
+    """An issuer advisory retires nothing, so it cannot bar a login either."""
+    built, device = _one_device_chain()
+    built.advisory_revoked(device.fingerprint)
+    built.login(device.fingerprint)
+    verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+    assert verdict.active_devices == (device.fingerprint,)

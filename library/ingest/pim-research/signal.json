@@ -1,0 +1,473 @@
+{
+  "topic": "signal-protocol",
+  "source_file": "C:/Users/pirat/Desktop/paper/research/01-signal-x3dh-double-ratchet.md",
+  "pages": [
+    {
+      "space": "agents/claude",
+      "slug": "references/signal-protocol-suite-notes",
+      "type": "Reference",
+      "title": "Signal protocol suite: X3DH, PQXDH, Double Ratchet, Sesame — research notes",
+      "description": "The source material behind the Signal-family answers: exact formulas, spec-stated limitations, safety-number byte layout, and the papers — so re-verification compares against this instead of re-crawling.",
+      "body": "Research notes taken 2026-08-05 from the Signal Specifications and the academic\nliterature, as input to the AIDA identity/PIM paper. **These notes describe\nSignal, not AIDA.** They exist so that the answers built on them can be\nre-verified by comparing against this page rather than crawling the sources\nagain.\n\nAnswers built on these notes:\n[do we write our own ratchet](/agents/claude/answers/why-we-do-not-write-our-own-ratchet) ·\n[what the Double Ratchet guarantees](/agents/claude/answers/what-the-double-ratchet-actually-guarantees) ·\n[how the first shared secret is derived](/agents/claude/answers/how-the-first-shared-secret-is-derived) ·\n[binding a key to the right person](/agents/claude/answers/what-stops-a-key-being-bound-to-the-wrong-person) ·\n[why verification sits on the card](/agents/claude/answers/why-fingerprint-verification-sits-on-the-card) ·\n[what an audited ratchet does not cover](/agents/claude/answers/does-an-audited-ratchet-cover-the-whole-app) ·\n[why the root key never does DH](/agents/claude/answers/why-our-root-key-never-does-diffie-hellman) ·\n[vodozemac is not literally Signal](/agents/claude/answers/is-vodozemac-the-same-as-the-signal-protocol)\n\n---\n\n## 1. X3DH — Extended Triple Diffie-Hellman\n\nSpec: <https://signal.org/docs/specifications/x3dh/> (rev. 2016-11-04).\n\n### Key types\n\n| Key | Lifetime | Role |\n|---|---|---|\n| `IK` | long-term | Identity key, one per party (`IK_A`, `IK_B`). Curve25519/Curve448. |\n| `SPK` | medium-term, rotated | Signed prekey, signed by `IK`. |\n| `OPK` | single use | One-time prekeys, uploaded in bulk; the server hands out one per initiating session and discards it. |\n| `EK` | one protocol run | Alice's fresh ephemeral key pair. |\n\n### Derivation\n\nWithout a one-time prekey (Bob's OPKs exhausted or withheld):\n\n```\nDH1 = DH(IK_A, SPK_B)\nDH2 = DH(EK_A, IK_B)\nDH3 = DH(EK_A, SPK_B)\nSK  = KDF(DH1 || DH2 || DH3)\n```\n\nWith a one-time prekey (the normal case):\n\n```\nDH4 = DH(EK_A, OPK_B)\nSK  = KDF(DH1 || DH2 || DH3 || DH4)\n```\n\nThe spec assigns duties to the terms: DH1 and DH2 supply mutual authentication,\nDH3 and DH4 supply forward secrecy. Authentication and forward secrecy come from\ndifferent terms, so losing one property does not silently cost the other.\n\n### KDF\n\n`KDF(KM)` is 32 bytes of HKDF output where the input key material is `F || KM`.\n`F` is a domain-separation prefix of 32 bytes of `0xFF` for X25519 (57 bytes for\nX448). The HKDF salt is a zero-filled string the length of the hash output; the\ninfo parameter is an application-specific string.\n\n### Associated data\n\n```\nAD = Encode(IK_A) || Encode(IK_B)\n```\n\nAD is passed to the AEAD protecting Alice's first ciphertext, binding that\nmessage to both parties' long-term identities. The spec explicitly allows\nappending further identifying information (usernames, certificates) to AD.\n\n### Initial message and prekey bundle\n\nAlice sends `IK_A`, `EK_A`, identifiers for which SPK/OPK she used, and an AEAD\nciphertext keyed from `SK` with `AD` as associated data. The server returns\nBob's prekey bundle: `IK_B`, `SPK_B`, `Sig(IK_B, Encode(SPK_B))`, and optionally\none `OPK_B`. The signature is XEdDSA\n(<https://signal.org/docs/specifications/xeddsa/>) and is what lets Alice check\nthe signed prekey belongs to Bob's long-term identity.\n\n### Limitations the spec itself states\n\n- **Replay of no-OPK messages.** An initial message that used no one-time prekey\n  can be replayed and Bob will accept it, re-deriving the same `SK`. The\n  mitigation is delegated: any post-X3DH protocol must randomise the encryption\n  key before Bob sends encrypted data. The Double Ratchet does this.\n- **OPK depletion.** An attacker can drain the pool by repeatedly fetching\n  bundles; servers should rate-limit. Once OPKs run out, forward secrecy for\n  `SK` falls back to depending on the signed prekey's lifetime.\n- **Malicious server.** Untrusted for confidentiality, but it can degrade\n  availability and selectively withhold one-time prekeys.\n- **Identity misbinding (the \"Charlie\" attack).** An attacker presents Bob's\n  identity-key fingerprint to Alice as his own. X3DH cannot detect this; it needs\n  out-of-band comparison or a trusted issuer of identity bindings.\n- **No authentication without out-of-band verification.** X3DH proves the DH\n  terms are mutually consistent, not that a key belongs to a particular person.\n\n## 2. PQXDH — the post-quantum extension\n\nSpec: <https://signal.org/docs/specifications/pqxdh/> (2023).\n\nMotivation is harvest-now-decrypt-later: a recorded classical transcript could be\nopened once a cryptographically relevant quantum computer exists.\n\nNew material: `PQSPK_B` (signed last-resort post-quantum prekey, a KEM public\nkey), `PQOPK_B` (one-time post-quantum prekeys), and `CT`/`SS` — the KEM\nciphertext Alice produces and the shared secret it encapsulates. Recommended KEM\nparameter: **CRYSTALS-Kyber-1024**.\n\n```\nSK = KDF(DH1 || DH2 || DH3 || SS)          # no classical one-time prekey\nSK = KDF(DH1 || DH2 || DH3 || DH4 || SS)   # with one\n```\n\n`DH1..DH4` are unchanged. `SS` is concatenated as an extra KDF input — the\ngeneral hybrid pattern: add the post-quantum term, never replace the classical\nones, so the result is at least as strong as the classical construction if the\nKEM is later broken.\n\n**Load-bearing limitation, stated by the spec:** PQXDH still relies on the\nhardness of the discrete log problem for mutual authentication. Only\nconfidentiality gets post-quantum protection. Against an adversary that already\nholds a quantum computer, the authentication guarantees collapse; the spec calls\npost-quantum authentication for this protocol shape an open research problem.\n\n## 3. Double Ratchet\n\nSpec: <https://signal.org/docs/specifications/doubleratchet/> (rev. 2016-11-20).\n\nTwo nested ratchets. A **DH ratchet** (coarse, per turn of the conversation)\nreplaces the root key and reseeds both chain keys whenever a new ratchet public\nkey arrives. **Symmetric-key KDF chains** (fine, per message) derive one message\nkey per message without a fresh DH each time, which is what makes rapid\nback-and-forth practical.\n\n### KDF-chain properties\n\n- **Resilience** — outputs look random to an adversary without the KDF key, even\n  one that controls the KDF inputs.\n- **Forward security** — past outputs stay random after the current KDF key\n  leaks.\n- **Break-in recovery** — future outputs become random again *provided future\n  inputs carry sufficient entropy*. A symmetric chain cannot self-heal on its\n  own; only re-seeding with fresh DH output does that.\n\n### State\n\n`DHs`/`DHr` (own/remote ratchet DH key pairs), `RK` (32-byte root key),\n`CKs`/`CKr` (32-byte sending/receiving chain keys), `Ns`/`Nr` (message counters),\n`PN` (length of the previous sending chain), `MKSKIPPED` (map of stored\nout-of-order message keys, keyed by `(DH public key, message number)`).\n\nRoot-chain update on init and on a DH ratchet step:\n\n```\nstate.RK, state.CKs = KDF_RK(SK, DH(state.DHs, state.DHr))\n```\n\nFull DH ratchet step on receiving a message carrying a new DH public key:\n\n```python\ndef DHRatchet(state, header):\n    state.PN  = state.Ns\n    state.Ns  = 0\n    state.Nr  = 0\n    state.DHr = header.dh\n    state.RK, state.CKr = KDF_RK(state.RK, DH(state.DHs, state.DHr))\n    state.DHs = GENERATE_DH()\n    state.RK, state.CKs = KDF_RK(state.RK, DH(state.DHs, state.DHr))\n```\n\nThe ping-pong matters: each side generates a fresh key pair on its turn, so the\ntwo DH computations in a turn use different key pairs, producing entropy neither\nside can predict alone.\n\n- `KDF_RK(rk, dh_out)` -> (new 32-byte root key, new 32-byte chain key).\n  Recommended: HKDF with SHA-256/512, root key as salt, DH output as IKM.\n- `KDF_CK(ck)` -> (new 32-byte chain key, 32-byte message key). Recommended:\n  HMAC-SHA-256/512 over two different constants.\n\nPer-message sending step:\n\n```python\ndef RatchetSendKey(state):\n    state.CKs, mk = KDF_CK(state.CKs)\n    Ns = state.Ns\n    state.Ns += 1\n    return Ns, mk\n```\n\n### Header and skipped messages\n\nEvery header carries `dh` (sender's current ratchet public key), `pn` (message\ncount of the sender's previous sending chain) and `n` (message number in the\ncurrent chain). That is the whole mechanism for reconciling out-of-order and\nskipped messages without a side channel.\n\n```python\ndef SkipMessageKeys(state, until):\n    if state.Nr + MAX_SKIP < until:\n        raise Error()\n    if state.CKr != None:\n        while state.Nr < until:\n            state.CKr, mk = KDF_CK(state.CKr)\n            state.MKSKIPPED[state.DHr, state.Nr] = mk\n            state.Nr += 1\n```\n\nSkipped keys are cached by `(DH public key, N)`, consumed on late delivery, then\ndeleted; implementations also expire them on a timeout. `MAX_SKIP` (spec example:\n1000) exists only to bound the DoS surface of an attacker claiming a huge skip.\n\n### Recommended instantiation\n\n`GENERATE_DH()`: Curve25519 or Curve448. `DH()`: X25519 or X448. `KDF_RK`: HKDF.\n`KDF_CK`: HMAC. AEAD: CBC-HMAC or SIV mode.\n\n## 4. Identity keys, TOFU and safety numbers\n\n### The identity key is dual-use in Signal\n\n`IK` is a single Curve25519 key pair doing two cryptographic jobs: signing (Bob's\n`IK_B` signs his SPK via XEdDSA) and key agreement (the same `IK` is a direct\ninput to DH1/DH2). XEdDSA was purpose-built to make one Curve25519 key pair safe\nin both roles, so within Signal this is a considered choice rather than a defect.\n\nEphemeral keys (`EK`, and the ratchet keys inside the Double Ratchet) carry no\nidentity meaning. They exist to inject fresh non-reused randomness into each DH,\nwhich is what supplies forward secrecy, and are discarded once superseded.\n\n### Trust on first use\n\nSignal has no certificate authority and no built-in binding from an identity key\nto a real-world person beyond the server's word at registration. The first key a\nclient sees for a contact is trusted implicitly; a later change raises a\nhistorically non-blocking warning. This is exactly the misbinding gap X3DH's own\nspec flags.\n\n### Safety numbers — construction\n\nPer-identity fingerprint:\n\n```\ninput = version (2 bytes, big-endian)\n      || pub_key (33 bytes: 1-byte type + 32-byte key)\n      || stable_id\nmd    = SHA-512(input), iterated 5200 times\n```\n\nSix 5-byte chunks are read from the final 64-byte digest at offsets\n0, 5, 10, 15, 20, 25, each as a big-endian integer reduced mod 100000 and\nzero-padded to 5 digits:\n\n```python\ndigits = [int.from_bytes(md[5*i : 5*i+5], \"big\") % 100000 for i in range(6)]\n```\n\nThat gives a 30-digit per-identity number. The displayed **safety number** is the\nsorted concatenation of both parties' 30-digit fingerprints — 60 digits shown as\n12 groups of 5.\n\nThe 5200 SHA-512 iterations are a deliberate slow-hash step against brute-forcing\nvanity fingerprints. `stable_id` binds the fingerprint to the account identifier\n(historically the phone number) as well as the key, so the same key under two\naccounts produces different fingerprints.\n\nSignal's stated rationale for the 2016 redesign: base-10 rather than hex because\ndigits are easy to localise, visually and audibly distinct, and shorter to\ncompare; one combined per-conversation number instead of the previous four\nseparate fingerprints/QR codes, because usability testing of the old scheme\nproduced false positives, false negatives and low success rates, and users\nstruggled to understand the mechanics. Signal later removed phone numbers from\nthe QR payload after users were found to be inadvertently publishing them.\n\nByte-level layout from Kirsch's reverse-engineering write-up; the rationale\nand the UX history from Signal's own blog post.\n\n## 5. Sesame — multi-device session management\n\nSpec: <https://signal.org/docs/specifications/sesame/> (2017).\n\nEach device keeps, per remote user, a **UserRecord** holding one **DeviceRecord**\nper remote device. Sending to a user means encrypting a copy of the plaintext\nunder every non-stale DeviceRecord's active session and fanning all copies out,\nbatched with device IDs, through the server's per-device mailboxes.\n\nSesame supports two identity-key models and leaves the choice to the application:\n**per-user** (all of a user's devices share one identity key pair) and\n**per-device** (each device has its own; the user's identity is the *set* of\ndevice keys). Signal uses the per-device model — there is no user-level signing\nkey certifying device keys the way a CA root would.\n\nEach DeviceRecord has one active session plus an ordered list of inactive ones.\nA message received on an inactive session promotes that session to active.\nRecords for deleted users or devices are marked stale, kept only long enough to\ndecrypt in-flight messages, and deleted after `MAXLATENCY` following a full\nmailbox fetch. When both sides initiate simultaneously it can take a few\nexchanged messages before Sesame converges on one matching pair of sessions.\n\nLimitations the spec calls out:\n\n- **Authentication is somebody else's job.** Sesame relies on users to\n  authenticate identity public keys with their correspondents. It is pure\n  session-state bookkeeping over whatever trust model the app supplies.\n- **Clocks.** Devices need to measure elapsed time, not agree on wall-clock time,\n  but unreliable clocks risk premature deletion or unbounded retention.\n- **No cryptographic device-compromise recovery.** Recovery requires replacing\n  the device and its identity key pair and notifying every correspondent of the\n  new public key. There is no protocol-level revocation or re-keying ceremony.\n- **Partial delivery.** Fan-out to N devices is not atomic.\n- **Storage growth.** Implementations must bound DeviceRecords per user and\n  sessions per device.\n\n## 6. The literature\n\n### 6.1 Formal analysis of the core — clean, but bounded\n\nCohn-Gordon, Cremers, Dowling, Garratt and Stebila, *A Formal Security Analysis\nof the Signal Messaging Protocol*, IEEE EuroS&P 2017; journal version\n*J. Cryptology* 33, 1914-1983 (2020), DOI 10.1007/s00145-020-09360-1; preprint\n<https://eprint.iacr.org/2016/1013>.\n\nThey model X3DH + Double Ratchet as a multi-stage authenticated key exchange with\na tree-structured rather than linear sequence of stages, in order to capture\nratcheting, and prove the standard AKE properties including the forward secrecy\nand post-compromise (\"future\") secrecy Signal claims. Their public summary:\n\"We have found no major flaws in the design.\"\n\nScope caveat that matters: the result covers the abstract protocol extracted from\nthe implementation — the cryptographic core — not enrollment, device linking or\nserver-side identity resolution.\n\n### 6.2 Unknown key-share\n\nSeveral works note that the core protocol considered alone does not by itself\nprevent unknown-key-share attacks, where two honest parties agree on a key while\nat least one is wrong about who they are talking to, and that this must be\nprevented a layer above — for instance by the AD binding in §1, or by verified\nidentity binding at enrollment. A 2024 treatment using logic of events theory\nreaches the same conclusion formally\n(<https://www.nature.com/articles/s41598-024-71666-y>).\n\n### 6.3 \"Attack on the Cloned\" — nobody performs the verification step\n\narXiv:2410.16098, *Defending Against Attack on the Cloned: In-Band Active\nMan-in-the-Middle Detection for the Signal Protocol*.\n\nThreat model: an active man-in-the-middle who additionally gets one-time access\nto all of a client's secrets (a cloned or compromised device). The core\nobservation is sociotechnical rather than cryptographic — user awareness is very\npoor when it comes to authenticating keys in messaging apps, so manual\nsafety-number comparison, while cryptographically sufficient, is not behaviourally\nrelied on, and an MITM enabled by key compromise persists undetected. Their fix\nmoves detection in-band: server-assisted monitoring of client-key fingerprint\nchanges across the ratchet, instead of depending on a manual out-of-band ritual.\n\n### 6.4 \"Signal Lost (Integrity)\" (2026) — the app is bigger than the protocol\n\nIACR ePrint 2026/484, *Signal Lost (Integrity): The Signal App is More than the\nSum of its Protocols*, published 2026-03-09; responsibly disclosed and fixed\nbefore publication.\n\nTwo practical integrity breaks, both letting a malicious server inject arbitrary\nmessages into encrypted 1:1 conversations. Neither is a break of X3DH or the\nDouble Ratchet; both are integration bugs in how the core protocol is wired into\nthe rest of the application.\n\n1. **Username / PNI-ACI identity resolution** (Android and Desktop). Signal's\n   2022 move to username-based identity, layered over the older phone-number\n   identity, introduced a resolution step between the two identifier systems that\n   a malicious server could exploit to inject messages. The attack does raise a\n   safety-number-change alert — but the safety number itself is still technically\n   correct if the victim checks it, a deceptive near-miss that undermines the\n   verification ritual.\n2. **Sealed Sender** (Android). More severe and undetectable: missing key checks\n   and loss of context when cryptographic processing is spread across several\n   software components. Present since Sealed Sender shipped in 2018, affecting\n   1:1 and group conversations.\n\nThe authors' conclusion: formal analyses correctly clear the core protocols, but\nreal integrity guarantees depend on features that are poorly documented and have\nescaped formal analysis, at the integration layer.\n\n## 7. Caution on the adopted implementation\n\nAIDA has committed to **vodozemac** (Matrix's Rust Olm/Megolm), not `libsignal`.\nOlm is a parallel construction by the Matrix team — its own triple-DH prekey\nhandshake and its own Double-Ratchet-style symmetric/DH ratchet — not a\nreimplementation of the Signal specifications above. The *ratchet mechanics* in\n§3 are the same family and safe to cite as the conceptual and mathematical basis\nfor what vodozemac provides. Exact wire formats, KDF labels and the handshake\nterm list (`DH1..DH4`) must **not** be asserted as literally true of\nvodozemac/Olm on the strength of these notes, whose material is Signal's\nspecifications and not Olm's.\n\nMegolm, vodozemac's group ratchet, is a different sender-key construction again\nand is unrelated to Sesame — Sesame is a per-device pairwise session manager, not\na group protocol. Nothing in §5 should be assumed to carry over to a future group\nmessaging decision.\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "signal",
+        "x3dh",
+        "double-ratchet",
+        "pqxdh",
+        "sesame",
+        "pim",
+        "research-notes"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "https://signal.org/docs/specifications/x3dh/",
+          "title": "The X3DH Key Agreement Protocol (Signal Specifications)",
+          "last_modified": "2016-11-04"
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/pqxdh/",
+          "title": "PQXDH Key Agreement Protocol (Signal Specifications)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/doubleratchet/",
+          "title": "The Double Ratchet Algorithm (Signal Specifications)",
+          "last_modified": "2016-11-20"
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/xeddsa/",
+          "title": "The XEdDSA and VXEdDSA Signature Schemes (Signal Specifications)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/sesame/",
+          "title": "The Sesame Algorithm: Session Management for Asynchronous Message Encryption",
+          "last_modified": null
+        },
+        {
+          "resource": "https://eprint.iacr.org/2016/1013",
+          "title": "Cohn-Gordon et al., A Formal Security Analysis of the Signal Messaging Protocol (EuroS&P 2017; J. Cryptology 33:1914-1983, 2020)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://www.nature.com/articles/s41598-024-71666-y",
+          "title": "Formal analysis of Signal protocol based on logic of events theory (Scientific Reports, 2024)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://arxiv.org/abs/2410.16098",
+          "title": "Defending Against Attack on the Cloned: In-Band Active Man-in-the-Middle Detection for the Signal Protocol",
+          "last_modified": null
+        },
+        {
+          "resource": "https://eprint.iacr.org/2026/484",
+          "title": "Signal Lost (Integrity): The Signal App is More than the Sum of its Protocols (IACR ePrint 2026/484)",
+          "last_modified": "2026-03-09"
+        },
+        {
+          "resource": "https://signal.org/blog/safety-number-updates/",
+          "title": "Safety number updates (Signal Blog)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://kirschju.re/posts/deriving-safety-numbers-from-signal-ed25519-keys/",
+          "title": "Kirsch, J. — Deriving Safety Numbers from Signal Ed25519 Keys",
+          "last_modified": null
+        }
+      ],
+      "questions": []
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-we-do-not-write-our-own-ratchet",
+      "type": "Answer",
+      "title": "Do we write our own ratchet, or adopt one?",
+      "description": "We adopt: the ratchet family already carries a formal security proof that does not transfer to anything we write ourselves.",
+      "body": "**No.** We adopt a maintained implementation of the Double Ratchet family and\nwrite none of it ourselves. This is a standing rule in `docs/pim/crypto.md` and\nthe research reinforces it from two directions.\n\n**The math is already independently verified, and only if you use it unmodified.**\nCohn-Gordon, Cremers, Dowling, Garratt and Stebila modelled X3DH plus the Double\nRatchet as a multi-stage authenticated key exchange with a tree-structured\nsequence of stages — the structure needed to capture ratcheting at all — and\nproved the forward secrecy and post-compromise security Signal claims. Their\nsummary of the result: \"We have found no major flaws in the design.\" That\nclearance transfers to us for free when we adopt the construction, and does not\ntransfer at all to a state machine we wrote ourselves.\n\n**The parts that break in practice are not the math.** The Double Ratchet state\nmachine has been formally analysed and *still* shipped inside an application that\nhad two message-injection bugs in 2026 — in the glue around it, not in it. See\n[what an audited ratchet does not cover](/agents/claude/answers/does-an-audited-ratchet-cover-the-whole-app).\nOur engineering effort belongs in that glue, where nobody has proved anything on\nour behalf.\n\n**What \"adopting\" specifically means here.** vodozemac, compiled to WASM for the\nwallet. That choice, and its caveats, are covered separately in\n[is vodozemac the same as the Signal protocol](/agents/claude/answers/is-vodozemac-the-same-as-the-signal-protocol) —\nthe short version is that it is the same family of construction, not a literal\nimplementation of Signal's specs, and the paper has to say so precisely.\n\nThe things that are genuinely ours to design and get right are the enrollment and\nclaim flow, the AIN-to-device resolution, the ledger, and the trust plumbing.\nNone of those come in the library.\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "pim",
+        "messaging",
+        "decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/signal-protocol-suite-notes",
+          "title": "Signal protocol suite — research notes",
+          "last_modified": "2026-08-05"
+        },
+        {
+          "resource": "https://eprint.iacr.org/2016/1013",
+          "title": "Cohn-Gordon et al., A Formal Security Analysis of the Signal Messaging Protocol (EuroS&P 2017; J. Cryptology 33:1914-1983, 2020)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/doubleratchet/",
+          "title": "The Double Ratchet Algorithm (Signal Specifications)",
+          "last_modified": "2016-11-20"
+        },
+        {
+          "resource": "https://eprint.iacr.org/2026/484",
+          "title": "Signal Lost (Integrity): The Signal App is More than the Sum of its Protocols (IACR ePrint 2026/484)",
+          "last_modified": "2026-03-09"
+        }
+      ],
+      "questions": [
+        "do we need to write our own encryption?",
+        "should we implement the double ratchet ourselves?",
+        "can we roll our own ratchet?",
+        "do we have to build the crypto for messaging?",
+        "why are we using a crypto library instead of writing it",
+        "is it ok to hand-roll the key exchange"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-the-double-ratchet-actually-guarantees",
+      "type": "Answer",
+      "title": "What does the Double Ratchet actually guarantee — and what does it not?",
+      "description": "Forward secrecy, post-compromise self-healing and resilience, each with the condition attached; identity, metadata and the surrounding app are out of scope.",
+      "body": "Three properties, and each has a condition attached.\n\n**Forward secrecy.** Compromising the current keys does not open past messages.\nEach message key is derived from a chain key by `KDF_CK(ck) -> (next chain key,\nmessage key)` and the previous chain key is destroyed, so a chain only runs\nforward. The symmetric ratchet alone does not achieve this against a full\ncompromise: the spec is explicit that an attacker who steals a party's sending\nand receiving chain keys can compute all *future* message keys from them, which\nis exactly why the symmetric ratchet is combined with a DH ratchet.\n\n**Post-compromise security (self-healing, also called break-in recovery).** An\nattacker who briefly compromises a device learns the current ratchet private key,\nbut that key is eventually replaced. Once it is, the DH between the new ratchet\nkey pairs produces an output the attacker does not know, and the conversation\nbecomes secret again. The condition: this only works if future inputs carry fresh\nentropy — that is, if the peer actually performs a DH ratchet step by sending a\nnew ratchet public key. A conversation where one side only ever receives does not\nheal.\n\n**Resilience.** Chain outputs are indistinguishable from random to anyone without\nthe KDF key, even an adversary who controls the KDF inputs.\n\nThe mechanism behind the second property is the ping-pong: on each ratchet turn a\nparty sets `state.DHr` from the incoming header, derives a receiving chain with\n`KDF_RK(state.RK, DH(state.DHs, state.DHr))`, then generates a *fresh* key pair\nand derives the sending chain from a second `KDF_RK` with the new pair. The two\nDH computations in one turn use different key pairs, so neither side alone\ndetermines the entropy.\n\n**What is not guaranteed.**\n\n- Nothing about *who* you are talking to. The ratchet protects a session between\n  two keys; binding a key to a person is a separate problem — see\n  [what stops a key being bound to the wrong person](/agents/claude/answers/what-stops-a-key-being-bound-to-the-wrong-person).\n- Nothing about metadata. The ratchet hides content, not who talks to whom.\n- Nothing about the application around it. The formal analysis covers the\n  abstract protocol extracted from the implementation, not enrollment, device\n  linking or server-side identity resolution — see\n  [what an audited ratchet does not cover](/agents/claude/answers/does-an-audited-ratchet-cover-the-whole-app).\n- Unbounded out-of-order tolerance. Skipped message keys are cached by\n  `(DH public key, N)` and `MAX_SKIP` (spec example: 1000) caps how many an\n  attacker can force a receiver to derive.\n\nFull state list, formulas and header fields are in\n[the research notes](/agents/claude/references/signal-protocol-suite-notes).\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "double-ratchet",
+        "messaging",
+        "forward-secrecy"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/signal-protocol-suite-notes",
+          "title": "Signal protocol suite — research notes",
+          "last_modified": "2026-08-05"
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/doubleratchet/",
+          "title": "The Double Ratchet Algorithm (Signal Specifications)",
+          "last_modified": "2016-11-20"
+        },
+        {
+          "resource": "https://eprint.iacr.org/2016/1013",
+          "title": "Cohn-Gordon et al., A Formal Security Analysis of the Signal Messaging Protocol (EuroS&P 2017; J. Cryptology 33:1914-1983, 2020)",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "what does the double ratchet actually guarantee?",
+        "what is forward secrecy in the double ratchet?",
+        "if someone steals my keys can they read my old messages?",
+        "what is post-compromise security?",
+        "how does the ratchet heal itself after a compromise?",
+        "what does end to end encryption not protect?",
+        "what is break-in recovery"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/how-the-first-shared-secret-is-derived",
+      "type": "Answer",
+      "title": "How is the first shared secret derived when one party is offline? (X3DH)",
+      "description": "The DH1..DH4 construction, the KDF and the associated data, and the handshake weaknesses the specification states about itself.",
+      "body": "X3DH lets Alice send Bob a first encrypted message while Bob is offline, by\ncombining three or four Diffie-Hellman outputs into one shared secret.\n\n**The keys.** `IK` is each party's long-term identity key. `SPK` is Bob's\nmedium-term signed prekey, rotated periodically and signed by `IK_B`. `OPK` is\none of a bulk-uploaded batch of one-time prekeys, handed out once by the server\nand then discarded. `EK` is a fresh ephemeral pair Alice generates per run.\n\n**The derivation.** Without a one-time prekey available:\n\n```\nDH1 = DH(IK_A, SPK_B)\nDH2 = DH(EK_A, IK_B)\nDH3 = DH(EK_A, SPK_B)\nSK  = KDF(DH1 || DH2 || DH3)\n```\n\nWith one, which is the normal case:\n\n```\nDH4 = DH(EK_A, OPK_B)\nSK  = KDF(DH1 || DH2 || DH3 || DH4)\n```\n\nThe split of duties is the design idea worth carrying: DH1 and DH2 provide mutual\nauthentication (they involve the long-term identity keys), DH3 and DH4 provide\nforward secrecy (they involve keys that are thrown away). Losing one property\ndoes not silently cost the other.\n\n`KDF` is 32 bytes of HKDF output over input key material `F || KM`, where `F` is\na domain-separation prefix of 32 bytes of `0xFF` for X25519 (57 for X448), the\nsalt is a zero-filled string the length of the hash output, and info is\napplication-specific. The first ciphertext is AEAD-protected with\n`AD = Encode(IK_A) || Encode(IK_B)` as associated data.\n\n**Known weaknesses of the handshake**, stated by the spec: a message sent without\na one-time prekey can be replayed (Bob re-derives the same `SK`, which is why any\npost-X3DH protocol must randomise the encryption key before Bob replies); an\nattacker can drain the one-time prekey pool, downgrading forward secrecy to\ndepend on the signed prekey's lifetime; and the server can withhold prekeys or\nbreak availability even though it cannot read anything.\n\nThe handshake proves the DH terms are mutually consistent. It does not prove a key\nbelongs to a particular person — see\n[what stops a key being bound to the wrong person](/agents/claude/answers/what-stops-a-key-being-bound-to-the-wrong-person).\nThe post-quantum variant of this same handshake is answered separately:\n[what PQXDH adds to X3DH](/agents/claude/answers/what-pqxdh-adds-to-x3dh).",
+      "tags": [
+        "identity",
+        "crypto",
+        "x3dh",
+        "messaging",
+        "key-agreement"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/signal-protocol-suite-notes",
+          "title": "Signal protocol suite — research notes",
+          "last_modified": "2026-08-05"
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/x3dh/",
+          "title": "The X3DH Key Agreement Protocol (Signal Specifications)",
+          "last_modified": "2016-11-04"
+        }
+      ],
+      "questions": [
+        "how do two people agree on a key when one of them is offline?",
+        "what is x3dh?",
+        "what are DH1 DH2 DH3 DH4?",
+        "how is the first shared secret derived?",
+        "what is a prekey bundle",
+        "how can someone message me before I come online?",
+        "what stops the server messing with the first message?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-pqxdh-adds-to-x3dh",
+      "type": "Answer",
+      "title": "Is Signal quantum safe? What PQXDH adds to X3DH",
+      "description": "PQXDH concatenates a KEM secret onto the classical DH terms; it protects confidentiality against a future quantum adversary and explicitly does not protect authentication.",
+      "shelf_life": "concept",
+      "tags": [
+        "identity",
+        "crypto",
+        "pqxdh",
+        "post-quantum",
+        "messaging",
+        "kem"
+      ],
+      "questions": [
+        "is signal quantum proof?",
+        "do we need post quantum crypto?",
+        "what does pqxdh add to x3dh?",
+        "will quantum computers break our messages?",
+        "should we worry about quantum computers yet?",
+        "what is harvest now decrypt later?",
+        "is post quantum encryption a solved problem?"
+      ],
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/signal-protocol-suite-notes",
+          "title": "Signal protocol suite — research notes",
+          "last_modified": "2026-08-05"
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/pqxdh/",
+          "title": "PQXDH Key Agreement Protocol (Signal Specifications)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/x3dh/",
+          "title": "The X3DH Key Agreement Protocol (Signal Specifications)",
+          "last_modified": null
+        }
+      ],
+      "body": "Half of it. PQXDH protects **confidentiality** against a future quantum adversary and\nexplicitly does not protect **authentication**, and the specification says so itself.\n\n## What it changes\n\nPQXDH is [X3DH](/agents/claude/answers/how-the-first-shared-secret-is-derived) with one extra\nterm. Bob also publishes KEM public keys — a signed last-resort `PQSPK_B` and one-time\n`PQOPK_B` — and Alice encapsulates to produce a ciphertext `CT` and a shared secret `SS`.\nThe recommended parameter is CRYSTALS-Kyber-1024. The Diffie-Hellman terms are untouched; `SS`\nis simply concatenated in:\n\n```\nSK = KDF(DH1 || DH2 || DH3 || DH4 || SS)\n```\n\nThat is the hybrid pattern to copy if we ever need post-quantum readiness: add the KEM term\n**alongside** the classical ones, never in place of them, so the result is at least as strong\nas the classical construction if the KEM later falls.\n\n## What it does not change\n\nMutual authentication still rests on the hardness of the discrete log problem. PQXDH defends\nagainst **harvest-now-decrypt-later** — an adversary recording ciphertext today to open\nonce a quantum computer exists — and not against an adversary who already has one. The\nspecification calls post-quantum authentication for this protocol shape an open research\nproblem.\n\nSo \"is it quantum safe?\" has two answers: confidentiality yes, once the KEM term is in;\nauthentication no, and nobody has a deployed answer for that yet.\n\n## What that means for us\n\nNothing has to be built now. The point to carry is the shape of the eventual migration: a\nconcatenated hybrid secret, not a replacement, and a written acknowledgement that identity\nbinding is the part post-quantum work does not yet cover. Claiming \"post-quantum\" without\nthat split would overclaim exactly where the specification is careful."
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/what-stops-a-key-being-bound-to-the-wrong-person",
+      "type": "Answer",
+      "title": "What stops a key being bound to the wrong person?",
+      "description": "Not the key agreement — identity misbinding and unknown key-share must be blocked above it, by the associated data and by verified enrollment.",
+      "body": "Nothing in the key-agreement math does. This is the single most important\nboundary to hold on to: X3DH proves the Diffie-Hellman terms are mutually\nconsistent, not that a key belongs to a particular person.\n\n**The attack has a name in the spec.** Identity misbinding, the \"Charlie\" attack:\nan attacker presents Bob's identity-key fingerprint to Alice as his own. The\ncryptography cannot detect it. The spec says that without out-of-band\nverification the parties receive no cryptographic guarantee about who they are\ncommunicating with. The related family, unknown key-share, is where two honest\nparties end up agreeing on a key while at least one is mistaken about the\ncounterparty; the literature's position is that the core protocol does not\nprevent it alone and that it must be prevented at a layer above — a conclusion a\n2024 logic-of-events treatment reaches formally.\n\n**Signal's two defences, and where each sits.**\n\n1. *In the protocol:* `AD = Encode(IK_A) || Encode(IK_B)` is passed to the AEAD\n   over the first message, so the ciphertext is cryptographically bound to both\n   long-term identities. The spec explicitly permits appending further\n   identifying information — usernames, certificates — to AD.\n2. *Outside the protocol:* trust on first use, plus manual safety-number\n   comparison. Signal has no certificate authority; the first key a client sees\n   for a contact is trusted implicitly and a later change raises a warning that\n   was historically non-blocking. In practice almost nobody performs the\n   comparison — see\n   [why fingerprint verification sits on the card](/agents/claude/answers/why-fingerprint-verification-sits-on-the-card).\n\n**What this means for us.** Two concrete consequences, both stronger than\nSignal's baseline.\n\n- Our enrollment is designed not to be trust-on-first-use. A key only enters a\n  card after a live signed proof over a single-use code delivered through the\n  enrolment channel (the Discord DM). That is closer to what a careful pair of\n  Signal users would do manually before trusting a key, except automated and\n  mandatory at issuance. Two caveats belong with that claim. The channel is not\n  actually verified in the current code — the node trusts whatever channel and\n  handle the caller asserts\n  ([what stops an AIN being rebound](/agents/claude/answers/what-stops-an-ain-being-rebound-to-a-new-key))\n  — and bootstrapping from nothing is still a first-contact problem in the\n  general case\n  ([what trust-on-first-use is](/agents/claude/answers/what-is-trust-on-first-use)).\n  The trust-model section of the paper should say explicitly that we do not do\n  what Signal does at enrollment, without overstating what is enforced today.\n- Whatever thin wrapper we put around the ratchet library for session\n  establishment must bind **both parties' AINs** into whatever it treats as\n  associated data or context — not just the raw device public keys. X3DH binds\n  identity keys into AD precisely to blunt misbinding and unknown key-share; our\n  identity is the AIN plus the ledger, not a bare key, so binding only the device\n  keys would leave the same gap AD exists to close. This is an implementation\n  requirement to carry into the crypto spec, not a citation.\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "trust-model",
+        "enrollment",
+        "pim"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/signal-protocol-suite-notes",
+          "title": "Signal protocol suite — research notes",
+          "last_modified": "2026-08-05"
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/x3dh/",
+          "title": "The X3DH Key Agreement Protocol (Signal Specifications)",
+          "last_modified": "2016-11-04"
+        },
+        {
+          "resource": "https://www.nature.com/articles/s41598-024-71666-y",
+          "title": "Formal analysis of Signal protocol based on logic of events theory (Scientific Reports, 2024)",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "how do I know a key really belongs to that person?",
+        "what is an unknown key share attack?",
+        "what is identity misbinding?",
+        "can someone impersonate another member?",
+        "what do we bind into the session so people cannot be impersonated?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-fingerprint-verification-sits-on-the-card",
+      "type": "Answer",
+      "title": "Why does verification sit on the card instead of a safety-number comparison?",
+      "description": "Because manual fingerprint comparison is a documented behavioural failure, and Signal has published its own two rounds of evidence for that.",
+      "body": "Because the cryptography of fingerprint verification is trivial and the failure\nmode is entirely behavioural — and that is documented, twice, by Signal itself\nand once by an attack paper.\n\n**What a safety number is.** Signal derives a per-identity fingerprint by\niterating SHA-512 5200 times over `version || pub_key || stable_id`, then reading\nsix 5-byte chunks from the 64-byte digest at offsets 0, 5, 10, 15, 20, 25, each\nreduced mod 100000, giving a 30-digit number. The safety number shown to a user\nis the sorted concatenation of both parties' 30-digit fingerprints: 60 digits in\n12 groups of 5. Exact byte layout is in\n[the research notes](/agents/claude/references/signal-protocol-suite-notes).\n\n**Signal's first attempt failed measurably.** The pre-2016 scheme showed four\nseparate fingerprints and QR codes. Signal's own account of the redesign says\nusability testing found people struggled to understand the mechanics, producing\nfalse positives, false negatives and low success rates. The replacement is one\ncombined per-conversation number, in base 10 rather than hex because digits are\neasy to localise, visually and audibly distinct, and shorter to compare. Signal\nalso later had to remove phone numbers from the QR payload after users were found\nto be inadvertently publishing them. A visible fingerprint is not sufficient;\nwhat made the second attempt better was usability testing.\n\n**And even a correct scheme is not used.** The \"Attack on the Cloned\" paper's\ncentral observation is sociotechnical: user awareness is very poor when it comes\nto authenticating keys in messaging apps, so an active man-in-the-middle who has\nhad one-time access to a client's secrets persists undetected, because the manual\ncomparison that would catch it is not something real users perform. Their\nproposed fix moves detection in-band — automatic monitoring of client-key\nfingerprint changes — rather than depending on the ritual.\n\n**A verification prompt can even mislead.** In the 2026 username/PNI-ACI\ninjection attack, the victim *does* get a safety-number-change alert, but the\nsafety number itself is still technically correct if they check it. A user who\nperforms the ritual correctly gets reassured by it.\n\n**So our design.** The fingerprint sits in the roster and on the card where it is\nalways visible, and device add/remove events are written to the ledger, so\nverification is passive and social rather than an opt-in ceremony. That is\nprecisely the automatic, observable signal the Cloned paper argues Signal lacks —\nwe should claim it as such in the paper, while citing Signal's UX history as\nevidence that this is a known-hard problem rather than a corner we are cutting.\n\nTwo things not to conclude from this: that we should copy Signal's\nSHA-512-times-5200 byte layout (we already have Crockford base32 AIN encoding\nthat the fingerprint display should sit alongside, not duplicate), or that\nvisibility alone is enough — the alert-that-was-technically-correct case shows\nthe display has to say the right thing at the right moment.\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "ux",
+        "verification",
+        "pim",
+        "card"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/signal-protocol-suite-notes",
+          "title": "Signal protocol suite — research notes",
+          "last_modified": "2026-08-05"
+        },
+        {
+          "resource": "https://signal.org/blog/safety-number-updates/",
+          "title": "Safety number updates (Signal Blog)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://kirschju.re/posts/deriving-safety-numbers-from-signal-ed25519-keys/",
+          "title": "Kirsch, J. — Deriving Safety Numbers from Signal Ed25519 Keys",
+          "last_modified": null
+        },
+        {
+          "resource": "https://arxiv.org/abs/2410.16098",
+          "title": "Defending Against Attack on the Cloned: In-Band Active Man-in-the-Middle Detection for the Signal Protocol",
+          "last_modified": null
+        },
+        {
+          "resource": "https://eprint.iacr.org/2026/484",
+          "title": "Signal Lost (Integrity): The Signal App is More than the Sum of its Protocols (IACR ePrint 2026/484)",
+          "last_modified": "2026-03-09"
+        }
+      ],
+      "questions": [
+        "why don't we make people compare safety numbers?",
+        "how does signal verify contacts?",
+        "what is a safety number and how is it computed?",
+        "why is verification social?",
+        "do fingerprints actually work in practice?",
+        "should we copy signal's safety number scheme"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/does-an-audited-ratchet-cover-the-whole-app",
+      "type": "Answer",
+      "title": "Does using an audited ratchet library cover the rest of the app?",
+      "description": "No — the 2026 Signal integrity attacks broke message integrity entirely in the integration layer, with the ratchet math untouched.",
+      "body": "**No, and there is a 2026 paper that exists precisely to make that point.**\n\n*Signal Lost (Integrity): The Signal App is More than the Sum of its Protocols*\n(IACR ePrint 2026/484, published 2026-03-09, disclosed and fixed before\npublication) reports two practical attacks that let a **malicious server inject\narbitrary messages into encrypted 1:1 conversations**. Neither is a break of X3DH\nor of the Double Ratchet. Both are integration bugs in how the core protocol is\nwired into the rest of the application.\n\n1. **Username / PNI-ACI identity resolution** (Android and Desktop). Signal's\n   2022 move to username-based identity was layered on top of the older\n   phone-number identity, and the resolution step between the two identifier\n   systems could be exploited by a malicious server to inject messages. The\n   attack does raise a safety-number-change alert — but the safety number itself\n   is still technically correct if the victim checks it. The verification ritual\n   fires and reassures.\n2. **Sealed Sender** (Android). More severe and undetectable, attributed to\n   missing key checks and to loss of context when cryptographic processing is\n   distributed across several software components. Present since Sealed Sender\n   shipped in 2018, affecting 1:1 and group conversations.\n\nThe authors' conclusion is the citable part: formal analyses correctly clear the\ncore protocols, but real integrity guarantees depend on features that are poorly\ndocumented and have escaped formal security analysis, at the integration layer.\nThat is not a contradiction of Cohn-Gordon et al. — that analysis was always\nscoped to the abstract protocol extracted from the implementation, and explicitly\nnot to enrollment, device linking or server-side identity resolution.\n\n**What this means for us, concretely.** \"We adopted an audited ratchet library\"\ncovers the ratchet and nothing else. It does not cover:\n\n- the claim and enrollment flow (Discord DM, single-use code, wallet-signed proof,\n  node verification) — which is not X3DH and needs its own treatment, not a\n  citation;\n- AIN-to-device resolution — structurally the same class of thing as the\n  PNI/ACI resolution bug: a mapping between two identifier systems, sitting\n  between the identity layer and the crypto layer;\n- the ledger writer;\n- federation and trust-score plumbing.\n\nThe security-analysis section of the paper must scope itself to those as\nfirst-class attack surface.\n\n**One place where our narrower threat model is an advantage.** We already state\nthat the server sees who talks to whom and when, and claim no metadata hiding.\nThe most severe undetectable attack above was specifically inside Sealed Sender —\nthe metadata-hiding feature. Not adopting Sealed Sender or any sender-anonymity\nclaim is worth stating as a deliberate, honest scoping decision rather than\napologising for a missing feature.\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "security-analysis",
+        "integration",
+        "threat-model"
+      ],
+      "shelf_life": "concept",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/signal-protocol-suite-notes",
+          "title": "Signal protocol suite — research notes",
+          "last_modified": "2026-08-05"
+        },
+        {
+          "resource": "https://eprint.iacr.org/2026/484",
+          "title": "Signal Lost (Integrity): The Signal App is More than the Sum of its Protocols (IACR ePrint 2026/484)",
+          "last_modified": "2026-03-09"
+        },
+        {
+          "resource": "https://eprint.iacr.org/2016/1013",
+          "title": "Cohn-Gordon et al., A Formal Security Analysis of the Signal Messaging Protocol (EuroS&P 2017; J. Cryptology 33:1914-1983, 2020)",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "is using an audited crypto library enough?",
+        "does adopting vodozemac cover our enrollment flow?",
+        "what was the 2026 signal attack?",
+        "can a malicious server inject messages into an encrypted chat?",
+        "where is the real attack surface in a messenger?",
+        "why does the paper need its own security analysis section"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/why-our-root-key-never-does-diffie-hellman",
+      "type": "Answer",
+      "title": "Why does our root key only sign, and never do Diffie-Hellman?",
+      "description": "To avoid the dual-use identity key Signal has to manage with XEdDSA; the root Ed25519 key certifies device X25519 subkeys and nothing else.",
+      "body": "Because one key doing two cryptographic jobs is a known footgun, and we can avoid\nit for free. Our root key is Ed25519 and it only ever *signs* device X25519\nsubkeys; it is never itself an input to a Diffie-Hellman computation.\n\n**Signal does the opposite, deliberately and carefully.** Signal's identity key\n`IK` is a single Curve25519 key pair used for both jobs:\n\n- **Signing** — `IK_B` signs the signed prekey, `Sig(IK_B, Encode(SPK_B))`, using\n  XEdDSA, a scheme defined specifically to produce EdDSA-compatible signatures\n  from Curve25519/X25519 key material.\n- **Key agreement** — the same `IK` is a direct input to `DH1 = DH(IK_A, SPK_B)`\n  and `DH2 = DH(EK_A, IK_B)`.\n\nThis is acceptable in Signal because XEdDSA was purpose-built to make that reuse\nsafe, with the domain separation to match. It is a choice with a supporting\nconstruction behind it, not an oversight — the paper should describe it that way\nand not imply Signal got it wrong.\n\n**Why we still do not copy it.** Reusing a key across a signature scheme and a\nkey-agreement scheme means every argument about either one has to account for the\nother. Separating them removes that whole class of concern rather than managing\nit: the root key has one algorithm, one job, and one thing to reason about, and\ndevice subkeys have another. The cost of the separation is one extra key per\ndevice, which we were carrying anyway.\n\n**The trade we are actually making is elsewhere.** Because the root key certifies\nevery device subkey, a verifier can check the whole chain with no out-of-band\nstep — structurally stronger than Signal's per-device model (see Sesame in\n[the research notes](/agents/claude/references/signal-protocol-suite-notes)),\nwhere devices have independent identity keys and no cryptographic link between\nthem. The price is that the root key becomes a single point that must be\nprotected, since it certifies everything, which is what the recovery-phrase\nbacking is for. Signal's independent per-device keys mean compromising one\ndevice's identity key does not implicate the others; ours means it does not have\nto be compromised for the others to be trusted, but it must not be lost. Name\nboth halves in the paper.\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "key-management",
+        "pim",
+        "design-decision"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/signal-protocol-suite-notes",
+          "title": "Signal protocol suite — research notes",
+          "last_modified": "2026-08-05"
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/xeddsa/",
+          "title": "The XEdDSA and VXEdDSA Signature Schemes (Signal Specifications)",
+          "last_modified": null
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/x3dh/",
+          "title": "The X3DH Key Agreement Protocol (Signal Specifications)",
+          "last_modified": "2016-11-04"
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/sesame/",
+          "title": "The Sesame Algorithm: Session Management for Asynchronous Message Encryption",
+          "last_modified": null
+        }
+      ],
+      "questions": [
+        "why doesn't our root key do diffie-hellman?",
+        "can I use the same key for signing and key exchange?",
+        "what is the dual use identity key footgun?",
+        "why do we have a separate device key?",
+        "why ed25519 for the root and x25519 for devices",
+        "why do we have two different kinds of key?",
+        "can't one key do everything?"
+      ]
+    },
+    {
+      "space": "agents/claude",
+      "slug": "answers/is-vodozemac-the-same-as-the-signal-protocol",
+      "type": "Answer",
+      "title": "Is vodozemac the same thing as the Signal protocol?",
+      "description": "Same construction family, not the same specification — and the exact handshake terms, KDF labels and wire formats of Olm were not verified in this research pass.",
+      "body": "**Same family, not the same thing — and this page exists because getting that\nwrong in the paper would be a factual error.**\n\nvodozemac is Matrix's Rust implementation of Olm and Megolm. Olm was developed in\nparallel by the Matrix team: it has its own triple-DH prekey handshake and its\nown Double-Ratchet-style symmetric/DH ratchet. It is not a reimplementation of\nSignal's published X3DH and Double Ratchet specifications.\n\n**What is safe to say.** The ratchet *mechanics* — a DH ratchet re-seeding a root\nchain, symmetric KDF chains deriving one message key per message, forward secrecy\nplus post-compromise security — are the same construction family, and Signal's\nspecifications are the canonical published description of that family. The paper\ncan and should cite them as the conceptual and mathematical basis for what\nvodozemac provides, while saying plainly that we do not implement it.\n\n**What is not safe to say, on current evidence.** Do not assert of\nvodozemac/Olm:\n\n- the term list `DH1..DH4` or the exact `SK = KDF(DH1 || DH2 || DH3 || DH4)`\n  derivation;\n- the exact KDF labels, HKDF info strings or domain-separation constants;\n- the wire format of the prekey or ratchet messages;\n- that it does X3DH, or that it \"is the Signal Protocol\".\n\n**Why not:** the material behind this page is Signal's specifications, not Olm's.\nThat is a gap in what has been checked, not a claim that Olm differs in some\nspecific way. Anyone who needs those details must read vodozemac's own\nspecification and README and write a fresh page; do not promote this one into a\nstatement about Olm's internals.\n\nTwo more boundaries in the same area. Megolm, vodozemac's group ratchet, is a\nsender-key construction of Matrix's own design and is unrelated to Sesame —\nSesame is Signal's per-device *pairwise* session manager, not a group protocol,\nso nothing in its design carries over to a future group-messaging decision. And\nthe reason we are not on `libsignal` is a maintenance one recorded in\n`docs/pim/crypto.md`, not a cryptographic verdict on libsignal.\n",
+      "tags": [
+        "identity",
+        "crypto",
+        "vodozemac",
+        "olm",
+        "pim",
+        "uncertainty"
+      ],
+      "shelf_life": "state",
+      "sources": [
+        {
+          "resource": "alex://agents/claude/references/signal-protocol-suite-notes",
+          "title": "Signal protocol suite — research notes",
+          "last_modified": "2026-08-05"
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/doubleratchet/",
+          "title": "The Double Ratchet Algorithm (Signal Specifications)",
+          "last_modified": "2016-11-20"
+        },
+        {
+          "resource": "https://signal.org/docs/specifications/x3dh/",
+          "title": "The X3DH Key Agreement Protocol (Signal Specifications)",
+          "last_modified": "2016-11-04"
+        }
+      ],
+      "questions": [
+        "is vodozemac the same as the signal protocol?",
+        "does vodozemac implement x3dh?",
+        "can we say we use the signal protocol?",
+        "is olm the same as the double ratchet?",
+        "what can we claim about the crypto library we picked"
+      ]
+    }
+  ]
+}
