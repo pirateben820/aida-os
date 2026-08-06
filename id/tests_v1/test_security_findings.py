@@ -20,6 +20,7 @@ system.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -987,4 +988,449 @@ def test_minting_a_claim_code_does_not_read_every_outstanding_enrolment(tmp_path
     assert reads <= ceiling, (
         f"one mint_code read {reads} account records with {outstanding} enrolments"
         f" outstanding; the budget is {store_mod.SWEEP_BUDGET}"
+    )
+
+
+# ==========================================================================
+# Round three -- S-01 .. S-09
+#
+# Each of these was written from an executed attack against the tree that
+# reported `947 passed, 0 xfailed`, and each was watched failing for the
+# reason its docstring gives before the marker went on. `xfail(strict=True)`
+# is the same contract the earlier rounds used: a repair produces XPASS and
+# this file stops passing until the marker is removed.
+# ==========================================================================
+
+import threading as _threading
+
+
+@pytest.mark.xfail(strict=True, reason="S-01 a wall-clock step breaks every live lock")
+def test_a_clock_step_does_not_break_a_lock_someone_is_holding(tmp_path: Path):
+    """`STALE_LOCK_SECONDS` is measured against `time.time()`.
+
+    `exclusive_lock` uses `time.monotonic()` for its own deadline, so the
+    module knows the difference -- but a *holder's* age is `time.time() -
+    record["taken_at"]`, and the wall clock is the only clock two processes
+    share. Any forward step larger than `STALE_LOCK_SECONDS` therefore makes
+    every live lock in the deployment read as abandoned at once: an NTP
+    correction, a VM suspend and resume (this alpha is VM-only), or a
+    hypervisor catch-up.
+
+    Ageing the holder's own `taken_at` by `STALE_LOCK_SECONDS + 1` is
+    byte-for-byte what the step produces, which is why the model is faithful.
+
+    Measured: the second writer entered the critical section while the first
+    was still inside it, and `LedgerStore.append` then wrote a block at a tip
+    another writer held -- the fork F-01 and F-02 established is unrecoverable
+    because the ledger is append-only.
+    """
+    key = tmp_path / "store" / "k.json"
+    key.parent.mkdir(parents=True, exist_ok=True)
+    lock = key.with_name(key.name + store_mod.LOCK_SUFFIX)
+
+    trace: list[str] = []
+    inside = _threading.Event()
+    release = _threading.Event()
+
+    def holder() -> None:
+        with store_mod.exclusive_lock(key, timeout=30):
+            trace.append("holder in")
+            inside.set()
+            release.wait(20)
+            trace.append("holder out")
+
+    worker = _threading.Thread(target=holder)
+    worker.start()
+    try:
+        assert inside.wait(10)
+        record = json.loads(lock.read_text(encoding="utf-8"))
+        record["taken_at"] = int(time.time()) - int(store_mod.STALE_LOCK_SECONDS) - 1
+        lock.write_text(json.dumps(record), encoding="utf-8")
+        try:
+            with store_mod.exclusive_lock(key, timeout=5):
+                trace.append("second writer in")
+        except PolicyError:
+            trace.append("second writer refused")
+    finally:
+        release.set()
+        worker.join(30)
+
+    assert "second writer in" not in trace, (
+        f"a clock step admitted a second holder of one store key: {trace}"
+    )
+
+
+@pytest.mark.xfail(strict=True, reason="S-02 the break path unlinks without proving debris")
+def test_breaking_a_lock_removes_only_a_lock_that_is_really_debris(tmp_path: Path):
+    """D-1 gave the *release* a token check and left the *break* without one.
+
+    `_release_own_lock` reads the lock file and unlinks only when the token is
+    its own -- correct, and the whole point of D-1 part 2. The acquire loop's
+    recovery, twenty lines above, calls `_unlink_durably(lock_path)` on
+    whatever holds the name, having proved only that the file looked empty for
+    a while. Same class, same file, one site fixed.
+
+    The window this walks through is the one the module documents and does not
+    remove: `create_exclusive` publishes the name and then writes the record.
+    Here the holder is modelled as publishing, being descheduled past the
+    grace, and completing -- and the model closes the descriptor first, because
+    on POSIX `unlink` succeeds on an open file and the holder writes on into an
+    orphaned inode. Windows refuses to delete a file another handle has open,
+    which is the only reason the shipped suite does not see this; the
+    deployment target is Arch Linux.
+    """
+    key = tmp_path / "store" / "k.json"
+    key.parent.mkdir(parents=True, exist_ok=True)
+    trace: list[str] = []
+    published = _threading.Event()
+    once = {"first": True}
+    original = store_mod.create_exclusive
+
+    def descheduled(path, obj):
+        if str(path).endswith(store_mod.LOCK_SUFFIX) and once["first"]:
+            once["first"] = False
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+            try:
+                handle = os.open(path, flags, 0o600)
+            except FileExistsError:
+                return False
+            os.close(handle)
+            published.set()
+            time.sleep(store_mod.MINT_GRACE_SECONDS + 2.0)
+            try:
+                Path(path).write_text(json.dumps(dict(obj)), encoding="utf-8")
+            except OSError:
+                pass
+            return True
+        return original(path, obj)
+
+    store_mod.create_exclusive = descheduled
+    try:
+        def holder() -> None:
+            with store_mod.exclusive_lock(key, timeout=60):
+                trace.append("holder in")
+                time.sleep(2.0)
+                trace.append("holder out")
+
+        def waiter() -> None:
+            published.wait(20)
+            time.sleep(0.05)
+            try:
+                with store_mod.exclusive_lock(key, timeout=60):
+                    trace.append("waiter in")
+                    time.sleep(4.0)
+                    trace.append("waiter out")
+            except PolicyError:
+                trace.append("waiter refused")
+
+        threads = [_threading.Thread(target=holder), _threading.Thread(target=waiter)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(90)
+    finally:
+        store_mod.create_exclusive = original
+
+    if "waiter in" in trace and "holder out" in trace:
+        assert trace.index("waiter in") > trace.index("holder out"), (
+            f"two writers held one store key at once: {trace}"
+        )
+
+
+@pytest.mark.xfail(strict=True, reason="S-03 the budgeted sweep is still O(directory)")
+def test_a_sweep_costs_its_budget_and_not_the_size_of_the_directory(tmp_path: Path):
+    """B-2's acceptance was a property, not a mechanism.
+
+    *"The marginal cost of one anonymous request MUST NOT depend on how many
+    other anonymous requests are in flight."* The budget bounds how many
+    entries are **examined**, and R-04's counter -- record reads -- is
+    genuinely at zero. What it does not bound is the `os.scandir` and the
+    `names.sort()` that run before the budget is applied, and those cover the
+    whole directory on every call.
+
+    Measured, budget fixed at 64 throughout: 10.9 ms at 500 entries, 40.0 ms at
+    5 000, 118.1 ms at 20 000. The nonce directory's steady state is
+    `rate x CHALLENGE_TTL_SECONDS`, so the work per second is still quadratic
+    in the request rate; the repair moved the single-core saturation point from
+    about six challenges a second to about thirty-seven, and did not change the
+    shape.
+    """
+    def cost(count: int) -> float:
+        directory = tmp_path / f"n{count}"
+        directory.mkdir(parents=True, exist_ok=True)
+        future = time.time() + 3600
+        for index in range(count):
+            entry = directory / f"{index:064x}.json"
+            entry.write_bytes(b'{"x":1}')
+            os.utime(entry, (future, future))
+        store_mod.sweep_expiring_directory(
+            directory, expiry_of=lambda _p: None, now=now_ts()
+        )
+        started = time.perf_counter()
+        for _ in range(10):
+            store_mod.sweep_expiring_directory(
+                directory, expiry_of=lambda _p: None, now=now_ts()
+            )
+        return (time.perf_counter() - started) / 10
+
+    small = cost(400)
+    large = cost(8000)
+    assert large < small * 4, (
+        f"a sweep with a fixed budget of {store_mod.SWEEP_BUDGET} cost"
+        f" {small * 1000:.1f} ms over 400 entries and {large * 1000:.1f} ms over"
+        f" 8000: the enumeration, not the budget, is what a caller pays"
+    )
+
+
+@pytest.mark.xfail(strict=True, reason="S-04 the no-proof refusal carries the trust row")
+def test_a_refusal_for_want_of_proof_discloses_nothing_about_the_subject(tmp_path: Path):
+    """The refusal that says "you proved nothing" is the one that answers.
+
+    A card is public, served by lookup and byte-for-byte copyable -- that is
+    the premise of F-09 and of the `NEEDS_PROOF` step. `check_admission`
+    reaches that step having already read `trust_store.honor(issuer)` and
+    `trust_store.row(issuer, ain)`, and `refuse()` puts both on the
+    `AdmissionResult` it hands back: `trust`, `rank`, `honor`, `stage`.
+
+    Measured: `proof=None` against a copied card returned `trust=9`,
+    `rank='admiral'`, `honor='full'`, `stage='verified'`. `trust.py` says rows
+    "are never exported"; this exports the score itself to anybody holding a
+    copy of the card.
+    """
+    document, key_set, _ik, _rk, _dk, ain, now = _card(body="TESTCHARM040")
+    store = TrustStore(tmp_path / "trust")
+    store.set_honor(ISSUER, "full", decided_by="automatic", initial_trust=2, now=now)
+    store.open_row(ISSUER, ain, now=now)
+    store.apply(
+        ISSUER, ain, event="vouched_by_admiral", granted_by="automatic", delta=7, now=now
+    )
+    place = PlaceRequirement(
+        place_id="room",
+        audience=AUDIENCE,
+        min_stage="verified",
+        min_trust=0,
+        accepted_issuers={ISSUER: IssuerFloor()},
+    )
+    stolen = json.loads(json.dumps(document))
+    result = Door(place, store).check(stolen, now=now, issuer_keys=key_set)
+
+    assert not result.ok
+    assert result.trust is None and result.rank is None, (
+        "a presenter who proved nothing was told the door's private trust row:"
+        f" trust={result.trust} rank={result.rank} honor={result.honor}"
+    )
+
+
+@pytest.mark.xfail(strict=True, reason="S-05 an anonymous card presentation is expensive")
+def test_a_card_that_fails_its_signature_is_refused_before_the_expensive_work():
+    """The cheap rejection is step 9; the expensive work is steps 5 and 6.
+
+    A door runs `verify_for` before it asks for proof, so the whole procedure
+    is reachable by anyone who can open a connection. Steps 5 and 6 walk every
+    member and run the low-order and canonical-encoding checks over every key
+    in `payload.devices`, and there is no bound on how many there are:
+    `card.mint` takes the list as given, and `MAX_CARD_BYTES` is the only bound
+    on the document -- skipped entirely when the card arrives already parsed.
+
+    Measured on a 60 651-byte card carrying 190 devices: 153 ms to verify a
+    replayed genuine copy and 62.8 ms to reject one whose envelope signature is
+    a run of 'A' characters, against 0.07 ms for a junk document. An anonymous
+    caller with no valid material at all buys about a millisecond of verifier
+    CPU per kilobyte it sends.
+    """
+    issuer_key = SigningKey.generate()
+    root_key = SigningKey.generate()
+    ain = _ain("TESTCHARM041")
+    now = now_ts()
+    statement = card_mod.binding_statement(
+        ain=ain, issuer=ISSUER, root_key=root_key.public_key, generation=1, bound_at=now
+    )
+    binding_sig = card_mod.sign_binding(root_key, statement)
+    devices = []
+    for _ in range(150):
+        device_key = SigningKey.generate()
+        attestation = card_mod.device_attestation(
+            ain=ain,
+            issuer=ISSUER,
+            sign_key=device_key.public_key,
+            dh_key=AgreementKey.generate().public_key,
+            added_at=now,
+        )
+        devices.append(
+            card_mod.device_entry(
+                attestation, card_mod.sign_device_attestation(root_key, attestation)
+            )
+        )
+    document = card_mod.mint(
+        issuer_key=issuer_key,
+        issuer=ISSUER,
+        ain=ain,
+        root_key=root_key.public_key,
+        bound_at=now,
+        binding_sig=binding_sig,
+        devices=devices,
+        issued_at=now,
+    )
+    key_set = card_mod.IssuerKeySet(
+        issuer=ISSUER,
+        keys=(card_mod.IssuerKey.from_public_key(issuer_key.public_key),),
+        resolved_at=now,
+    )
+    forged = dict(document)
+    forged["signature"] = "A" * len(document["signature"])
+    raw = json.dumps(forged, separators=(",", ":")).encode("utf-8")
+
+    started = time.perf_counter()
+    for _ in range(5):
+        verdict = card_mod.verify_card(raw, issuer_keys=key_set, trust_store={})
+    each = (time.perf_counter() - started) / 5
+    assert verdict.outcome is card_mod.Outcome.INVALID
+    assert each < 0.020, (
+        f"rejecting one {len(raw)}-byte card with a forged signature cost"
+        f" {each * 1000:.1f} ms; nothing an anonymous caller sends should buy"
+        " that much verifier time before the signature is even considered"
+    )
+
+
+@pytest.mark.xfail(strict=True, reason="S-06 mint builds cards its own verifier refuses")
+def test_mint_does_not_build_a_card_its_own_verifier_rejects():
+    """F-02's class, one module over, and never swept into `card.py`.
+
+    F-02 was *the ledger writer builds chains its own verifier rejects*, and
+    the repair put the verifier's genesis predicate inside `append`. `mint` has
+    the same shape and did not get the same treatment: it takes `devices` as
+    given, applies no count bound, and emits a document larger than
+    `MAX_CARD_BYTES`, which `verify_card` refuses at step 1 for exactly that
+    reason. Measured: 400 devices produced a 131 842-byte card against a 65 536
+    cap, `Outcome.INVALID` as bytes and `Outcome.UNHONORED` as a mapping -- so
+    whether the artifact its issuer just signed is verifiable depends on which
+    argument type the verifier is handed.
+
+    The same call also accepts 300 entries naming one device identifier, which
+    `login.device_entry_of` refuses by name ("two entries under one identifier
+    make 'which key signed this' a question the document cannot answer") and
+    `verify_card` step 11 counts three hundred times.
+    """
+    issuer_key = SigningKey.generate()
+    root_key = SigningKey.generate()
+    ain = _ain("TESTCHARM042")
+    now = now_ts()
+    statement = card_mod.binding_statement(
+        ain=ain, issuer=ISSUER, root_key=root_key.public_key, generation=1, bound_at=now
+    )
+    binding_sig = card_mod.sign_binding(root_key, statement)
+    device_key = SigningKey.generate()
+    attestation = card_mod.device_attestation(
+        ain=ain,
+        issuer=ISSUER,
+        sign_key=device_key.public_key,
+        dh_key=AgreementKey.generate().public_key,
+        added_at=now,
+    )
+    entry = card_mod.device_entry(
+        attestation, card_mod.sign_device_attestation(root_key, attestation)
+    )
+
+    with pytest.raises(AidaIdError):
+        card_mod.mint(
+            issuer_key=issuer_key,
+            issuer=ISSUER,
+            ain=ain,
+            root_key=root_key.public_key,
+            bound_at=now,
+            binding_sig=binding_sig,
+            devices=[entry] * 400,
+            issued_at=now,
+        )
+
+
+@pytest.mark.xfail(strict=True, reason="S-07 a quarantined entry is invisible to purge")
+def test_purge_can_clear_an_entry_a_sweep_set_aside(tmp_path: Path):
+    """The R-02 repair traded a deletion for a leak nothing can clear.
+
+    Quarantining rather than deleting is right -- an unreadable deny entry is
+    still a presented receipt. But `_NOT_A_RECORD_SUFFIXES` excludes
+    `.quarantine` from `os.scandir`, so the operator's own `purge()` -- the
+    repair path R-03 exists to keep working -- cannot see one either. Measured:
+    the entry survives five `purge()` calls long after its own `expires_at`,
+    `is_denied` reports it denied forever, and the count only ever grows. R-03's
+    own words were that the store "cannot heal itself and the only recovery is
+    a human with a shell"; that is again true, for the entries the R-02 repair
+    creates.
+    """
+    root = tmp_path / "receipts"
+    root.mkdir(parents=True, exist_ok=True)
+    deny = receipts_mod.FileDenyList(root)
+    soon = _format_ts(_parse_ts(now_ts()) + _timedelta(seconds=2))
+    token = _receipt_token("Q")
+    assert deny.claim_once(token, soon)
+
+    entry = deny.path_for(token)
+    entry.write_bytes(b"")
+    old = time.time() - 600
+    os.utime(entry, (old, old))
+    deny.claim_once(_receipt_token("R"), soon)          # the sweep sets it aside
+    assert deny.quarantine_path_for(token).exists()
+
+    time.sleep(3)
+    for _ in range(5):
+        deny.purge()
+    assert not deny.quarantine_path_for(token).exists(), (
+        "purge cannot clear what the write-path sweep set aside; the store has"
+        " no in-package recovery and the directory only grows"
+    )
+
+
+@pytest.mark.xfail(strict=True, reason="S-08 SweepPolicy has no validation")
+def test_a_sweep_policy_refuses_a_member_that_is_not_a_number():
+    """`purge_every` gets a type guard and a range guard; `SweepPolicy` gets none.
+
+    Both stores refuse a `purge_every` that is a `bool` or below 1, and say
+    why. The two knobs published beside it in the same round -- E-0's `budget`
+    and `grace_seconds` -- reach the mechanism unchecked, which is the R-01
+    class on the objects the R-02 and R-04 repairs introduced.
+
+    Measured: `SweepPolicy(budget="64")` raises `TypeError` out of
+    `FileNonceStore.mint`, which breaks D-3's un-tradeable requirement that
+    `sweep_expiring_directory` never raises and that a sweep can never turn a
+    write that would have succeeded into a failure. `budget=0` and `budget=-3`
+    are silently corrected to 1, and `grace_seconds=-1` quarantines an entry
+    zero seconds old -- a write in flight -- which is the window the grace
+    exists to hold open.
+    """
+    with pytest.raises(AidaIdError):
+        store_mod.SweepPolicy(budget="64")
+    with pytest.raises(AidaIdError):
+        store_mod.SweepPolicy(budget=0)
+    with pytest.raises(AidaIdError):
+        store_mod.SweepPolicy(grace_seconds=-1)
+
+
+@pytest.mark.xfail(strict=True, reason="S-09 the door journal grows on anonymous refusals")
+def test_a_refused_anonymous_presentation_does_not_grow_the_door_journal(tmp_path: Path):
+    """`Door.admit` journals every decision, including the ones it refused.
+
+    The journal is an `fsync`-ed append per call with no bound, no rotation and
+    no sweep -- the only store in the package with none, after F-14 and R-04
+    put one on the nonce store and the deny list. A presenter needs nothing but
+    a copy of somebody's public card. Measured: 50 refused presentations wrote
+    50 rows and 15 100 bytes, at about 302 bytes and one `fsync` each.
+    """
+    document, key_set, _ik, _rk, _dk, ain, now = _card(body="TESTCHARM043")
+    store = TrustStore(tmp_path / "trust")
+    store.set_honor(ISSUER, "full", decided_by="automatic", now=now)
+    place = PlaceRequirement(
+        place_id="room",
+        audience=AUDIENCE,
+        min_stage="verified",
+        min_trust=0,
+        accepted_issuers={ISSUER: IssuerFloor()},
+    )
+    door = Door(place, store)
+    for _ in range(20):
+        refused = door.admit(json.loads(json.dumps(document)), now=now, issuer_keys=key_set)
+        assert not refused.ok
+    assert len(door.admissions()) == 0, (
+        f"{len(door.admissions())} journal rows were written for presentations"
+        " that proved nothing, on a store nothing ever prunes"
     )

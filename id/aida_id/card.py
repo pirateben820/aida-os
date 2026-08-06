@@ -194,18 +194,31 @@ unregistered label is exactly the unregulated field the rule exists to prevent.
 ONION_SUFFIX = ".onion"
 ONION_BODY_LENGTH = 56
 ONION_VERSION = 3
-ONION_LENGTH = ONION_BODY_LENGTH + len(ONION_SUFFIX)
 _ONION_CHECKSUM_LABEL = b".onion checksum"
 
 HTTPS_SCHEME = "https://"
 DEFAULT_HTTPS_PORT = 443
 
-_ONION_RE = re.compile(r"\A[a-z2-7]{56}\Z")
+_ONION_RE = re.compile(rf"\A[a-z2-7]{{{ONION_BODY_LENGTH}}}\Z")
 _HOST_RE = re.compile(
     r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z"
 )
 _PORT_RE = re.compile(r"\A[1-9][0-9]{0,4}\Z")
-_CHANNEL_KIND_RE = re.compile(r"\A[a-z][a-z0-9_-]{0,31}\Z")
+_CHANNEL_KIND_RE = re.compile(rf"\A[a-z][a-z0-9_-]{{0,{MAX_CHANNEL_KIND_LENGTH - 1}}}\Z")
+"""Both bounds are read from the constants above rather than retyped here.
+
+`MAX_CHANNEL_KIND_LENGTH` and the deleted `ONION_LENGTH` were the round's
+instance of *a value written and never read*: named bounds, consulted nowhere,
+while the numbers they name sat spelled out inside these two patterns. Nothing
+was wrong today, and nothing would have gone wrong tomorrow either -- it would
+have gone wrong silently, because raising `MAX_CHANNEL_KIND_LENGTH` to 64
+would have moved no check at all. The tell is the twin one function away:
+`require_handle` reads `MAX_HANDLE_LENGTH`, and `require_channel_kind` read a
+literal. `ONION_LENGTH` was a pure restatement of
+`ONION_BODY_LENGTH + len(ONION_SUFFIX)` with no reader, no export and no test,
+so it is deleted rather than given a redundant one: a constant that no check
+consults is not a check, and the fix for one is either a reader or a removal,
+never a comment."""
 
 _CANONICAL_IN = "canonical-in, normalize-out"
 _ISSUER_GRAMMAR = (

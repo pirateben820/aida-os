@@ -640,7 +640,13 @@ def run(*, root: str | Path | None = None, out: Writer = print) -> Result:
     say.say("hours pass. The issuer records one rebind block — the chain keeps its")
     say.say("single binding block at index 0 — and reissues the card at generation")
     say.say("2 with an empty device set. The old devices died with the old root.")
+    say.say("What a stranger reading this chain can check is the policy — its")
+    say.say("threshold, its n and its date, all under the holder's root signature —")
+    say.say("and that enough well-formed, distinct approvals are present. It cannot")
+    say.say("check that they came from the enrolled guardians: v1 publishes no")
+    say.say("guardian public keys, so it counts them and verifies none of them.")
     say.fact("guardian approvals", "2 of 3 (fingerprints only on the chain)")
+    say.fact("approvals verified", "0 of 2 — counted, not verified")
     say.fact("new generation", reissued["payload"]["generation"])
     say.fact("devices on card", len(reissued["payload"]["devices"]))
 

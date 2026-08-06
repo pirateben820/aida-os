@@ -173,7 +173,7 @@ to treat both as unknown types rather than as JSON, and do not build a code path
 context alone which tag it expects and MUST reject a signature that verifies under any other. A v1 implementation MUST reject a
 signature it cannot attribute to exactly one registry row.
 
-### 3.2 The tag registry — all seventeen signature tags
+### 3.2 The tag registry — all eighteen signature tags
 
 | Tag | Signer | Signed object (exact, closed member set) |
 |---|---|---|
@@ -194,9 +194,13 @@ signature it cannot attribute to exactly one registry row.
 | `aida-id.v1.keychain_checkpoint` | issuer key | an issuer key-history checkpoint minus `sig` |
 | `aida-id.v1.receipt` | **the minting verifier's own issuer-form key** — generally *not* the card issuer's | the receipt claim set |
 | `aida-id.v1.onion_proof` | the key the onion address encodes | `{issuer, nonce, proved_at}`, `issuer` the full `<56>.onion` locator |
+| `aida-id.v1.withdrawal` | issuer key — the key active at `withdrawn_at` | `{ain, issuer, issuer_key_id, withdrawn_at}` — four members, closed |
 
-Three non-signature domain labels exist and MUST NOT be used as signature tags: `aida-id.v1.fpr` (fingerprint preimage),
-`aida-id.v1.claim-code` (`code_id` index), `aida-msg.v1.session` (AEAD associated data). Both tables are **complete for v1**; a
+Five non-signature domain labels exist and MUST NOT be used as signature tags: `aida-id.v1.fpr` (unkeyed fingerprint
+preimage), `aida-id.v1.claim-code` (`code_id` index), `aida-msg.v1.session` (AEAD associated data), and two that are
+**keyed**: `aida-id.v1.gfpr` (guardian fingerprint, under the in-force policy's `gfpr_key`) and `aida-id.v1.actor`
+(trust-event provenance, under the issuer's `actor_key`). An unkeyed digest under either of the last two is a lookup
+table over a candidate set the chain publishes, not a pseudonym. Both tables are **complete for v1**; a
 new object type, or a new shape for an existing tag, requires a new tag and a version bump.
 
 ### 3.3 Closed member sets

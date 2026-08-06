@@ -210,6 +210,30 @@ _REVOKE_REASONS = frozenset(
     {"key_compromise_reported", "holder_request_unverified", "operational", "legal"}
 )
 
+_RECOVERY_METHODS = frozenset({"guardian_recovery"})
+"""`rebind.detail.method`: charter section 10.4's controlled vocabulary.
+
+*"`method` is a controlled vocabulary. v1 defines exactly one value,
+`guardian_recovery`. No other value exists, and in particular no enrollment or
+channel value is definable."* Section 10.6's disjoint-evidence argument leans
+on it in terms -- *"`method` has no value a channel could ever write"* -- and
+until this row carried an enum the member was typed `_text` and accepted every
+string but the empty one. The proof that it bit is inside the package: `demo.py`
+wrote `guardians`, `tests_v1/test_ledger.py` wrote `guardian_recovery`, and both
+chains verified, so nothing in the tree could say which of the two was
+conforming. Nothing is forged by a wrong value -- `pop_sig`, `binding_sig`, the
+quorum count and the policy binding are all still checked -- but section 10.7's
+detection story reads `method` as the record of *which* recovery path executed,
+and a chain recording a path it did not take is a record the chain contradicts,
+which is the class this verifier rejects everywhere else.
+"""
+
+_ACTOR_TAG_CHARACTERS = 22
+"""`granted_by`'s keyed actor tag: 22 base64url-nopad characters, 16 bytes."""
+
+AUTOMATIC_ACTOR = "automatic"
+"""The reserved `granted_by` value for an event with no human actor (section 8.5)."""
+
 _LEDGER_ROWS: tuple[EventRow, ...] = (
     EventRow(
         event="binding",
@@ -322,6 +346,7 @@ _LEDGER_ROWS: tuple[EventRow, ...] = (
             "executed_at",
         ),
         signs=("guardian_sigs", "pop_sig", "binding_sig"),
+        enums={"method": _RECOVERY_METHODS},
         occurred_at="executed_at",
         note="sixteen members; `bound_at` and `pop_sig` are published, never derived",
     ),
@@ -530,6 +555,58 @@ def _hex64(value: object, where: str) -> str:
     if len(text) != HASH_LENGTH or any(char not in "0123456789abcdef" for char in text):
         raise ChainError(
             f"{where} must be {HASH_LENGTH} lowercase hex characters", rule=_WHITELIST
+        )
+    return text
+
+
+def _actor(value: object, where: str) -> str:
+    """`granted_by`: the reserved literal, or a keyed 128-bit actor tag.
+
+    Charter section 8.5 (v1.6). The member names a **third party** in a
+    stranger's permanent, world-readable record, and the charter's own argument
+    against putting a moderator's channel handle there applies verbatim to the
+    moderator's AIN, which was what it put there instead: sorting an issuer's
+    chains by `granted_by` yields every decision that moderator ever made,
+    permanently, publicly, with timestamps. The conforming actor form is
+
+        base64url-nopad( HMAC-SHA256(actor_key, ACTOR-label preimage)[:16] )
+
+    -- 128 bits under a per-issuer secret held off-chain -- so what this
+    function can check, and does, is the **shape**: 22 base64url-nopad
+    characters decoding to exactly 16 bytes, or the reserved literal.
+
+    **Only the refusal lands in this round, and that is disclosed rather than
+    implied.** The `actor_key` lifecycle -- generating a >=256-bit per-issuer
+    secret, giving it a place in `StoreLayout`, and specifying rotation
+    (section 9.13: an issuer that rotates it anyway MUST treat pre- and
+    post-rotation tags as distinct actors) -- is deferred, and is recorded as a
+    deferral in `docs/pim/v1-implementation-status.md`. Nothing here computes an
+    actor tag, so nothing here may claim a tag it accepts was computed under
+    anybody's key: what is refused is a value the charter forbids, which is the
+    half that protects the third party who is not the subject of the record.
+    """
+    text = _text(value, where)
+    if text == AUTOMATIC_ACTOR:
+        return text
+    if len(text) != _ACTOR_TAG_CHARACTERS:
+        raise ChainError(
+            f"{where} is {text!r}: charter section 8.5 admits the reserved"
+            f" {AUTOMATIC_ACTOR!r} or a keyed 128-bit actor tag of"
+            f" {_ACTOR_TAG_CHARACTERS} base64url-nopad characters, and never an"
+            " AIN, a fingerprint or a channel handle",
+            rule=_ACTOR_TAG,
+        )
+    try:
+        raw = keys_mod.decode_b64url(text, where=where)
+    except AidaIdError as exc:
+        raise ChainError(
+            f"{where} is not base64url-nopad: {exc.message}", rule=_ACTOR_TAG
+        ) from exc
+    if len(raw) != 16:
+        raise ChainError(
+            f"{where} decodes to {len(raw)} bytes, not the 16 of a 128-bit"
+            " actor tag",
+            rule=_ACTOR_TAG,
         )
     return text
 
@@ -949,9 +1026,22 @@ def reconstruct_preimages(
 
     Nothing outside `block` is consulted -- no fetch URL, no card, no
     out-of-band issuer string -- because the property being asserted is that a
-    third party holding only the block can perform the check. `guardian_policy`
-    returns nothing: its `root_sig` is the single declared exception, whose
-    preimage is the guardian policy itself and is deliberately withheld.
+    third party holding only the block can perform the check.
+
+    **There is no exception, and this docstring used to say there was one.**
+    It read: *`guardian_policy` returns nothing: its `root_sig` is the single
+    declared exception, whose preimage is the guardian policy itself and is
+    deliberately withheld.* Charter v1.5 removed that exception, `detail`
+    gained a REQUIRED `issuer` so the seven-member public statement is
+    reconstructible from the block alone, and `_guardian_policy_preimages` has
+    been in `_PREIMAGE_BUILDERS` ever since -- so every word of the sentence
+    was false about the function it documents. It survived the A-5 sweep
+    because that sweep grepped for the phrasings the order named
+    (`not settled`, `is a reading`, `v1.4`, `PENDING-FIXES`) and this site
+    spells the same superseded ruling differently. A comment that describes a
+    specification question the charter has since answered is exactly how an
+    implementation keeps enforcing a superseded rule with a clean conscience,
+    and the class does not end at the phrasings an order happened to list.
     """
     row = event_row(block.get("event"), spec)
     detail = block.get("detail")
@@ -2259,17 +2349,37 @@ def _state_rebind(
     charter v1.5 closed on `device_revoked`. It is a specification matter and
     it lives in `PENDING-FIXES.md` P6d addendum three.
 
-    `detail["effective_at"]` is deliberately **not** compared to the policy's,
-    and charter v1.5 section 9 does not ask for it: it requires the comparison
-    of `policy_hash` and `threshold` only. The two members share a name and
-    nothing else -- section 10.5.2 fixes the `rebind` member as `quorum_at +
-    259200 s`, the execution instant of *this recovery*, while the policy's is
-    when *that policy* took effect. The charter's own worked example carries
-    them a month apart (section 9 says so, of V15 block 2 and the `rebind` at
-    index 11), so comparing them would reject the specification's own chain.
-    FIX-ORDERS-2 Ruling 4's third bullet asks for the comparison and Part II
-    records it as implemented and harmless; it is neither, and the conflict is
-    reported rather than resolved here.
+    **`detail["effective_at"]` is NOT compared to the policy's, and that is a
+    decision, not an open question.** It was escalated and it is settled here.
+
+    Charter v1.5 section 9 states the comparison it wants and names two
+    members: *the block's `policy_hash` and `threshold` MUST equal that policy
+    block's byte for byte*. It does not name `effective_at`, and the reason is
+    that the two members share a spelling and nothing else. Section 10.5.2
+    fixes the `rebind` member as `quorum_at + 259200 s` -- the maturation
+    instant of *this recovery* -- while the policy's is when *that policy* took
+    effect. They are different quantities on different timelines.
+
+    The evidence is decisive rather than interpretive: the specification's own
+    published chain carries them a month apart. In `VECTORS.md` V15, the
+    `guardian_policy` at block 2 states `effective_at 2026-08-07T12:19:52Z` and
+    the `rebind` at index 11 states `effective_at 2026-09-04T15:30:00Z`.
+    Charter v1.5 section 9 remarks on exactly that spread in the course of
+    ruling on the no-skew boundary. A verifier that required the two to be
+    byte-equal would reject V15 -- the chain the paper publishes as
+    conformant -- so the comparison is not merely unrequired, it is wrong.
+
+    FIX-ORDERS-2 Ruling 4's fourth bullet asks for it, and Part II's Ruling
+    6(a) note 1 records it as implemented, stricter than the charter, and
+    unable to reject a conforming chain. All three statements are false: the
+    order asks for a check the charter does not, and the note's argument --
+    that the comparison is safe *because* it runs against the policy the
+    preceding predicate already selected -- is the error, because the selected
+    policy's `effective_at` is precisely the value that differs. `policy_hash`
+    already says *which commitment* and, since it is a salted commitment over
+    one membership object published once, it already says *which publication*;
+    `effective_at` was never carrying the second half of that pair. Ruling 4's
+    other three bullets stand and are enforced above.
     """
     if detail["generation"] != state.generation + 1:
         raise ChainError(

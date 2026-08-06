@@ -11,8 +11,10 @@ from aida_id.errors import MemberSetError, PolicyError
 from aida_id.jcs import canonicalize
 from aida_id.tags import (
     DOMAIN_LABELS,
+    LABEL_ACTOR,
     LABEL_CLAIM_CODE,
     LABEL_FPR,
+    LABEL_GFPR,
     LABEL_SESSION,
     REGISTRY,
     SEPARATOR,
@@ -27,6 +29,7 @@ from aida_id.tags import (
     TAG_LEDGER,
     TAG_ONION_PROOF,
     TAG_REBIND,
+    TAG_WITHDRAWAL,
     Signer,
     check_members,
     check_signer,
@@ -47,10 +50,60 @@ def sample(tag: str) -> dict:
     }
 
 
-def test_registry_is_seventeen_tags_and_three_labels():
-    assert len(REGISTRY) == 17
-    assert len(SIGNATURE_TAGS) == 17
-    assert len(DOMAIN_LABELS) == 3
+def test_the_registry_is_eighteen_tags_and_five_labels():
+    """Charter v1.6 §3.1/§3.2: eighteen signature tags, five domain labels.
+
+    The counts moved for the first time since v1.2, and the charter requires
+    every site stating them to move in the same round. This asserts the counts,
+    the three new identifiers, the withdrawal row's closed member set, and --
+    the part that stops an over-broad edit -- that `LABEL_FPR` is **still
+    unkeyed**. Two of the five labels are keyed and three are not; a label that
+    covered both constructions would be the same defect as a tag covering two
+    message shapes.
+    """
+    assert len(REGISTRY) == 18
+    assert len(SIGNATURE_TAGS) == 18
+    assert len(DOMAIN_LABELS) == 5
+
+    assert TAG_WITHDRAWAL in REGISTRY
+    withdrawal = row(TAG_WITHDRAWAL)
+    assert withdrawal.signers == (Signer.ISSUER_KEY,)
+    assert withdrawal.members == ("ain", "issuer", "issuer_key_id", "withdrawn_at")
+    assert withdrawal.closed
+    assert withdrawal.section == "9.13"
+
+    assert LABEL_GFPR in DOMAIN_LABELS
+    assert LABEL_ACTOR in DOMAIN_LABELS
+    assert DOMAIN_LABELS[LABEL_GFPR].keyed is True
+    assert DOMAIN_LABELS[LABEL_GFPR].key_name
+    assert DOMAIN_LABELS[LABEL_ACTOR].keyed is True
+    assert DOMAIN_LABELS[LABEL_ACTOR].key_name
+
+    assert DOMAIN_LABELS[LABEL_FPR].keyed is False
+    assert DOMAIN_LABELS[LABEL_FPR].key_name == ""
+    assert DOMAIN_LABELS[LABEL_CLAIM_CODE].keyed is False
+    assert DOMAIN_LABELS[LABEL_SESSION].keyed is False
+
+
+def test_the_module_docstring_states_the_registry_counts():
+    """A published count stated in two places is two places for it to go stale.
+
+    `tags.py`'s opening sentence is one of the sites charter §3.1 requires to
+    move in the same round as the tables. It moved once by hand and would have
+    to again; this makes the next omission a test failure rather than a
+    reviewer's finding.
+    """
+    import aida_id.tags as tags_module
+
+    text = (tags_module.__doc__ or "").lower()
+    assert "eighteen signature tags" in text
+    assert "five non-signature domain labels" in text
+    # The superseded counts, as counts. The ordinal "seventeenth" survives on
+    # purpose: the module records *why* the seventeenth tag was refused a row
+    # of its own, and that disposition is what tells a reader the registry
+    # grows only when the registration rule says so.
+    assert "seventeen signature tags" not in text
+    assert "three non-signature domain labels" not in text
 
 
 def test_every_row_is_documented_and_versioned():
@@ -65,12 +118,22 @@ def test_every_row_is_documented_and_versioned():
 
 
 def test_labels_are_documented_and_disjoint_from_the_signature_tags():
-    assert set(DOMAIN_LABELS) == {LABEL_FPR, LABEL_CLAIM_CODE, LABEL_SESSION}
+    assert set(DOMAIN_LABELS) == {
+        LABEL_FPR,
+        LABEL_CLAIM_CODE,
+        LABEL_SESSION,
+        LABEL_GFPR,
+        LABEL_ACTOR,
+    }
     assert set(DOMAIN_LABELS).isdisjoint(REGISTRY)
     for label, entry in DOMAIN_LABELS.items():
         assert entry.label == label
         assert entry.purpose.strip()
         assert entry.section.strip()
+        # A keyed label names the secret it is keyed under, and an unkeyed one
+        # names none. A row that said "keyed" without saying under what would
+        # be the written-and-never-read column D-2 removed from `TagRow`.
+        assert bool(entry.key_name) is entry.keyed, label
 
 
 def test_no_tag_contains_the_separator_byte():

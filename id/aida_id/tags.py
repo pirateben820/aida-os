@@ -7,11 +7,35 @@ module may reach the signing bytes by any other route -- which is why
 `signing_bytes` is the only constructor here and why nothing public accepts
 raw bytes to sign.
 
-Seventeen signature tags and three non-signature domain labels. The tables
+Eighteen signature tags and five non-signature domain labels. The tables
 are complete for v1: a new signed object type, or a new message shape for an
 existing tag, needs a new tag and a specification version bump. An
 implementation MUST reject a signature it cannot attribute to exactly one
 row, and MUST know from context alone which tag it expects.
+
+**Why the eighteenth exists, and why the seventeenth was refused one.** The
+registry does not grow because a table got longer; it grows exactly when the
+registration rule says so, and a reader of this module should be able to see
+both halves of that rule from here. A withdrawal notice (charter §9.13) is a
+**new signed object type** carrying a member set no existing row names, which
+is the trigger of §3.3 met, so it takes a tag. The v1.4 widening of
+`.device_revoke` to a guardian signer was **refused** a tag on the same test:
+the guardian path signed the byte-identical five-member object under the
+identical tag, so no new object type and no new message shape existed, and the
+signer column -- which is not the message shape -- carried it instead. Reusing
+`.checkpoint` or `.ledger` here was considered and fails the first two
+sentences above: it would put two message shapes under one tag.
+
+Two of the five domain labels are **keyed**, and that distinction is a member
+of the row rather than a comment. `aida-id.v1.fpr` is an unsalted, unkeyed
+digest and stays exactly as it is for `issuer_key_id`, `device_id`,
+`revoked_by`, `old_root_fpr` and a device-class `actor_fpr` -- every one of
+which names a key a reader can already obtain. `aida-id.v1.gfpr` and
+`aida-id.v1.actor` name a **third party** -- a guardian, a moderator -- over a
+candidate set the chain publishes in the clear, where an unkeyed digest is a
+lookup table and not a pseudonym. A label is added rather than a mode bolted
+onto the existing one, because one label covering a keyed and an unkeyed
+construction is the same defect as one tag covering two message shapes.
 
 Member sets are closed. A signed object whose member set is not byte-exactly
 its row is rejected even when the signature verifies, because a valid
@@ -46,10 +70,13 @@ TAG_KEYCHAIN = "aida-id.v1.keychain"
 TAG_KEYCHAIN_CHECKPOINT = "aida-id.v1.keychain_checkpoint"
 TAG_RECEIPT = "aida-id.v1.receipt"
 TAG_ONION_PROOF = "aida-id.v1.onion_proof"
+TAG_WITHDRAWAL = "aida-id.v1.withdrawal"
 
 LABEL_FPR = "aida-id.v1.fpr"
 LABEL_CLAIM_CODE = "aida-id.v1.claim-code"
 LABEL_SESSION = "aida-msg.v1.session"
+LABEL_GFPR = "aida-id.v1.gfpr"
+LABEL_ACTOR = "aida-id.v1.actor"
 
 SEPARATOR = b"\x00"
 
@@ -98,11 +125,22 @@ class TagRow:
 
 @dataclass(frozen=True)
 class LabelRow:
-    """One row of the hash/AEAD domain-label table. Never a signature."""
+    """One row of the hash/AEAD domain-label table. Never a signature.
+
+    `keyed` and `key_name` are read, not decoration. A construction under a
+    keyed label takes a secret as its first argument and refuses to run
+    without one, so a caller that reaches for `label_preimage` alone on a keyed
+    label has skipped the key; `require_unkeyed` is what says so at the one
+    place the preimage is built. `key_name` names the secret in the charter's
+    own vocabulary -- `gfpr_key`, `actor_key` -- so a reader of the row knows
+    which value is missing, and an unkeyed row carries the empty string.
+    """
 
     label: str
     purpose: str
     section: str
+    keyed: bool = False
+    key_name: str = ""
 
 
 _ROWS: tuple[TagRow, ...] = (
@@ -270,6 +308,13 @@ _ROWS: tuple[TagRow, ...] = (
         purpose="ownership of an onion locator proved against the key the address encodes, not by a fetch",
         section="8.2.2",
     ),
+    TagRow(
+        tag=TAG_WITHDRAWAL,
+        signers=(Signer.ISSUER_KEY,),
+        members=("ain", "issuer", "issuer_key_id", "withdrawn_at"),
+        purpose="a lawful erasure, so a verifier drops its pin instead of reading a fork",
+        section="9.13",
+    ),
 )
 
 _LABEL_ROWS: tuple[LabelRow, ...] = (
@@ -287,6 +332,20 @@ _LABEL_ROWS: tuple[LabelRow, ...] = (
         label=LABEL_SESSION,
         purpose="AEAD associated data for a messaging session",
         section="11.4.3",
+    ),
+    LabelRow(
+        label=LABEL_GFPR,
+        purpose="KEYED guardian-fingerprint preimage, under the in-force policy's gfpr_key",
+        section="4.11",
+        keyed=True,
+        key_name="gfpr_key",
+    ),
+    LabelRow(
+        label=LABEL_ACTOR,
+        purpose="KEYED trust-event provenance tag, under the issuer's actor_key",
+        section="8.5",
+        keyed=True,
+        key_name="actor_key",
     ),
 )
 
@@ -395,19 +454,69 @@ def signing_bytes(tag: str, obj: Any) -> bytes:
     return tag.encode("utf-8") + SEPARATOR + canonicalize(obj)
 
 
+def label_row(label: str) -> LabelRow:
+    """Return the domain-label row for `label`, or refuse an unattributable one."""
+    try:
+        return DOMAIN_LABELS[label]
+    except (KeyError, TypeError):
+        raise PolicyError(
+            f"{label!r} is not one of the {len(DOMAIN_LABELS)} v1 domain labels",
+            rule="a domain label MUST be attributable to exactly one registry row",
+        ) from None
+
+
+def require_unkeyed(label: str) -> LabelRow:
+    """The row for an **unkeyed** label, refusing a keyed one.
+
+    Called by every plain-digest construction in the package, so that reaching
+    for a keyed label without its key is a typed refusal at the construction
+    rather than a digest that looks right and is a lookup table. Two labels
+    name third parties over a candidate set the chain publishes; computing one
+    of them unkeyed is the defect charter v1.6 §3.2 was written to close, and
+    it is not a defect prose can prevent.
+    """
+    entry = label_row(label)
+    if entry.keyed:
+        raise PolicyError(
+            f"{label} is a KEYED domain label and MUST be computed under its"
+            f" {entry.key_name}; an unkeyed digest under it is not a pseudonym",
+            rule=f"charter section {entry.section}: {label} is keyed",
+        )
+    return entry
+
+
+def require_keyed(label: str) -> LabelRow:
+    """The row for a **keyed** label, refusing an unkeyed one.
+
+    The mirror of `require_unkeyed`, and it exists so the two constructions
+    cannot be swapped in either direction: keying `aida-id.v1.fpr` would move
+    every `issuer_key_id`, `device_id` and `revoked_by` in the specification.
+    """
+    entry = label_row(label)
+    if not entry.keyed:
+        raise PolicyError(
+            f"{label} is an unkeyed domain label; keying it would move every"
+            " fingerprint the specification publishes",
+            rule=f"charter section {entry.section}: {label} is unkeyed",
+        )
+    return entry
+
+
 def label_preimage(label: str, payload: bytes | str | dict[str, Any] | list) -> bytes:
     """
     Return `UTF8(label) || 0x00 || payload` for a hash or AEAD domain label.
 
-    These three labels are never signature inputs. A mapping or list payload
+    None of these five labels is a signature input. A mapping or list payload
     is canonicalized; a string is encoded UTF-8; raw bytes (the fingerprint
     preimage's 32 key bytes) pass through.
+
+    This builds the preimage for a keyed label too -- `GFPR(k, K)` is
+    `HMAC-SHA256(k, label_preimage(LABEL_GFPR, K))` -- so it deliberately does
+    not refuse one. What refuses is the *construction*: `require_unkeyed` and
+    `require_keyed` are what a caller passes through before it decides whether
+    to reach for a hash or a MAC.
     """
-    if label not in DOMAIN_LABELS:
-        raise PolicyError(
-            f"{label!r} is not one of the {len(DOMAIN_LABELS)} v1 domain labels",
-            rule="a domain label MUST be attributable to exactly one registry row",
-        )
+    label_row(label)
     if isinstance(payload, (bytes, bytearray)):
         body = bytes(payload)
     elif isinstance(payload, str):
@@ -426,6 +535,9 @@ __all__ = [
     "SIGNATURE_TAGS",
     "SEPARATOR",
     "row",
+    "label_row",
+    "require_keyed",
+    "require_unkeyed",
     "check_members",
     "check_signer",
     "signing_bytes",
@@ -447,7 +559,10 @@ __all__ = [
     "TAG_KEYCHAIN_CHECKPOINT",
     "TAG_RECEIPT",
     "TAG_ONION_PROOF",
+    "TAG_WITHDRAWAL",
     "LABEL_FPR",
     "LABEL_CLAIM_CODE",
     "LABEL_SESSION",
+    "LABEL_GFPR",
+    "LABEL_ACTOR",
 ]

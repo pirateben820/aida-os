@@ -698,6 +698,23 @@ class FileNonceStore(NonceStore):
         `LEFTOVER_GRACE_SECONDS` is swept: by then no caller is still reading
         it, and the leak this closes is measured in hours, not milliseconds.
 
+        **Two graces cover a leftover and they do not conflict**, which is the
+        kind of thing that reads as a defect until someone works it out, so it
+        is worked out here once. `LEFTOVER_GRACE_SECONDS` (60 s) is this
+        method's rule. The mint-path sweep has its own, because a rename
+        preserves an mtime: a `.burned` file carries the stamp `_stamp_expiry`
+        put on the record, so `_expiry_from_stamp` reads it as an ordinary
+        expiring entry and the shared sweep leaves it alone until it is both
+        expired and outside `MINT_GRACE_SECONDS`. For a live nonce that stamp
+        is in the future, so no burn in flight is ever a candidate. The only
+        leftover the mint path can reach before this method would is one whose
+        nonce had *already expired* when it was burned, where losing the race
+        turns `burn`'s answer from "expired" into "not outstanding" -- two
+        refusals, and the caller is refused either way. Adding `.burned` to
+        the shared sweep's ignore list was considered and rejected: it would
+        make the automatic path blind to exactly the leak this method's first
+        paragraph exists to close.
+
         The expiring half is `store.sweep_expiring_directory`, the one such
         sweep in the tree -- this module no longer walks a store directory and
         decides expiry on its own, which is how the deny list and the nonce

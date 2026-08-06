@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1905,6 +1906,7 @@ class Built:
         threshold: int,
         new_root: SigningKey | None = None,
         ts: str | None = None,
+        method: str = "guardian_recovery",
     ) -> SigningKey:
         """Execute `request`'s recovery, returning the new root key.
 
@@ -1934,7 +1936,7 @@ class Built:
         self.add(
             "rebind",
             {
-                "method": "guardian_recovery",
+                "method": method,
                 "recovery_id": recovery_id,
                 "generation": opened["generation"],
                 "old_root_fpr": self.root_key.fingerprint,
@@ -1960,6 +1962,22 @@ class Built:
             ts,
         )
         return new_root
+
+    def trust_event(
+        self,
+        granted_by: str = "automatic",
+        *,
+        old: int = 0,
+        new: int = 2,
+        event: str = "first_login",
+        ts: str | None = None,
+    ) -> dict:
+        ts = ts or self.tick()
+        return self.add(
+            "trust_event",
+            {"event": event, "old": old, "new": new, "granted_by": granted_by},
+            ts,
+        )
 
     def login(self, device_id: str, ts: str | None = None) -> dict:
         ts = ts or self.tick()
@@ -3023,3 +3041,127 @@ def test_a_login_by_a_device_carrying_only_an_advisory_is_still_accepted():
     built.login(device.fingerprint)
     verdict = verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
     assert verdict.active_devices == (device.fingerprint,)
+
+
+# --------------------------------------------------------------------------
+# FIX-ORDERS-3 Cluster B
+# --------------------------------------------------------------------------
+
+
+# -- B-7: `rebind.detail.method` is a controlled vocabulary (Ruling 12) -----
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["guardians", "channel_recovery", "enrollment", "ANYTHING AT ALL"],
+)
+def test_a_rebind_method_outside_the_vocabulary_is_refused(method):
+    """Charter section 10.4: v1 defines exactly one value, `guardian_recovery`.
+
+    Section 10.6's disjoint-evidence argument leans on it in terms -- *`method`
+    has no value a channel could ever write* -- and an uncontrolled controlled
+    vocabulary is a record the chain cannot contradict.
+    """
+    built = Built()
+    built.binding()
+    device, dh = _device(1)
+    built.device_added(device, dh)
+    policy = built.guardian_policy(1, threshold=2, n=3)
+    request = built.rebind_requested("recovery-method")
+    guardians = [SigningKey.generate(), SigningKey.generate()]
+    with pytest.raises(ChainError):
+        built.rebind(
+            "recovery-method",
+            guardians,
+            request=request,
+            policy_hash=policy["detail"]["policy_hash"],
+            threshold=2,
+            method=method,
+        )
+
+
+def test_the_demo_chain_and_the_test_chain_agree_on_method():
+    """A structural pin: the package's worked example and this suite agree.
+
+    `demo.py` wrote `guardians` and this suite writes `guardian_recovery`, and
+    both chains verified, so nothing in the tree could say which was
+    conforming. The value is read out of `demo.py`'s source rather than
+    restated, so the pin cannot be satisfied by editing this line.
+    """
+    source = Path(ledger_mod.__file__).with_name("demo.py").read_text(encoding="utf-8")
+    written = set(re.findall(r'"method":\s*"([^"]*)"', source))
+    assert written, "demo.py writes no rebind method"
+    assert written == set(EVENTS["rebind"].enums["method"])
+
+
+# -- B-11: `granted_by` accepts a value charter section 8.5 forbids ---------
+
+
+@pytest.mark.parametrize(
+    "granted_by",
+    [
+        "AIDA-2C4T-8HJ1-KP60-5",
+        "NGT5X-TR2GF-8D629-NGYRM-HDE66",
+        "moderator#1234",
+        "@moderator",
+        "a moderator",
+    ],
+)
+def test_granted_by_refuses_an_ain_a_fingerprint_and_a_handle(granted_by):
+    """Charter section 8.5 (v1.6): `"automatic"` or a keyed 128-bit actor tag.
+
+    Sorting an issuer's chains by `granted_by` otherwise yields every decision
+    a moderator ever made, permanently, publicly, with timestamps -- a profile
+    of a person who is not the subject of the record.
+    """
+    built = Built()
+    built.binding()
+    with pytest.raises(ChainError) as excinfo:
+        built.trust_event(granted_by=granted_by)
+    assert "granted_by" in excinfo.value.message
+
+
+def test_granted_by_accepts_the_reserved_literal_and_a_keyed_actor_tag():
+    """The guard against over-correcting into "no actor may be recorded"."""
+    import base64
+
+    tag = base64.urlsafe_b64encode(bytes(range(16))).decode().rstrip("=")
+    built = Built()
+    built.binding()
+    built.trust_event(granted_by="automatic")
+    built.trust_event(granted_by=tag)
+    verify_chain(built.blocks, key_set=built.key_set, subject=AIN)
+
+
+# -- B-10: `reconstruct_preimages` answers neutrally where the row refuses --
+
+
+def test_reconstruct_preimages_refuses_a_block_the_row_forbids():
+    """Ruling 15(a): a public export MUST NOT answer *nothing to verify*.
+
+    The block is the one Ruling 5 deleted -- `device_revoked` carrying
+    `authority: "guardians"` and a `guardian_sigs` array -- assembled past the
+    writer. `verify_chain` and `detail_conforms` both refuse it; this function
+    returned `()`, which a third-party auditor holding only the block reads as
+    *this block names no holder signature*.
+    """
+    built = Built()
+    built.binding()
+    device, dh = _device(1)
+    built.device_added(device, dh)
+    guardians = [SigningKey.generate(), SigningKey.generate()]
+    forged = built.device_revoked_by_guardians(
+        device.fingerprint, guardians, forged=True
+    )
+    with pytest.raises(ChainError):
+        reconstruct_preimages(forged)
+
+
+def test_reconstruct_preimages_still_answers_nothing_for_an_advisory_block():
+    """The empty tuple keeps exactly one meaning: the row names no signature."""
+    built = Built()
+    built.binding()
+    device, dh = _device(1)
+    built.device_added(device, dh)
+    advisory = built.advisory_revoked(device.fingerprint)
+    assert reconstruct_preimages(advisory) == ()

@@ -9,11 +9,38 @@ and the charter v1.5 re-triage that followed it**.
 
 ```
 py -m pytest id/tests_v1 -q     947 passed, 0 failed, 0 skipped, 0 xfailed
-                                (three consecutive runs: 73.5 s, 73.5 s, 75.5 s)
+                                (three consecutive runs: 92.4 s, 95.7 s, 100.7 s)
 py -m pytest id/tests    -q      56 passed
 py -m aida_id.demo               completes, exit 0, no arguments, no network
 vector harness                   1569 rows, 0 not PASS, 0 parse warnings, V0-V26
+git status --porcelain id/identity   empty
 ```
+
+**One of those three runs took 100.7 s, and that number used to be the
+deadline.** `test_login.py` reads `NOW = now_ts()` once at collection and
+`test_expired_challenges_are_purged` spends 200 s of the ±300 s skew
+tolerance, so while the fixture store ran on the wall clock this file carried
+an undeclared deadline of 100 s of elapsed suite runtime — it passed at the
+85 s the round-two orders recorded and failed at 173 s, with a message about
+clock skew that named nothing about the suite's speed. The repair is one
+clock, not a wider tolerance: the fixture stores now take the fixture clock,
+and the wall-clock bound R-08 bought is asserted separately against a store
+that still has it.
+
+That the class is *closed* rather than *moved* was checked by making the suite
+arbitrarily slow rather than by reading it. A plugin sleeping 330 s between
+collection and execution — past `SKEW_SECONDS` — was run against the whole
+suite:
+
+```
+SLOWSUITE_DELAY=330 py -m pytest id/tests_v1 -q -p slowsuite
+                                947 passed in 427.49 s
+```
+
+No test in the suite now depends on how fast the suite runs. This is worth
+stating as a method and not just a result: a test whose correctness depends on
+elapsed runtime cannot be found by running the suite, only by running it
+*slowly*, and nothing in a green report distinguishes the two.
 
 Short version: **the card, the chain, enrollment, login and the receipt are
 real and they interlock.** Recovery is real only along the path the
@@ -24,10 +51,27 @@ which rather than letting a reader assume.
 
 ## Read this before the rest of the document
 
-**Round one closed twenty-four findings. Round two then found thirteen more,
-and most of them were round one's own repairs.** That is the fact this
-document has to lead with, because it is the only honest calibration of every
-confidence claim below it.
+**Two review rounds found thirty-seven defects — twenty-four, then thirteen —
+in a suite that was passing every test it had, both times.** That is the fact
+this document has to lead with, because it is the only honest calibration of
+every confidence claim below it. Round one closed twenty-four findings; round
+two then found thirteen more, and most of them were round one's own repairs.
+
+The number that matters is not thirty-seven. It is that **the suite was green
+on the morning of each review.** 734 tests passed while twenty-four defects
+were live; 847 passed while thirteen more were. A passing suite established,
+on both occasions, only that the code agreed with the questions somebody had
+already thought to ask — and the reviews' whole yield was questions nobody
+had. Three of round two's thirteen were a *correct* round-one fix applied to
+the one site an order named and not to the class it belonged to, which means
+even a defect that has been found, understood and repaired is not thereby
+closed.
+
+**What that means for confidence, stated as a prediction rather than a
+posture:** a third adversarial review of this tree is more likely than not to
+find defects, and the base rate says roughly one per thirty tests. Nothing
+below should be read as "verified" in any sense stronger than "this
+implementation agrees with the paper's published vectors and with itself".
 
 | | round one | round two |
 |---|---:|---:|
@@ -138,6 +182,87 @@ made it a configuration error), and R-08 now asserts that a future-dated
 challenge is refused at the door as well as being unable to expire anyone
 else's. In both cases the property the reviewer measured is still asserted.
 
+### The integration round: one escalation settled, four class sweeps re-run
+
+Four repair clusters edited disjoint modules and one of them escalated a
+question rather than deciding it. It is decided here.
+
+**The escalation: a `rebind`'s `effective_at` is NOT compared to the guardian
+policy's, and the cluster that refused the comparison was right.** Charter
+v1.5 §9 names two members the block must match byte for byte — `policy_hash`
+and `threshold` — and does not name `effective_at`. The two members share a
+spelling and nothing else: §10.5.2 fixes the `rebind`'s as `quorum_at +
+259200 s`, the maturation instant of *this recovery*, while the policy's is
+when *that policy* took effect. The evidence is not interpretive. In the
+published `VECTORS.md` V15, the `guardian_policy` at block 2 states
+`effective_at 2026-08-07T12:19:52Z` and the `rebind` at index 11 states
+`2026-09-04T15:30:00Z` — **a month apart, in the specification's own worked
+example.** A verifier requiring them equal would reject the chain the paper
+publishes as conformant. `FIX-ORDERS-2.md` Ruling 4's fourth bullet asks for
+the comparison and Part II records it as implemented, stricter than the
+charter, and unable to reject a conforming chain; all three are wrong, and the
+docstring in `_state_rebind` now says so instead of reporting the conflict
+unresolved. Ruling 4's other three bullets stand and are enforced.
+
+Six defect classes were then swept across the whole tree, independently of
+what the clusters reported. What that turned up:
+
+- **A comment describing a question the charter had since answered — one
+  function above the one the sweep checked.** `reconstruct_preimages`'s
+  docstring still read *"`guardian_policy` returns nothing: its `root_sig` is
+  the single declared exception, whose preimage is the guardian policy itself
+  and is deliberately withheld."* Charter v1.5 deleted that exception,
+  `_guardian_policy_preimages` has been in `_PREIMAGE_BUILDERS` ever since,
+  and every word of the sentence was false about the function it documented.
+  It survived because the ordered sweep grepped the phrasings the order
+  listed (`not settled`, `is a reading`, `v1.4`, `PENDING-FIXES`) and this
+  site spells the same superseded ruling differently. **A sweep keyed on
+  phrasings finds phrasings, not the class.**
+- **Two named bounds that no check read.** `MAX_CHANNEL_KIND_LENGTH = 32` and
+  `ONION_LENGTH` were defined, exported nowhere, referenced nowhere, while the
+  numbers they name sat spelled out inside `_CHANNEL_KIND_RE` and
+  `_ONION_RE`. Nothing was wrong today; raising the constant tomorrow would
+  have moved no check, silently. The tell is the twin one function away —
+  `require_handle` reads `MAX_HANDLE_LENGTH` and `require_channel_kind` read a
+  regex literal. Both patterns are now built from the constants (verified
+  byte-identical), and `ONION_LENGTH`, a pure restatement with no reader, is
+  deleted. A constant no check consults is not a check, and the fix is a
+  reader or a removal — never a comment.
+- **Per-request cost on the anonymous paths, re-measured rather than
+  re-read.** A challenge mint reads **0** records at 50, 250 and 1000
+  outstanding nonces (16.9 / 16.3 / 21.3 ms). A deny-list write — the
+  `verify_receipt` path — caps at **64** reads, the sweep budget, at 250 and
+  at 1000. Both are constants; the class holds. The honest residual is that
+  both sweeps still `scandir` and sort the whole directory before windowing to
+  the budget, so a listing cost of roughly 4 µs per outstanding entry
+  survives, against the 0.21 ms per entry the original finding measured.
+  Stated rather than claimed away.
+- **Two graces cover one nonce-store leftover.** `purge` applies
+  `LEFTOVER_GRACE_SECONDS` (60 s); the mint-path sweep reaches the same
+  `.burned` files through the shared primitive at `MINT_GRACE_SECONDS` (5 s),
+  because a rename preserves the mtime `_stamp_expiry` wrote. Judged safe and
+  documented rather than changed: for a live nonce the stamp is in the future,
+  so no burn in flight is ever a candidate, and the only reachable race is on
+  a nonce that had already expired — where the caller is refused either way,
+  with a different message. Adding `.burned` to the shared ignore list was
+  rejected: it would blind the automatic path to the leak `purge` exists to
+  close.
+- **Nothing found** for the coercion class (every configuration member reaches
+  its dataclass uncoerced; every numeric guard refuses `bool`, which is an
+  `int`), the disappearing-attribute class (two `getattr` calls remain,
+  `os.O_BINARY` and `os.O_DIRECTORY`, both genuine platform probes), or the
+  lock-coverage class (every read-modify-write of a store file is inside
+  `exclusive_lock`, and the three lock-required bodies say so in their
+  docstrings).
+
+Six further module-scope constants are defined and never read —
+`door._READS_NO_ROW`, `ledger._NO_PARTIAL`, `ledger._ADVISORY_ONLY`,
+`login._ATOMIC`, `login._AUDIENCE`, `trust._NO_DELETE`. All six are `rule=`
+prose strings that no rejection currently carries, not bounds that a check
+would consult, so none of them is a check that looks present and is not.
+They are recorded here rather than deleted, because the next reviewer will
+find them and should not have to re-derive the distinction.
+
 ---
 
 ## What is real
@@ -145,7 +270,7 @@ else's. In both cases the property the reviewer measured is still asserted.
 | Module | Lines | What it implements |
 |---|---:|---|
 | `jcs.py` | 133 | RFC 8785 canonicalization; refuses floats and non-finite numbers before they reach signed bytes |
-| `tags.py` | 453 | The complete signature-tag registry — seventeen tags, three domain labels — and `signing_bytes`, the only constructor of `UTF8(tag) ‖ 0x00 ‖ JCS(obj)` in the package |
+| `tags.py` | 453 | The complete signature-tag registry — eighteen tags, five domain labels (charter v1.6) — and `signing_bytes`, the only constructor of `UTF8(tag) ‖ 0x00 ‖ JCS(obj)` in the package |
 | `timefmt.py` | 181 | RFC 3339 UTC `Z` at second precision, the ±5 min skew, and the one validity-window predicate |
 | `crockford.py` | 113 | Crockford base-32, ASCII case folding only |
 | `ain.py` | 350 | The AIN, the Damm check character over Q32, and the v0 → v1 recomputation |
@@ -332,8 +457,12 @@ Three parts, all landed:
 - **A.** `tags.REGISTRY["aida-id.v1.device_revoke"].signers` gains
   `Signer.GUARDIAN_ROOT_KEY`. The guardian path signs the byte-identical
   five-member object under the identical tag, so it is a signer-column edit,
-  not a new tag. **The registry stays closed at seventeen tags** and no
-  published count changes.
+  not a new tag. **The registry stayed closed at seventeen tags** and no
+  published count changed. *(Superseded by charter v1.6 and FIX-ORDERS-3 D-7:
+  the registry is now **eighteen** tags and **five** domain labels. The
+  disposition above is not reversed — it is the record of a tag correctly
+  refused, because §3.3's trigger was not met there. `aida-id.v1.withdrawal`
+  meets it: a new signed object type with a member set no existing row names.)*
 - **B.** A device key revoked at or before a block's index authorizes nothing
   on that block or any later one. `HolderKeys` gained `revoked_at_index` and
   `resolve` now raises rather than returning None, because "does not resolve"
@@ -428,8 +557,9 @@ and `guardian_sigs` from its `signs`, so §9.6's member whitelist rejects a
 block carrying it on sight; `_GUARDIAN_AUTHORITY` and `_HOLDER_AUTHORITIES` are
 deleted; `TAG_DEVICE_REVOKE.signers` returns to `(ROOT_KEY, DEVICE_KEY)`.
 `Signer.GUARDIAN_ROOT_KEY` stays in the enum and on `.rebind` and `.cancel`;
-the registry still reports **seventeen tags and three domain labels** and no
-published count moves. No vector moves either — `VECTORS.md` has exactly one
+the registry reported **seventeen tags and three domain labels** at that round
+and no published count moved then. *(Superseded: charter v1.6 moves the counts to
+**eighteen tags and five domain labels**; see D-7.)* No vector moves either — `VECTORS.md` has exactly one
 `"authority"` occurrence and its value is `"root"`.
 
 Two things were deliberately *not* done. The branch was **not** kept and
