@@ -65,8 +65,18 @@ def validate(ain: str) -> bool:
 
 
 def normalize(ain: str) -> str:
-    """Uppercase and re-hyphenate a loosely-typed AIN."""
-    raw = "".join(c for c in ain.upper() if c in _ALPHABET)
+    """
+    Uppercase and re-hyphenate a loosely-typed AIN.
+
+    Accepts both the full form (AIDA-XXXX-XXXX-XXXX-C) and a bare
+    13-char body+checksum. The "AIDA" prefix is itself made of valid
+    Crockford chars (A, D, A), so it must be dropped BEFORE filtering
+    or it would inflate the significant-char count to 17.
+    """
+    text = "".join(ain.upper().split()).replace("-", "")
+    if text.startswith("AIDA") and len(text) != 13:
+        text = text[4:]
+    raw = "".join(c for c in text if c in _ALPHABET)
     if len(raw) != 13:
         raise ValueError(f"AIN must have 13 significant chars, got {len(raw)}")
     return f"AIDA-{raw[0:4]}-{raw[4:8]}-{raw[8:12]}-{raw[12]}"
