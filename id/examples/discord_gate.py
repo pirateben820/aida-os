@@ -33,9 +33,16 @@ async def on_join_command(user_ain: str) -> str:
         result = r.json()
 
     if result.get("ok"):
-        # grant the Discord role that matches their rank
+        # Grant the Discord role that matches their rank.
+        #
+        # Note `home_rank`, not `rank`. Everything that crosses an
+        # instance boundary is namespaced, so a stray
+        # `local_user.update(lookup)` raises a KeyError instead of
+        # quietly promoting somebody. What the number means here is
+        # THIS server's decision — the node is stating an opinion, not
+        # issuing a credential.
         lookup = (await _lookup(ain.normalize(user_ain)))
-        return f"Welcome aboard, {lookup['display_name']}! Rank: {lookup['rank']}"
+        return f"Welcome aboard, {lookup['display_name']}! Rank: {lookup['home_rank']}"
 
     todo = "\n".join(f"  • {m}" for m in result.get("missing", []))
     return f"Not yet — you still need to:\n{todo}"

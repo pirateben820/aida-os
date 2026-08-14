@@ -1,9 +1,25 @@
 """
-Verify and load .id files.
+Verify and load .id session files.
 
-Agents call `load()` to get a verified IdentityFile for the active session.
-The active session path is read from the AIDA_SESSION env var, which
-aidad sets when it spawns agent processes.
+Agents call `load()` to get a verified IdentityFile for the active
+session. The active session path is read from the AIDA_SESSION env var,
+which aidad sets when it spawns agent processes.
+
+Two signatures, two different questions
+---------------------------------------
+`signature` is the instance's, and answers "did this machine issue this
+session?" That is the right question for a session token and the wrong
+question for an identity — it was previously the ONLY check, which is
+why `payload.public_key` was decoration and why a card meant nothing on
+any other machine.
+
+`member_signature` is the member's, and answers "does the person named
+here agree?" Verified against `payload.public_key`, so the key in the
+document is finally load-bearing.
+
+For anything portable, use `card.verify_card()` instead. It checks a
+self-signed card against its own embedded key and needs no shared state
+with the issuer — no key file, no registry, no network.
 """
 from __future__ import annotations
 
@@ -35,7 +51,7 @@ class IdentityError(Exception):
 
 
 def _verify_sig(public_key_path: Path, data: bytes, sig_hex: str) -> bool:
-    """Return True if sig_hex is a valid signature over data."""
+    """Return True if sig_hex is a valid instance signature over data."""
     try:
         sig_bytes = bytes.fromhex(sig_hex)
     except ValueError:
@@ -47,14 +63,37 @@ def _verify_sig(public_key_path: Path, data: bytes, sig_hex: str) -> bool:
             key = load_pem_public_key(raw_pem)
             key.verify(sig_bytes, data)
             return True
-        except (InvalidSignature, Exception):
+        except Exception:
             return False
 
-    # Dev fallback: HMAC-SHA256
+    # Dev fallback: HMAC-SHA256 over a machine-local secret. Valid only
+    # for session tokens, which never leave this machine — `keys.py`
+    # has no equivalent, so nothing portable can be signed this way.
     seed = socket.gethostname() + str(os.getuid() if hasattr(os, "getuid") else 0)
     secret = hashlib.sha256(seed.encode()).digest()
     expected = hmac.new(secret, data, hashlib.sha256).digest()
     return hmac.compare_digest(expected, sig_bytes)
+
+
+def verify_member_signature(id_file: IdentityFile) -> bool:
+    """
+    Check the member's countersignature against `payload.public_key`.
+
+    Returns False when absent, malformed, or wrong. Callers that care
+    should pass `require_member_signature=True` to `load()` rather than
+    treating a missing signature as acceptable.
+    """
+    from . import keys
+
+    if not id_file.member_signature or not id_file.payload.public_key:
+        return False
+    if not keys.CRYPTO_AVAILABLE:
+        return False
+    return keys.verify(
+        id_file.payload.public_key,
+        id_file.canonical_bytes(),
+        id_file.member_signature,
+    )
 
 
 def load(
@@ -62,6 +101,7 @@ def load(
     session_dir: Path = _SESSION_DIR,
     public_key_path: Path = _SYSTEM_PUBLIC_KEY_PATH,
     skip_signature: bool = False,
+    require_member_signature: bool = False,
 ) -> IdentityFile:
     """
     Load and verify the .id file for a session.
@@ -91,6 +131,12 @@ def load(
         valid = _verify_sig(public_key_path, id_file.canonical_bytes(), id_file.signature)
         if not valid:
             raise IdentityError("Identity file signature is invalid — possible tampering")
+
+    if require_member_signature and not verify_member_signature(id_file):
+        raise IdentityError(
+            "Session is not countersigned by the member's key — "
+            "the instance vouches for it but the person does not"
+        )
 
     log.info("Identity verified: %s", id_file.summary())
     return id_file

@@ -1,22 +1,36 @@
 """
-Create and sign .id files.
+Create and sign .id session files.
 
-The system keypair lives at /etc/aida/identity/{private,public}.key
-and is generated once at first boot by `aida-keygen` (see setup/).
-User keypairs are generated at account creation and stored in
-/home/<user>/.aida/identity/.
+The system keypair lives at /etc/aida/identity/{private,public}.key and
+is generated once at first boot by `aida-keygen` (see setup/). Member
+keypairs live in /home/<user>/.aida/identity/ and are managed by
+`keys.py`.
 
-Signing uses Ed25519 via the standard `cryptography` library.
-If the library is absent, issuer falls back to a HMAC-SHA256 stub
-so the rest of the system can still run (signature won't be
-verifiable externally, but the format is intact).
+Two keys, two roles
+-------------------
+The INSTANCE key signs the session: "this machine issued this login".
+The MEMBER key countersigns: "and I am the person it was issued to".
+
+Only the first is required, because a session token never leaves the
+machine that made it. Portable documents are a different code path
+entirely — `card.issue_card()` — and that one has no fallback: it
+signs with the member's Ed25519 key or it raises.
+
+The HMAC fallback
+-----------------
+`_sign()` still degrades to HMAC-SHA256 when `cryptography` is missing,
+so a dev box without the `[full]` extra can run. That is safe for a
+session token and would be a disaster for a card: an HMAC "signature"
+is unverifiable by anyone who does not hold the secret, so the document
+would look signed and be worthless everywhere else. Pass `strict=True`
+— as every portable path does — to make the fallback raise instead.
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import socket
 import uuid
@@ -26,9 +40,11 @@ from pathlib import Path
 from .model import CapabilityGrant, IdPayload, IdentityFile
 from . import ain as ain_mod
 
+log = logging.getLogger(__name__)
+
 _SYSTEM_PRIVATE_KEY_PATH = Path("/etc/aida/identity/private.key")
 _SESSION_DIR = Path("/run/aida/sessions")
-_AIN_REGISTRY = Path("/var/lib/aida/ain_registry.json")  # uid -> permanent AIN
+_AIN_REGISTRY = Path("/var/lib/aida/ain_registry.json")  # uid -> AIN (cache)
 
 # Try to import Ed25519 support; fall back gracefully in dev environments.
 try:
@@ -48,15 +64,29 @@ except ImportError:
     _CRYPTO_AVAILABLE = False
 
 
-def _sign(private_key_path: Path, data: bytes) -> str:
+class InsecureSigningRefused(RuntimeError):
+    """Raised when a real signature was required and only the HMAC stub exists."""
+
+
+def _sign(private_key_path: Path, data: bytes, strict: bool = False) -> str:
     """Sign data and return hex-encoded signature."""
     if _CRYPTO_AVAILABLE and private_key_path.exists():
         raw_pem = private_key_path.read_bytes()
         key = load_pem_private_key(raw_pem, password=None)
-        sig = key.sign(data)
-        return sig.hex()
+        return key.sign(data).hex()
+
+    if strict:
+        missing = "cryptography is not installed" if not _CRYPTO_AVAILABLE \
+            else f"no key at {private_key_path}"
+        raise InsecureSigningRefused(
+            f"refusing to sign with the HMAC dev stub ({missing}). "
+            "An HMAC signature cannot be verified by anyone else, so a "
+            "document carrying one is unusable off this machine. "
+            "Install the extra:  pip install -e '.[full]'"
+        )
+
     # Dev fallback: HMAC-SHA256 keyed on a machine-local secret.
-    # NOT cryptographically equivalent to Ed25519 — for development only.
+    # NOT cryptographically equivalent to Ed25519 — session tokens only.
     secret = _dev_secret()
     return hmac.new(secret, data, hashlib.sha256).hexdigest()
 
@@ -67,13 +97,30 @@ def _dev_secret() -> bytes:
     return hashlib.sha256(seed.encode()).digest()
 
 
-def _ain_for_uid(uid: str, registry_path: Path = _AIN_REGISTRY) -> str:
+def _ain_for_uid(
+    uid: str,
+    registry_path: Path = _AIN_REGISTRY,
+    public_key: str = "",
+) -> str:
     """
-    Return the user's permanent AIN, creating one on first enrollment.
+    Return the user's permanent AIN.
 
-    The AIN survives logout, re-install, and re-login — it is bound to
-    the uid in a persistent registry, never regenerated.
+    With a public key, the number is DERIVED from it — the same key
+    yields the same AIN on every machine, forever, so the registry
+    becomes a cache rather than the thing the identity depends on.
+    Deleting `/var/lib/aida/ain_registry.json` used to erase every
+    "permanent" number on the box; now it costs a recomputation.
+
+    Without a key we fall back to a random number and the registry is
+    load-bearing again. That path exists for guest passes and for
+    identities created before keys, and it is the one to avoid.
     """
+    if public_key:
+        try:
+            return ain_mod.derive(public_key)
+        except ValueError:
+            log.warning("public_key is malformed; falling back to registry AIN")
+
     registry: dict = {}
     if registry_path.exists():
         try:
@@ -90,7 +137,7 @@ def _ain_for_uid(uid: str, registry_path: Path = _AIN_REGISTRY) -> str:
         registry_path.parent.mkdir(parents=True, exist_ok=True)
         registry_path.write_text(json.dumps(registry, indent=2), encoding="utf-8")
         from . import ledger
-        ledger.append(new_ain, "enrolled", detail={"uid": uid})
+        ledger.append_local(new_ain, "enrolled", detail={"uid": uid})
     except Exception:
         pass  # dev environments without /var/lib/aida
     return new_ain
@@ -108,11 +155,18 @@ def issue(
     public_key_b64: str = "",
     private_key_path: Path = _SYSTEM_PRIVATE_KEY_PATH,
     session_dir: Path = _SESSION_DIR,
+    member_private_key=None,
+    ain_registry: Path = _AIN_REGISTRY,
 ) -> IdentityFile:
     """
     Create, sign, and write an .id file for a user session.
 
-    Returns the IdentityFile object. The file is written to
+    Pass `member_private_key` to bind the session to a real member key:
+    the AIN is then derived from it, `payload.public_key` is filled from
+    it, and the member countersigns. Without it you get the old
+    behaviour — an instance-signed token with an unbound number.
+
+    Returns the IdentityFile. The file is written to
     session_dir/<session_id>.id automatically.
     """
     now = datetime.now(timezone.utc)
@@ -120,16 +174,28 @@ def issue(
     session_id = str(uuid.uuid4())
     user_uid = uid or str(uuid.uuid4())
 
+    if member_private_key is not None:
+        from . import keys
+        public_key = keys.public_of(member_private_key)
+    elif public_key_b64:
+        public_key = f"ed25519:{public_key_b64}"
+    else:
+        public_key = "ed25519:"
+
     payload = IdPayload(
         uid=user_uid,
-        ain=_ain_for_uid(user_uid),
+        ain=_ain_for_uid(
+            user_uid,
+            registry_path=ain_registry,
+            public_key=public_key if member_private_key else "",
+        ),
         username=username,
         display_name=display_name,
         email=email,
         session_id=session_id,
         issued_at=now.isoformat(),
         expires_at=expires.isoformat(),
-        public_key=f"ed25519:{public_key_b64}" if public_key_b64 else "ed25519:",
+        public_key=public_key,
         roles=roles or ["user"],
         capabilities=capabilities or CapabilityGrant(),
         machine_id=socket.gethostname(),
@@ -140,8 +206,12 @@ def issue(
         signature="",   # placeholder — we sign after constructing canonical bytes
     )
 
-    sig = _sign(private_key_path, id_file.canonical_bytes())
-    id_file.signature = sig
+    if member_private_key is not None:
+        # Countersign first: it mutates public_key, which is inside the
+        # bytes the instance signature covers.
+        id_file.sign_as_member(member_private_key)
+
+    id_file.signature = _sign(private_key_path, id_file.canonical_bytes())
 
     out_path = session_dir / f"{session_id}.id"
     id_file.to_file(out_path)

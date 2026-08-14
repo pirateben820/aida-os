@@ -25,6 +25,17 @@ Events that lower score
 Score is clamped to [0, 10] at all times.
 It is NOT reset on logout — it persists in the user database
 and is re-embedded into new .id files at login.
+
+Trust is LOCAL and stays local. It is this instance's opinion, formed
+from what this instance watched happen, so it is not on the member's
+card and it is not something another machine should adopt. When it
+crosses a boundary at all it is spelled `home_trust` (see
+`model.public_record` and `attest.py`) — a claim about somebody else's
+house, worth zero here unless an admin decided otherwise.
+
+The events land in this instance's observation log, not the member's
+signed chain: "we watched their session get killed" is something we
+observed, not something they authored.
 """
 from __future__ import annotations
 
@@ -73,6 +84,20 @@ def apply_event(
 
     id_file.payload.trust_score = new
 
+    # Apply the tier change BEFORE signing. It used to be applied after
+    # the file had already been signed and written, so the new rank
+    # never reached disk and the returned object carried a signature
+    # that no longer matched its own payload.
+    old_rank, new_rank = rank_for_score(old), rank_for_score(new)
+    if old_rank != new_rank:
+        id_file.payload.rank = new_rank
+
+    # The instance just rewrote the payload, so any member
+    # countersignature over the old bytes is now stale. Drop it rather
+    # than leave a signature that no longer matches what it covers —
+    # the member did not agree to this change and should not appear to.
+    id_file.member_signature = ""
+
     # Re-sign with updated payload
     id_file.signature = _sign(private_key_path, id_file.canonical_bytes())
 
@@ -87,19 +112,18 @@ def apply_event(
         old, new, id_file.payload.username, event,
     )
 
-    # Record to the tamper-evident ledger; rank tier crossings get their
-    # own block so Discord bridges can react to them in real time.
+    # Record to this instance's observation log — we watched this
+    # happen, the member did not sign it. Tier crossings get their own
+    # entry so Discord bridges can react to them in real time.
     if id_file.payload.ain:
         from . import ledger
         try:
-            ledger.append(
+            ledger.append_local(
                 id_file.payload.ain, "trust_event",
                 detail={"event": event, "old": old, "new": new},
             )
-            old_rank, new_rank = rank_for_score(old), rank_for_score(new)
             if old_rank != new_rank:
-                id_file.payload.rank = new_rank
-                ledger.append(
+                ledger.append_local(
                     id_file.payload.ain, "rank_changed",
                     detail={"from": old_rank, "to": new_rank},
                 )

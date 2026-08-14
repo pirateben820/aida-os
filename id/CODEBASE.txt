@@ -2,6 +2,19 @@
 Read CLAUDE.md for the map, docs/HANDBOOK.md for how to change everything.
 Binary assets (identity/assets/*.png, card.html) omitted.
 
+!! STALE AS OF 2026-08-14 - DO NOT TRUST THE SOURCE BELOW !!
+
+The federation pass rewrote ledger.py, verify.py, issuer.py, model.py,
+ain.py and cli.py, and added six modules that are missing here
+entirely: canonical.py, keys.py, card.py, attest.py, presentation.py
+and store.py. The ledger.py and issuer.py listed below still contain
+the three bugs that pass fixed - unsigned multi-writer chains,
+instance-signed cards, and registry-bound random AINs.
+
+Read the real files under identity/, and docs/federation.md for why
+they are shaped the way they are. Regenerate this dump before relying
+on it again.
+
 ==============================================================================
 FILE: id/pyproject.toml
 ==============================================================================

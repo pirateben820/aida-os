@@ -110,11 +110,16 @@ def admit(id_file: IdentityFile, place: PlaceRequirement) -> bool:
     ok, missing = check_admission(id_file, place)
     ain = id_file.payload.ain
     from . import ledger
+
+    # An admission is something this instance decided, not something the
+    # member signed, so it goes in the observation log. It used to be
+    # appended to the member's own chain — which both broke single-writer
+    # and published the member's door history to anyone who asked.
     if ok:
-        ledger.append(ain, "member_joined", actor=place.place_id,
-                      detail={"place": place.label or place.place_id})
+        ledger.append_local(ain, "member_joined", actor=place.place_id,
+                            detail={"place": place.label or place.place_id})
         log.info("%s admitted to %s", ain, place.place_id)
     else:
-        ledger.append(ain, "admission_denied", actor=place.place_id,
-                      detail={"missing": missing})
+        ledger.append_local(ain, "admission_denied", actor=place.place_id,
+                            detail={"missing": missing})
     return ok

@@ -1,29 +1,33 @@
 """
-.id file format — AIDA OS identity token.
+.id file format — AIDA OS session token.
 
-An .id file is a signed JSON document that describes a logged-in user.
-It is created at login, lives in /run/aida/sessions/<session_id>.id,
-and is readable by any agent or service that needs to know who is present.
+An .id file describes a logged-in user. It is created at login, lives in
+/run/aida/sessions/<session_id>.id, and is readable by any agent or
+service that needs to know who is present.
 
-Structure
----------
-{
-  "version": 1,
-  "payload": { ... },   # all claims
-  "signature": "..."    # Ed25519 over canonical JSON of payload, hex-encoded
-}
+    { "version": 1, "payload": {...},
+      "signature": "...",          # by the INSTANCE key
+      "member_signature": "..." }  # by the MEMBER key (optional)
 
-The payload is the single source of truth. The signature lets any party
-verify the file has not been tampered with since the system issued it.
+This file is LOCAL. It is a session token, not an identity — it carries
+rank, trust and capabilities, which are judgements this machine made,
+and it is signed by this machine. Handing it to another instance means
+nothing there, and it should not be treated as if it did.
+
+The portable document is `card.MemberCard`: self-signed by the member,
+carrying no rank, no trust and no capabilities. `to_card()` below cuts
+one from a session.
+
+`member_signature` exists because `payload.public_key` used to be pure
+decoration — nothing ever verified against it, so the member's key was
+listed on a document their key had never touched. Now the member can
+countersign their own session payload, and `verify.verify_member_signature()`
+checks it against the key in the payload.
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import time
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated
 
 from pydantic import BaseModel, Field
 
@@ -132,23 +136,63 @@ class IdPayload(BaseModel):
 
 
 class IdentityFile(BaseModel):
-    """Top-level .id document — payload + detached signature."""
+    """Top-level .id document — payload plus detached signatures."""
     version: int = 1
     payload: IdPayload
-    signature: str          # hex-encoded Ed25519 signature over canonical_json(payload)
+    signature: str          # hex Ed25519 by the INSTANCE key, over canonical bytes
+    member_signature: str = ""   # hex Ed25519 by payload.public_key, same bytes
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
     def canonical_bytes(self) -> bytes:
-        """Stable bytes that were (or will be) signed — sorted keys, no whitespace."""
-        return json.dumps(
-            self.payload.model_dump(),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
-        ).encode()
+        """
+        Stable bytes that were (or will be) signed.
+
+        Delegates to `canonical.canonical_bytes` so this document is
+        serialised exactly like cards, attestations and ledger blocks —
+        one implementation, one set of bytes, no cross-format drift.
+        """
+        from . import canonical
+        return canonical.canonical_bytes(self.payload.model_dump())
+
+    def sign_as_member(self, private_key) -> str:
+        """
+        Countersign this session with the member's own key.
+
+        Makes `payload.public_key` mean something on this document: the
+        member is asserting the session is theirs, rather than the
+        machine asserting it on their behalf.
+        """
+        from . import keys
+        expected = keys.public_of(private_key)
+        if self.payload.public_key and self.payload.public_key != expected:
+            raise ValueError(
+                "key does not match payload.public_key — refusing to countersign "
+                "a session issued to somebody else"
+            )
+        self.payload.public_key = expected
+        self.member_signature = keys.sign(private_key, self.canonical_bytes())
+        return self.member_signature
+
+    def to_card(self, private_key, *, seq: int = 0, ledger_tip: str = "", **kwargs):
+        """
+        Cut a portable member card from this session.
+
+        Only the durable facts cross over — AIN, key, display name.
+        Rank, trust, capabilities and the session id are left behind by
+        construction: `CardPayload` has nowhere to put them.
+        """
+        from . import card as card_mod
+        return card_mod.issue_card(
+            private_key,
+            display_name=self.payload.display_name,
+            ain=self.payload.ain,
+            seq=seq,
+            ledger_tip=ledger_tip or card_mod.ZERO_TIP,
+            **kwargs,
+        )
 
     def to_file(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -167,8 +211,8 @@ class IdentityFile(BaseModel):
     # ------------------------------------------------------------------
 
     def is_expired(self) -> bool:
-        exp = datetime.fromisoformat(self.payload.expires_at)
-        return datetime.now(timezone.utc) > exp
+        from . import canonical
+        return canonical.utcnow() > canonical.parse_iso(self.payload.expires_at)
 
     def can(self, capability: str) -> bool:
         """Return True if the user has an explicit 'can' grant for capability."""
@@ -197,18 +241,27 @@ class IdentityFile(BaseModel):
         """
         The PUBLIC subset served at /identity/lookup/{ain}.
 
-        This is everything a Discord bot or website is allowed to see:
-        rank + trust for privilege mapping, signed agreements for gating,
-        verified handles for "this discord account really is this person".
-        Never includes email, capabilities, session ids, or keys.
+        Everything a Discord bot or website is allowed to see: signed
+        agreements for gating, verified handles for "this discord
+        account really is this person". Never email, capabilities,
+        session ids, or keys.
+
+        Note `home_rank` / `home_trust`. Anything leaving this instance
+        is namespaced, because the receiving side has a `rank` column
+        and a `trust_score` column and the gap between those two names
+        is the only thing stopping `local.update(remote)` from handing
+        a stranger authority. Renaming on the way out means the mistake
+        raises a KeyError instead of granting something. What the number
+        means is a decision for whoever receives it — this is one
+        machine's opinion, not a credential.
         """
         p = self.payload
         return {
             "ain": p.ain,
             "username": p.username,
             "display_name": p.display_name,
-            "rank": p.rank,
-            "trust_score": p.trust_score,
+            "home_rank": p.rank,
+            "home_trust": p.trust_score,
             "title": p.title,
             "stamps_count": len(p.stamps),
             "agreements": [a.id for a in p.agreements],

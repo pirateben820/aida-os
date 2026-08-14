@@ -101,10 +101,17 @@ Default is **deny** — a capability must appear in `can` to be granted, matchin
 
 Discord bots and websites never read `.id` files directly. They use:
 
-- `GET /identity/lookup/{ain}` — returns the public subset only (`IdentityFile.public_record()`): rank, trust score, agreement ids, verified handles. Never email, capabilities, or session data. Every lookup is itself recorded to the ledger.
-- `GET /identity/ledger/{ain}` — the full tamper-evident audit trail.
+- `GET /identity/lookup/{ain}` — the public subset only: display name, public key, and `home_rank`/`home_trust`. Never email, capabilities, or session data. The `home_` prefix is deliberate: what leaves this node is one node's opinion, and the namespacing means a receiving system that does `local.update(remote)` raises instead of promoting somebody.
+- `GET /.well-known/aida/{ain}.json` — the member's self-signed card. Self-verifying, so it does not matter who served it.
+- `GET /identity/ledger/{ain}` — the member's own signed history.
 
-The **ledger** (`identity/ledger.py`) is a blockchain-style hash chain at `/var/lib/aida/ledger/<ain>.chain`. Every event (enrollment, login, rank change, agreement signed, Discord role sync, lookups) is a block containing the SHA-256 of the previous block — history cannot be edited or truncated without breaking the chain. `ledger.verify_chain(ain)` detects tampering; `ledger.anchor(ain)` returns the tip hash for free external timestamping (post it to a gist/Discord/on-chain).
+The **ledger** (`identity/ledger.py`) is two hash chains, not one.
+
+`/var/lib/aida/ledger/member/<AIN>.chain` is the member's own history — genesis, device changes, key rotations, signed agreements. Every block carries the member's Ed25519 signature as well as the SHA-256 of the previous block, so history cannot be edited, truncated, *or rebuilt from scratch* without the member's key. This is the chain that travels with a card and the one served over HTTP. `ledger.verify_chain(ain)` re-links, re-hashes and re-checks every signature; `ledger.anchor(ain)` returns the tip hash for free external timestamping (post it to a gist, Discord, or an on-chain tx).
+
+`/var/lib/aida/ledger/instance/<id>/<AIN>.log` is what this node observed — logins, lookups, trust events, rank changes. Unsigned, many writers, and **never served**. Lookups live here specifically because they used to live in the member's chain, which is published: asking who somebody was also published everyone who had ever asked. Observations belong to the observer.
+
+See [federation.md](federation.md) for why the split exists and what else it fixed.
 
 ### Identity grades & the enrollment funnel
 

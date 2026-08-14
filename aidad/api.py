@@ -34,6 +34,21 @@ class AdmissionBody(BaseModel):
     min_trust: int = 0
 
 
+class ImportCardBody(BaseModel):
+    card: dict
+    attestations: list[dict] = []
+
+
+def _identity_db():
+    """Open the identity store, or None where it is not provisioned."""
+    from identity import store
+
+    try:
+        return store.open_db()
+    except Exception:  # pragma: no cover - dev boxes without /var/lib/aida
+        return None
+
+
 def build_app(daemon: "AidaDaemon") -> FastAPI:
     app = FastAPI(title="aidad", version="0.1.0")
 
@@ -101,27 +116,125 @@ def build_app(daemon: "AidaDaemon") -> FastAPI:
     @app.get("/identity/lookup/{ain}")
     async def identity_lookup(ain: str):
         """
-        Public AIN lookup. Returns rank, trust, agreements, verified
-        handles — never email, capabilities, or session data.
-        Every lookup is recorded to the AIN's ledger so the user can
-        see who checked their card.
+        Public AIN lookup. Returns namespaced home_rank / home_trust,
+        agreements and verified handles — never email, capabilities,
+        keys or session data.
+
+        Resolution order is store first, live sessions second. It used
+        to be live sessions ONLY, which meant a public "who is this?"
+        returned 404 whenever the person happened to be logged out —
+        an identity that exists only while its owner is at the keyboard
+        is not an identity.
+
+        The lookup is recorded to THIS INSTANCE's observation log, not
+        to the member's chain. It used to go to the member's chain, and
+        that chain is published at /identity/ledger/{ain} — so asking
+        who somebody was also published the list of everyone who had
+        ever asked. Observations belong to the observer.
         """
-        from identity import ain as ain_mod, ledger, load_all
+        from identity import ain as ain_mod, ledger, load_all, store
 
         if not ain_mod.validate(ain):
             return {"error": "invalid AIN format or checksum"}
 
         norm = ain_mod.normalize(ain)
+
+        def note_lookup():
+            # Only for AINs we actually know. Logging misses too would
+            # let anyone create a file per guessed AIN by hammering this
+            # public endpoint.
+            try:
+                ledger.append_local(norm, "lookup", actor="api")
+            except OSError:  # pragma: no cover - unwritable ledger dir
+                pass
+
+        conn = _identity_db()
+        if conn is not None:
+            card = store.known_card(conn, norm)
+            if card is not None:
+                note_lookup()
+                local = store.permission_view(conn, norm)
+                return {
+                    "ain": card.payload.ain,
+                    "display_name": card.payload.display_name,
+                    "public_key": card.payload.public_key,
+                    "fingerprint": card.fingerprint(),
+                    "seq": card.payload.seq,
+                    "expires_at": card.payload.expires_at,
+                    "ain_derivation": card.payload.ain_derivation,
+                    # Present only for people this instance actually
+                    # admitted, and namespaced on the way out.
+                    "home_rank": local["rank"] if local else "",
+                    "home_trust": local["trust_score"] if local else 0,
+                    "local_member": local is not None,
+                }
+
         try:
             sessions = load_all()
         except Exception:
             sessions = []
-
         for id_file in sessions:
             if id_file.payload.ain == norm:
-                ledger.append(norm, "lookup", actor="api")
+                note_lookup()
                 return id_file.public_record()
-        return {"error": "AIN not found or not active on this node"}
+
+        return {"error": "AIN not known to this node"}
+
+    @app.get("/.well-known/aida/{ain}.json")
+    async def well_known_card(ain: str):
+        """
+        Discovery tier 2: serve a member's card over plain HTTPS.
+
+        Tier 1 is the member handing the file over — paste, QR, USB
+        stick — and that path must never stop working, so this endpoint
+        is a convenience and never a dependency. Anything it returns is
+        self-verifying, which is why it is safe to let any mirror serve
+        it: the signature decides, not the hostname.
+        """
+        from identity import ain as ain_mod, store
+
+        if not ain_mod.validate(ain):
+            return {"error": "invalid AIN format or checksum"}
+        conn = _identity_db()
+        if conn is None:
+            return {"error": "identity store not available on this node"}
+        card = store.known_card(conn, ain_mod.normalize(ain))
+        if card is None:
+            return {"error": "no card on file for this AIN"}
+        return card.model_dump()
+
+    @app.post("/identity/import")
+    async def identity_import(body: ImportCardBody):
+        """
+        Take in a foreign card. Read-only by construction.
+
+        There is no code path from here to `local_members`, so this
+        cannot grant anything — not "does not currently grant", cannot.
+        Attestations ride along as evidence and are worth zero unless
+        their issuer is on this instance's allowlist.
+        """
+        from identity import store
+        from identity.attest import Attestation
+        from identity.card import EquivocationError, MemberCard
+
+        conn = _identity_db()
+        if conn is None:
+            return {"error": "identity store not available on this node"}
+        try:
+            card = MemberCard.model_validate(body.card)
+            attestations = [Attestation.model_validate(a) for a in body.attestations]
+            result = store.import_card(conn, card, attestations=attestations)
+        except store.RevokedIdentity as exc:
+            return {"error": f"revoked: {exc}"}
+        except EquivocationError as exc:
+            return {"error": f"equivocation: {exc}"}
+        except (ValueError, TypeError) as exc:
+            return {"error": str(exc)}
+
+        from identity import ledger
+        ledger.append_local(card.payload.ain, "card_imported", actor="api",
+                            detail={"seq": card.payload.seq})
+        return result
 
     @app.post("/identity/onion/challenge")
     async def onion_challenge(body: OnionChallengeBody):
@@ -196,7 +309,18 @@ def build_app(daemon: "AidaDaemon") -> FastAPI:
 
     @app.get("/identity/ledger/{ain}")
     async def identity_ledger(ain: str):
-        """Audit trail for an AIN — the full hash chain plus validity check."""
+        """
+        The member's own signed chain — genesis, device changes, key
+        rotations, signed agreements. Every block carries the member's
+        signature, so a caller can check this history without trusting
+        the node that served it.
+
+        This instance's observation log is deliberately NOT here. That
+        log holds who looked this member up, and publishing it turned
+        a lookup endpoint into a surveillance feed. It is available to
+        the operator via `aida-id ledger <ain> --local` and to nobody
+        else.
+        """
         from identity import ain as ain_mod, ledger
 
         if not ain_mod.validate(ain):
@@ -209,6 +333,7 @@ def build_app(daemon: "AidaDaemon") -> FastAPI:
             "first_bad_block": bad_index,
             "tip_hash": ledger.anchor(norm),
             "blocks": ledger.read(norm),
+            "note": "member-signed events only; this node's observations are private",
         }
 
     return app
