@@ -16,6 +16,26 @@ vector harness                   1692 rows, 0 not PASS, 0 parse warnings, V0-V27
 git status --porcelain id/identity   empty
 ```
 
+## 2026-10-28 — REAL from anchors (branch `feat/real-anchors`)
+
+The rule changed: a card starts LOCAL (`verified`) and becomes REAL once its anchors earn 100
+trust points (countersign 100, onion 100, vouch 40 cap 100, linked account 50 cap 75, play
+history 50, passkey 25). `aida_id/anchors.py` carries it; `card`, `door`, `ledger`, `tags`,
+`login` and `claim` read it; the v0 package gained `identity/anchors.py`, so **v0 is no longer
+untouched** — its grade, funnel and to-do list follow the same rule, and a pre-rule onion still
+counts. Spec: charter v1.7, `FIXES-7.md`, §6.11, vectors V28–V34. Full write-up:
+`docs/pim/real-anchors-2026-10-28.md`.
+
+```
+pytest id/tests_v1 -q    1209 passed   (Harbor WSL, Python 3.12.3, vectors V0-V34)
+pytest id/tests    -q      74 passed
+python -m aida_id.demo     completes, exit 0
+spec build_checks.py       11/11 PASS, fixpoint over two passes
+```
+
+Not built: an HTTP process serving `POST /identity/anchors` (the semantics are `Issuer.add_anchor`
+and friends); the live site still issues every card at `verified`.
+
 **If you are inheriting this cold, read [The final word on this
 implementation](#the-final-word-on-this-implementation) first.** It states what
 is built, what is not, what five review rounds found, and what this code is and

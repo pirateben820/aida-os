@@ -15,7 +15,7 @@ NODE = "http://localhost:8421"          # the user's home node
 PLACE = {
     "place_id": "discord:guild/123456789",
     "label": "AIDA Fleet HQ",
-    "min_stage": "real",                # onion anchor required
+    "min_stage": "real",                # REAL: 100 anchor points (identity/anchors.py)
     "required_agreements": ["discord-conduct-v1"],
     "min_trust": 3,
 }

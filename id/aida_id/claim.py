@@ -1877,6 +1877,177 @@ class Issuer:
             },
         )
 
+    # -- anchors: how a card earns `real` (charter v1.7) ------------------
+
+    def chain_verdict(self, ain: str):
+        """The verified chain for `ain`; a missing or broken chain is a refusal."""
+        subject = normalize_ain(ain)
+        blocks = self.ledger.read(subject)
+        if not blocks:
+            raise ClaimStoreError(f"no chain for {subject}", rule=_FAIL_CLOSED)
+        return verify_ledger_chain(blocks, key_set=self.key_set, subject=subject)
+
+    def _append_checked(self, ain: str, event: str, detail: Mapping[str, Any], now: str):
+        """Append one block only after the whole chain *with it* verifies.
+
+        `LedgerStore.append` checks a block's own row; the score an anchor
+        block records is a chain rule, so the candidate is sealed, run through
+        `verify_chain` on top of the current chain, and only then appended --
+        a writer that cannot produce what its own reader refuses. A concurrent
+        append in between makes `append_block` refuse rather than fork.
+        """
+        from .ledger import ZERO_HASH, make_block, seal_block
+
+        subject = normalize_ain(ain)
+        blocks = self.ledger.read(subject)
+        body = make_block(
+            index=len(blocks),
+            subject=subject,
+            issuer_key_id=self.issuer_key_id,
+            event=event,
+            detail=detail,
+            ts=now,
+            prev_hash=blocks[-1]["hash"] if blocks else ZERO_HASH,
+        )
+        block = seal_block(body, self.issuer_key)
+        verify_ledger_chain(blocks + [block], key_set=self.key_set, subject=subject)
+        return self.ledger.append_block(block)
+
+    def add_anchor(
+        self,
+        ain: str,
+        anchor: Mapping[str, Any],
+        *,
+        anchor_keys: Any = None,
+    ) -> dict[str, Any]:
+        """Verify one anchor against this subject's live root key and record it.
+
+        The `anchor_added` block carries the score and stage the chain has
+        after it, which `verify_chain` recomputes. A vouch must already have
+        been through `anchors.accept_vouch`; this checks its signature, not the
+        voucher's standing, because the voucher's card is not on this chain.
+        """
+        from . import anchors as anchors_mod
+
+        now = self.now()
+        verdict = self.chain_verdict(ain)
+        subject = normalize_ain(ain)
+
+        def resolve(attester: str):
+            found = anchor_keys(attester) if anchor_keys is not None else None
+            if found is None and attester == self.issuer:
+                found = card_mod.IssuerKeySet(
+                    issuer=self.issuer,
+                    keys=(card_mod.IssuerKey.from_public_key(self.issuer_key.public_key),),
+                    resolved_at=now,
+                )
+            return found
+
+        checked = anchors_mod.verify_anchor(
+            anchor,
+            ain=subject,
+            issuer=self.issuer,
+            root_key=verdict.root_key,
+            resolver=resolve,
+        )
+        after = anchors_mod.score(
+            [*verdict.anchors, checked],
+            at=now,
+            ain=subject,
+            root_key=verdict.root_key,
+            revoked=verdict.anchor_revocations,
+        )
+        detail = anchors_mod.added_detail(
+            checked, issuer=self.issuer, root_key=verdict.root_key, after=after
+        )
+        return self._append_checked(subject, "anchor_added", detail, now)
+
+    def revoke_anchor(
+        self,
+        ain: str,
+        *,
+        kind: str,
+        attester: str,
+        evidence: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Stop one active anchor counting. Its `stage` says whether REAL was lost."""
+        from . import anchors as anchors_mod
+
+        now = self.now()
+        verdict = self.chain_verdict(ain)
+        key = (kind, attester, evidence)
+        active = {anchors_mod.natural_key(a): a for a in verdict.anchors}
+        if key not in active:
+            raise PolicyError(
+                f"{key} is not an active anchor of {verdict.subject}",
+                rule="a revocation names something the chain added",
+            )
+        remaining = [a for k, a in active.items() if k != key]
+        after = anchors_mod.score(
+            remaining,
+            at=now,
+            ain=verdict.subject,
+            root_key=verdict.root_key,
+            revoked={**verdict.anchor_revocations, key: now},
+        )
+        detail = anchors_mod.revoked_detail(
+            active[key], reason=reason, revoked_at=now, after=after
+        )
+        return self._append_checked(verdict.subject, "anchor_revoked", detail, now)
+
+    def expire_anchors(self, ain: str) -> list[dict[str, Any]]:
+        """Record every active anchor whose `expires_at` has passed.
+
+        Expiry already stops an anchor counting at every verifier without any
+        block; this writes the drop into the chain so a reader sees *when* a
+        card fell back to LOCAL and why.
+        """
+        now = self.now()
+        blocks = []
+        for anchor in self.chain_verdict(ain).anchors:
+            if anchor["expires_at"] and duration_seconds(anchor["expires_at"], now) >= 0:
+                blocks.append(
+                    self.revoke_anchor(
+                        ain,
+                        kind=anchor["kind"],
+                        attester=anchor["attester"],
+                        evidence=anchor["evidence"],
+                        reason="expired",
+                    )
+                )
+        return blocks
+
+    def revoke_for_abuse(self, ain: str, trust_store: Any) -> tuple[list, list]:
+        """Revoke every anchor of a holder found abusive, and charge the vouchers.
+
+        Returns `(anchor_revoked blocks, voucher trust events)`. Each voucher's
+        row at `trust_store` takes `anchors.VOUCH_ABUSE_DELTA` and the event is
+        also appended to the voucher's own chain as a `trust_event`, so who
+        vouched for an abuser is answerable from the ledger, on both sides.
+        """
+        from . import anchors as anchors_mod
+
+        verdict = self.chain_verdict(ain)
+        vouches = [a for a in verdict.anchors if a["kind"] == "vouch"]
+        blocks = [
+            self.revoke_anchor(
+                ain,
+                kind=a["kind"],
+                attester=a["attester"],
+                evidence=a["evidence"],
+                reason="abuse",
+            )
+            for a in verdict.anchors
+        ]
+        events = anchors_mod.penalize_vouchers(
+            trust_store, issuer=self.issuer, anchors=vouches, at=self.now()
+        )
+        for event in events:
+            if self.ledger.read(event.ain):
+                self._append_checked(event.ain, "trust_event", event.detail(), event.at)
+        return blocks, events
+
     # -- housekeeping ------------------------------------------------------
 
     def sweep(self) -> tuple[str, ...]:

@@ -8,8 +8,12 @@ Stage rules (each stage requires everything before it):
   guest     nothing. You found a place and can look around.
   local     username + password on your node. AIN assigned. .id issued.
   verified  at least one external channel proven (email, discord, ...).
-  real      Tor onion anchor challenge passed (identity/onion.py).
-            This is the highest *identity* grade — see IdentityFile.grade().
+  real      enough trust earned from anchors (identity/anchors.py): an
+            official node's countersign, linked accounts, vouches, play
+            history, a passkey, or a Tor onion -- 100 points, capped per
+            kind. This is the highest *identity* grade, see
+            IdentityFile.grade(); an anchor that expires or is revoked
+            drops it back. (Until 2026-10-28 only a Tor onion did this.)
   member    per-place: you presented your id to a community and signed
             its required agreements. One user can be MEMBER of many
             places; membership never changes your identity grade.
@@ -44,7 +48,7 @@ def stage_of(id_file: IdentityFile | None) -> str:
     if id_file is None:
         return "guest"
     p = id_file.payload
-    if p.onion_address and p.onion_verified_at:
+    if id_file.grade() == "real":
         return "real"
     if p.verified_channels:
         return "verified"
@@ -82,10 +86,15 @@ def check_admission(
         steps = {
             "local": "create an account (username + password)",
             "verified": "verify an external channel (email or Discord)",
-            "real": "prove ownership of a Tor onion address",
+            "real": "earn enough trust from anchors to read REAL",
         }
+        from . import anchors
+
         for s in STAGES[have_idx + 1 : need_idx + 1]:
             missing.append(steps[s])
+            if s == "real":
+                # The anchors the card could still add, and what each is worth.
+                missing.extend(anchors.todo(id_file.payload if id_file else None))
 
     if id_file is not None:
         for agreement_id in place.required_agreements:

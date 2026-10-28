@@ -53,6 +53,10 @@ KNOWN_EVENTS = [
     "capability_violation",
     "card_shared",           # public card link/QR generated
     "guest_pass_issued",
+    "onion_verified",        # a Tor onion challenge passed (one anchor kind)
+    "anchor_added",          # an anchor toward REAL; detail carries grade + points after
+    "anchor_revoked",        # an anchor stopped counting (expired, abuse, ...)
+    "grade_changed",         # LOCAL <-> REAL, because of the two above
 ]
 
 

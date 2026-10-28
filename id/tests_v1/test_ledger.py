@@ -320,8 +320,11 @@ def test_blocks_are_signed_so_a_rewrite_needs_the_issuer_key(chain: Chain):
 # --------------------------------------------------------------------------
 
 
-def test_the_vocabulary_is_closed_at_eleven_events():
-    assert len(EVENTS) == 11
+def test_the_vocabulary_is_closed_at_thirteen_events():
+    """Charter v1.7 adds `anchor_added` and `anchor_revoked` to the eleven."""
+    assert len(EVENTS) == 13
+    assert {"anchor_added", "anchor_revoked"} <= set(EVENTS)
+    assert "stage_changed" not in EVENTS
     assert "logout" not in EVENTS
     assert "rebind_matured" not in EVENTS
     assert "enrolled" not in EVENTS
@@ -2340,8 +2343,9 @@ def test_the_device_revoke_row_no_longer_names_the_guardian_role():
     # (section 3.1, section 9.13). This line is one of the "every site stating
     # them moves in the same round" sites, and it was missed when the registry
     # moved -- which is the defect section 0.5 exists to catch, reproduced
-    # inside our own repair.
-    assert len(REGISTRY) == 18
+    # inside our own repair. Charter v1.7 moves it again, to twenty-one, with
+    # the three anchor tags (`.anchor`, `.link_proof`, `.play`).
+    assert len(REGISTRY) == 21
 
 
 # -- A-4: the `guardians` authority leaves `device_revoked` (Ruling 5) -------
@@ -4014,7 +4018,7 @@ def test_the_withdrawal_adds_no_twelfth_ledger_event():
     Appending a twelfth event erases nothing and adds a permanent public record
     that this person asked to be forgotten, which is worse than doing nothing.
     """
-    assert len(EVENTS) == 11
+    assert len(EVENTS) == 13
     assert "withdrawal" not in EVENTS
     assert not any("withdraw" in event for event in EVENTS)
 

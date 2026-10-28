@@ -21,6 +21,8 @@ Events that lower score
 -2  capability_violation — agent tried a denied capability
 -3  signature_tamper     — .id file signature check failed
 -1  log_gap              — log stream broke (suggests tampering)
+-3  vouch_abuse          — someone this user vouched for was revoked for
+                           abuse (identity/anchors.py); a vouch is a stake
 
 Score is clamped to [0, 10] at all times.
 It is NOT reset on logout — it persists in the user database
@@ -49,6 +51,7 @@ EVENTS: dict[str, int] = {
     "capability_violation":  -2,
     "signature_tamper":      -3,
     "log_gap":               -1,
+    "vouch_abuse":           -3,
 }
 
 

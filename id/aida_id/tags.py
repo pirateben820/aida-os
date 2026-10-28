@@ -7,11 +7,21 @@ module may reach the signing bytes by any other route -- which is why
 `signing_bytes` is the only constructor here and why nothing public accepts
 raw bytes to sign.
 
-Eighteen signature tags and five non-signature domain labels. The tables
+Twenty-one signature tags and five non-signature domain labels. The tables
 are complete for v1: a new signed object type, or a new message shape for an
 existing tag, needs a new tag and a specification version bump. An
 implementation MUST reject a signature it cannot attribute to exactly one
 row, and MUST know from context alone which tag it expects.
+
+**Why the nineteenth to twenty-first exist (charter v1.7).** The anchor rule
+(Ben, 2026-10-28: REAL is earned from anchors, not from an onion alone) adds
+three new signed object types, each with a member set no existing row names:
+the attester's anchor statement (`aida-id.v1.anchor`), the holder's posted
+link proof (`aida-id.v1.link_proof`) and a place's signed play event
+(`aida-id.v1.play`). A holder's onion anchor takes **no** tag: its proof is
+the byte-identical `{issuer, nonce, proved_at}` object an onion issuer signs,
+under the same tag and the same signer role, which is the `.device_revoke`
+precedent below applied again.
 
 **Why the eighteenth exists, and why the seventeenth was refused one.** The
 registry does not grow because a table got longer; it grows exactly when the
@@ -71,6 +81,9 @@ TAG_KEYCHAIN_CHECKPOINT = "aida-id.v1.keychain_checkpoint"
 TAG_RECEIPT = "aida-id.v1.receipt"
 TAG_ONION_PROOF = "aida-id.v1.onion_proof"
 TAG_WITHDRAWAL = "aida-id.v1.withdrawal"
+TAG_ANCHOR = "aida-id.v1.anchor"
+TAG_LINK_PROOF = "aida-id.v1.link_proof"
+TAG_PLAY = "aida-id.v1.play"
 
 LABEL_FPR = "aida-id.v1.fpr"
 LABEL_CLAIM_CODE = "aida-id.v1.claim-code"
@@ -92,6 +105,8 @@ class Signer(str, Enum):
     DEVICE_KEY = "device key"
     GUARDIAN_ROOT_KEY = "a guardian's own root key"
     ONION_ADDRESS_KEY = "the key the onion address encodes"
+    ATTESTER_KEY = "the attesting node's own issuer-form key"
+    VOUCHER_ROOT_KEY = "a vouching member's own root key"
 
 
 @dataclass(frozen=True)
@@ -314,6 +329,37 @@ _ROWS: tuple[TagRow, ...] = (
         members=("ain", "issuer", "issuer_key_id", "withdrawn_at"),
         purpose="a lawful erasure, so a verifier drops its pin instead of reading a fork",
         section="9.13",
+    ),
+    TagRow(
+        tag=TAG_ANCHOR,
+        signers=(Signer.ATTESTER_KEY, Signer.VOUCHER_ROOT_KEY),
+        members=(
+            "ain",
+            "issuer",
+            "root_key",
+            "kind",
+            "attester",
+            "key_id",
+            "evidence",
+            "verified_at",
+            "expires_at",
+        ),
+        purpose="one anchor toward stage real: the attester's word that its check passed",
+        section="6.11",
+    ),
+    TagRow(
+        tag=TAG_LINK_PROOF,
+        signers=(Signer.ROOT_KEY,),
+        members=("ain", "issuer", "root_key", "account"),
+        purpose="the message a holder posts on an account they own, signed with the card key",
+        section="6.11.3",
+    ),
+    TagRow(
+        tag=TAG_PLAY,
+        signers=(Signer.ATTESTER_KEY,),
+        members=("ain", "issuer", "place", "day", "active_minutes", "flags"),
+        purpose="one day of play at an official place, signed by that place",
+        section="6.11.5",
     ),
 )
 
@@ -560,6 +606,9 @@ __all__ = [
     "TAG_RECEIPT",
     "TAG_ONION_PROOF",
     "TAG_WITHDRAWAL",
+    "TAG_ANCHOR",
+    "TAG_LINK_PROOF",
+    "TAG_PLAY",
     "LABEL_FPR",
     "LABEL_CLAIM_CODE",
     "LABEL_SESSION",

@@ -30,7 +30,7 @@ write and keep in sync.
 |---|---|---|
 | `min_stage` | `verified` | `local` is username + password, which is nothing. One proven external channel means a real person stood behind the account — and claiming a card in Discord lands you here automatically. See [enrollment.md](enrollment.md). |
 | `min_trust` | 3 — Pathfinder | The whole gate. Claiming a card in Discord leaves you at trust 2 (crew), one short — deliberately. Discord gets you a card, not a room. You climb the last step. |
-| `real` not required | — | REAL needs a Tor onion anchor. Correct for full network identity, far too much friction for "let me chat". Individual rooms can demand it. |
+| `real` not required | — | REAL needs 100 points of anchors (a node countersign, linked accounts, vouches, play history, a passkey, or a Tor onion — since 2026-10-28). Correct for full network identity, too much friction for "let me chat". Individual rooms can demand it. |
 
 Nothing here is load-bearing on the numbers — they're config, and the
 first month of real use should be expected to change them.

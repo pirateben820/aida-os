@@ -35,19 +35,25 @@ privileges without ever seeing private data.
    `verify_chain()` detects tampering, `anchor()` returns tip hash for
    free external timestamping.
 
-5. **Onion anchor** (`identity/onion.py`) — what makes an id REAL
-   instead of LOCAL. A v3 .onion address IS an Ed25519 pubkey. Owner
-   proves control via challenge-response: node gives a random string,
-   user serves it at `http://<onion>/.aida/proof`, node fetches over
-   Tor (SOCKS5 127.0.0.1:9050). `IdentityFile.grade()` returns
-   "real"/"local" — computed from proofs, never stored as a flag.
+5. **Anchors** (`identity/anchors.py`, v1: `aida_id/anchors.py`) — what
+   makes an id REAL instead of LOCAL (rule changed 2026-10-28). A card
+   becomes REAL once its anchors earn 100 trust points: official node
+   countersign 100, Tor onion 100, vouch 40 each (cap 100), linked
+   account 50 each (cap 75), play history 50, passkey 25. Anchors
+   expire or are revoked, and the grade drops back. `IdentityFile.grade()`
+   returns "real"/"local" — computed from anchors and the clock, never
+   stored as a flag. A pre-rule id with a proven onion still reads REAL.
+   **Onion** (`identity/onion.py`) is one anchor kind: a v3 .onion
+   address IS an Ed25519 pubkey; the node challenges, the owner serves
+   the answer, the node fetches over Tor (SOCKS5 127.0.0.1:9050).
 
 6. **Enrollment funnel** (`identity/enroll.py`) —
    `guest → local → verified → real`, then per-place membership.
    `PlaceRequirement` = a community's door policy (min stage, required
    signed agreements, min trust). `check_admission()` returns
    (ok, missing-steps list). The missing list is shown to users as
-   their to-do list.
+   their to-do list; for `real` it lists every anchor the card could
+   still add and what each is worth.
 
 7. **Agreements** (`model.SignedAgreement`) — user signs sha256 of the
    exact terms text with their own key. Provable acceptance; services
@@ -57,7 +63,7 @@ privileges without ever seeing private data.
 
 - `GET  /identity/lookup/{ain}` → `IdentityFile.public_record()` only
 - `POST /identity/admission` → ok / missing list
-- `POST /identity/onion/challenge` + `/verify` → REAL upgrade
+- `POST /identity/onion/challenge` + `/verify` → an onion anchor (100 points)
 - `GET  /identity/ledger/{ain}` → full chain + validity
 
 ## Invariants — do not break these
@@ -68,8 +74,12 @@ privileges without ever seeing private data.
   session_id, or keys. That is the entire privacy model.
 - **AIN is permanent** — never regenerate for an existing uid.
 - **Ledger is append-only** — never rewrite blocks; fixes are new blocks.
-- **Grade is computed** (`grade()`, `enroll.stage_of()`) — never store
-  a "real" boolean anyone could flip.
+- **Grade is computed** (`grade()`, `enroll.stage_of()`, v1
+  `anchors.effective_stage`) — never store a "real" boolean anyone could
+  flip, and never raise a card's stage above what it says.
+- **The two anchor tables must agree.** `identity/anchors.py` (v0) and
+  `aida_id/anchors.py` (v1) each carry the weights; `tests_v1/test_anchors.py`
+  fails if they drift.
 - **Signature covers canonical bytes** — sorted keys, no whitespace
   (`canonical_bytes()`). Any payload change requires re-signing.
 - Dev fallback (no `cryptography` installed) signs with HMAC — fine

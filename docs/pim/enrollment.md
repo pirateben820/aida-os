@@ -119,8 +119,11 @@ The ladder already exists in the identity system and needs no new
 machinery: `first_login` +2, `clean_session` +1, `uptime_7d` +2, stamps,
 streaks. Crew → pathfinder → captain → admiral, with the door for each
 place set wherever it belongs. PIM sits at pathfinder. A room inside PIM
-can ask for captain. The onion anchor is up there too, for anything that
-needs a REAL identity rather than a local one.
+can ask for captain. REAL is up there too, for anything that needs a
+REAL identity rather than a local one — since 2026-10-28 it is earned
+from anchors (a node's countersign, linked accounts, vouches, play
+history, a passkey, or a Tor onion; 100 points), not from the onion
+alone. See `real-anchors-2026-10-28.md`.
 
 That's the shape to keep going with: one funnel, many doors set at
 different heights, and the same card opening more of them over time.

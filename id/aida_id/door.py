@@ -98,9 +98,18 @@ WILDCARD = "*"
 
 STAGE_STEPS: Mapping[str, str] = {
     "verified": "verify a channel with your issuer, so your card reads 'verified'",
-    "real": "prove ownership of a Tor onion address, so your card reads 'real'",
+    "real": (
+        "earn enough trust from anchors that your card reads 'real'; the lines"
+        " below say which anchors your card could still add"
+    ),
 }
-"""What a holder actually has to go and do to reach each stage."""
+"""What a holder actually has to go and do to reach each stage.
+
+Until charter v1.7 the `real` step was one sentence -- prove ownership of a Tor
+onion address -- because that was the one way to get there. It is now the
+header of a list: `anchors.todo` follows it with every anchor kind the card
+still has room for and what each is worth, so a holder at 65 of 100 points is
+told that a passkey would not do it and a linked account would."""
 
 _DOOR_CLOSED = "an absent or empty accepted_issuers denies everyone"
 _NOT_LAXER = "a door's per-issuer floor MAY be stricter than the store's, never laxer"
@@ -682,11 +691,22 @@ class AdmissionResult:
         return head + body
 
 
-def _stage_todo(have: str | None, want: str) -> list[str]:
+def _stage_todo(have: str | None, want: str, earned: Any = None) -> list[str]:
+    """The steps from `have` to `want`; the `real` step lists its anchors.
+
+    `earned` is the card's `anchors.AnchorScore` when it has one. Without it
+    the list starts from zero points, which is the truth for a card minted
+    before the anchor rule and for a holder with no card at all.
+    """
+    from .anchors import todo as anchor_todo
+
     steps: list[str] = []
     start = -1 if have is None else stage_rank(have)
     for index in range(start + 1, stage_rank(want) + 1):
-        steps.append(STAGE_STEPS[card_mod.STAGES[index]])
+        stage = card_mod.STAGES[index]
+        steps.append(STAGE_STEPS[stage])
+        if stage == "real":
+            steps.extend(anchor_todo(earned))
     return steps
 
 
@@ -1250,7 +1270,11 @@ def _admission(
     payload = document.get("payload", {})
     issuer = require_issuer(verification.issuer or document.get("issuer"))
     subject_ain = require_canonical_ain(verification.ain or payload.get("ain"))
-    stage = payload.get("stage")
+    # The effective stage (charter v1.7): never above what the card says, and
+    # below it once its anchors have lapsed. A `CardVerification` built before
+    # step 5 has none, and then the card's own word is all there is.
+    stage = verification.stage or payload.get("stage")
+    earned = verification.anchor_score
 
     if proof is not None:
         mismatch = proof_failure(proof, place, issuer, subject_ain)
@@ -1330,10 +1354,12 @@ def _admission(
     if honor.honored and place.accepted_issuers and place.accepts(issuer, honor):
         floor = place.floor_for(issuer, honor)
         if not stage_at_least(stage, honor.min_stage):
-            todo.extend(_stage_todo(stage, honor.min_stage))
+            todo.extend(_stage_todo(stage, honor.min_stage, earned))
         if not stage_at_least(stage, floor.min_stage):
             todo.extend(
-                step for step in _stage_todo(stage, floor.min_stage) if step not in todo
+                step
+                for step in _stage_todo(stage, floor.min_stage, earned)
+                if step not in todo
             )
         if row is None:
             todo.append(

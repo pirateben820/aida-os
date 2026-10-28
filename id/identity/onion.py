@@ -1,5 +1,11 @@
 """
-Onion identity anchor — a real ID requires owning a Tor onion address.
+Onion identity anchor — one of the six anchors that make an ID REAL.
+
+Since 2026-10-28 a card becomes REAL once it earns 100 trust points from
+its anchors (identity/anchors.py). A proven onion is a strong anchor worth
+100 on its own, so it still makes a card REAL by itself -- it is just no
+longer the only way. Countersigns, linked accounts, vouches, play history
+and passkeys are the others.
 
 Why an onion address?
 ---------------------
@@ -13,9 +19,9 @@ decentralized root that:
   - is globally reachable and verifiable by ANY node on the network
   - doubles as the user's contact point ("message me here")
 
-An .id file without a verified onion anchor is a LOCAL id.
-An .id file with one is a REAL (network-grade) id — other nodes will
-trust it because they can independently challenge the onion address.
+An .id file with a verified onion anchor is a REAL (network-grade) id —
+other nodes will trust it because they can independently challenge the
+onion address. Without one it is REAL only if its other anchors add up.
 
 Verification flow (challenge–response)
 --------------------------------------
@@ -24,8 +30,9 @@ Verification flow (challenge–response)
    (their onion service serves this one file — a tiny static server or
    `aida-id prove` does it automatically)
 3. Node fetches the URL over Tor (SOCKS5 127.0.0.1:9050).
-4. Match -> onion anchor verified; recorded to the ledger; the card
-   shows the onion address and a "network verified" seal.
+4. Match -> onion anchor verified; recorded to the ledger as
+   `onion_verified`, and, when the caller passes the holder's .id, added
+   to it as an `onion` anchor (`anchor_added` in the ledger).
 
 Address validation
 ------------------
@@ -105,13 +112,15 @@ def create_challenge(ain: str, onion_addr: str) -> str:
     return challenge
 
 
-def verify_ownership(ain: str) -> bool:
+def verify_ownership(ain: str, *, id_file=None, session_dir: Path | None = None) -> bool:
     """
     Steps 3–4: fetch http://<onion>/.aida/proof over Tor and compare
     with the stored challenge. Requires a local Tor daemon (SOCKS5 9050).
 
-    On success the anchor is recorded to the AIN's ledger and the
-    challenge file is consumed.
+    On success the proof is recorded to the AIN's ledger and the
+    challenge file is consumed. With `id_file` (the holder's .id, same
+    AIN) the onion is also added to it as an `onion` anchor -- 100
+    points, REAL on its own -- and the file is re-signed.
     """
     path = _CHALLENGE_DIR / f"{ain.replace('-', '')}.json"
     if not path.exists():
@@ -130,6 +139,11 @@ def verify_ownership(ain: str) -> bool:
         from . import ledger
         ledger.append(ain, "onion_verified", detail={"onion": data["onion"]})
         log.info("Onion anchor verified for %s: %s.onion", ain, data["onion"])
+        if id_file is not None and id_file.payload.ain == ain:
+            from . import anchors
+            # Set before the anchor is added: add_anchor re-signs the file.
+            id_file.payload.onion_address = data["onion"]
+            anchors.add_anchor(id_file, "onion", data["onion"], session_dir=session_dir)
     return ok
 
 

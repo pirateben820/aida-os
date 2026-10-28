@@ -69,6 +69,24 @@ class VerifiedChannel(BaseModel):
     verified_at: str        # ISO-8601 UTC
 
 
+class Anchor(BaseModel):
+    """
+    One piece of earned trust toward REAL (identity/anchors.py).
+
+    A card starts LOCAL and becomes REAL once its anchors reach 100 points:
+    an official node's countersign, a linked account, vouches from REAL
+    members, play history on an official place, a passkey-held key, or a
+    Tor onion. The attesting node signs the anchor; `expires_at` empty means
+    it does not expire.
+    """
+    kind: str               # countersign | onion | vouch | linked_account | play_history | passkey
+    attester: str           # who checked: a node, or (vouch) the voucher's AIN
+    evidence: str           # what was checked, e.g. "github:benp", "voice_check", "<56>.onion"
+    verified_at: str        # ISO-8601 UTC
+    expires_at: str = ""    # ISO-8601 UTC; "" = never
+    sig: str = ""           # hex signature by the attesting node's key
+
+
 class Device(BaseModel):
     """
     One device holding a copy of this identity.
@@ -153,10 +171,14 @@ class IdPayload(BaseModel):
     # key above, so a device can be trusted without trusting the server.
     devices: list["Device"] = Field(default_factory=list)
 
-    # Onion anchor — what upgrades a LOCAL id to a REAL (network) id.
-    # A v3 .onion address IS an Ed25519 public key; ownership is proven
-    # by challenge-response over Tor (identity/onion.py). Any node on
-    # the network can independently re-verify this anchor.
+    # Anchors — what upgrades a LOCAL id to a REAL (network) id, since
+    # 2026-10-28: enough trust points from any of six kinds (anchors.py).
+    anchors: list["Anchor"] = Field(default_factory=list)
+
+    # Onion anchor, the pre-2026-10-28 field pair. Still read: a proven onion
+    # counts as one `onion` anchor (100 points, REAL on its own), so every id
+    # that was REAL is still REAL. A v3 .onion address IS an Ed25519 public
+    # key; ownership is proven by challenge-response over Tor (onion.py).
     onion_address: str = ""         # 56-char v3 address, no ".onion" suffix
     onion_verified_at: str = ""     # ISO-8601 UTC; empty = not yet proven
 
@@ -235,12 +257,23 @@ class IdentityFile(BaseModel):
 
     def grade(self) -> str:
         """
-        "real"  — onion anchor verified: other nodes will trust this id
-                  because they can independently challenge the address.
-        "local" — valid on this node only.
+        "real"  — the anchors (countersign, linked accounts, vouches, play
+                  history, passkey, Tor onion) score at least 100 points
+                  right now (identity/anchors.py). A pre-2026-10-28 onion
+                  proof counts as one onion anchor.
+        "local" — not there yet, or an anchor expired or was revoked.
+
+        Computed from the anchors and the clock, never stored.
         """
-        p = self.payload
-        return "real" if (p.onion_address and p.onion_verified_at) else "local"
+        from . import anchors
+
+        return anchors.grade(self.payload)
+
+    def anchor_points(self) -> int:
+        """The trust points the anchors earn right now (REAL at 100)."""
+        from . import anchors
+
+        return anchors.total(self.payload)
 
     def has_agreed(self, agreement_id: str) -> bool:
         """True if the user has signed the given terms/contract document."""
@@ -291,6 +324,17 @@ class IdentityFile(BaseModel):
                 for d in self.active_devices()
             ],
             "grade": self.grade(),
+            "anchor_points": self.anchor_points(),
+            "anchors": [                        # what made it REAL; public by design,
+                {                               # like a Keybase proof list
+                    "kind": a.kind,
+                    "attester": a.attester,
+                    "evidence": a.evidence,
+                    "verified_at": a.verified_at,
+                    "expires_at": a.expires_at,
+                }
+                for a in p.anchors
+            ],
             "onion_address": p.onion_address,  # public by design — it's the contact point
         }
 

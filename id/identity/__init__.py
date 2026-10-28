@@ -4,6 +4,7 @@ from .model import (
     AchievementStamp,
     SignedAgreement,
     VerifiedChannel,
+    Anchor,
     Device,
     IdPayload,
     IdentityFile,
@@ -13,6 +14,7 @@ from .trust import apply_event, rank_for_score, EVENTS
 from . import ain
 from . import ledger
 from . import onion
+from . import anchors
 from . import enroll
 from . import keys
 from . import claim
@@ -22,6 +24,7 @@ __all__ = [
     "AchievementStamp",
     "SignedAgreement",
     "VerifiedChannel",
+    "Anchor",
     "Device",
     "IdPayload",
     "IdentityFile",
@@ -34,6 +37,7 @@ __all__ = [
     "ain",
     "ledger",
     "onion",
+    "anchors",
     "enroll",
     "keys",
     "claim",

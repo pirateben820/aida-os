@@ -145,23 +145,40 @@ def build_app(daemon: "AidaDaemon") -> FastAPI:
 
     @app.post("/identity/onion/verify")
     async def onion_verify(body: OnionVerifyBody):
-        """Step 2 — node fetches the proof over Tor and upgrades the id to REAL."""
-        from identity import ain as ain_mod, onion
+        """Step 2 — node fetches the proof over Tor and records an onion anchor.
+
+        An onion is one of six anchors (identity/anchors.py) and is worth
+        100 points, so it makes the id REAL on its own. The grade returned
+        is the id's computed grade, not an assumption that a passed
+        challenge means REAL.
+        """
+        from identity import ain as ain_mod, load_all, onion
 
         if not ain_mod.validate(body.ain):
             return {"error": "invalid AIN"}
+        norm = ain_mod.normalize(body.ain)
+        holder = None
         try:
-            ok = onion.verify_ownership(ain_mod.normalize(body.ain))
+            holder = next((s for s in load_all() if s.payload.ain == norm), None)
+        except Exception:
+            holder = None
+        try:
+            ok = onion.verify_ownership(norm, id_file=holder)
         except (ValueError, TimeoutError) as exc:
             return {"error": str(exc)}
-        return {"verified": ok, "grade": "real" if ok else "local"}
+        return {
+            "verified": ok,
+            "grade": holder.grade() if holder is not None else ("unknown" if ok else "local"),
+            "anchor_points": holder.anchor_points() if holder is not None else None,
+        }
 
     @app.post("/identity/admission")
     async def identity_admission(body: AdmissionBody):
         """
         A place (Discord bot, website) asks: can this AIN enter?
         Returns ok=true, or ok=false plus the exact to-do list the
-        user still needs (verify email, prove onion, sign terms...).
+        user still needs (verify email, the anchors that would make the
+        card REAL and what each is worth, sign terms...).
         """
         from identity import ain as ain_mod, load_all
         from identity.enroll import PlaceRequirement, check_admission, stage_of

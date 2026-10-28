@@ -20,6 +20,7 @@ import json
 import pytest
 
 import federation as fx
+from aida_id import anchors as anchors_mod
 from aida_id import card as card_mod
 from aida_id import door as door_mod
 from aida_id import ledger as ledger_mod
@@ -310,7 +311,12 @@ def test_a_missing_stage_becomes_the_step_the_holder_has_to_go_and_do(
         holder.card, place, store, proof=possession(holder), issuer_keys=keyset,
         now=fx.NOW,
     )
-    assert result.todo == (door_mod.STAGE_STEPS["real"],)
+    # Charter v1.7: the `real` step is a header and the anchors follow it. This
+    # card predates the anchor rule, so it starts from zero points and every
+    # kind is open to it.
+    assert result.todo == (door_mod.STAGE_STEPS["real"], *anchors_mod.todo(None))
+    assert result.todo[1].startswith("earn REAL trust from anchors: you have 0 of 100")
+    assert len(result.todo) == 2 + len(anchors_mod.KINDS)
 
 
 def test_an_unsigned_agreement_is_named_by_its_identifier(store, holder, keyset):

@@ -188,6 +188,17 @@ PAYLOAD_MEMBERS: tuple[str, ...] = (
     "issued_at",
     "expires_at",
 )
+OPTIONAL_PAYLOAD_MEMBERS: tuple[str, ...] = ("anchors",)
+"""Registered payload members a card MAY carry (charter v1.7, section 4.3).
+
+`anchors` is defined, not an unknown extension: a reader conforming to this
+revision acts on it (`anchors.effective_stage`), and a pre-revision reader
+preserves it, covers it with the signature and ignores it, which is exactly
+section 4.8's rule for a member it does not know. Its absence is meaningful --
+the card was minted under the onion-era rule -- so it is OPTIONAL rather than
+REQUIRED-and-empty, and every card minted before the revision still verifies
+byte for byte."""
+
 DEVICE_MEMBERS: tuple[str, ...] = (
     "id",
     "sign_key",
@@ -797,6 +808,18 @@ class CardPayload(BaseModel):
             raise ValueError(str(exc)) from None
         return self
 
+    @model_validator(mode="after")
+    def _anchors(self) -> "CardPayload":
+        extra = self.model_extra or {}
+        if "anchors" in extra:
+            from . import anchors as anchors_mod
+
+            try:
+                anchors_mod.require_anchors(extra["anchors"])
+            except AidaIdError as exc:
+                raise ValueError(str(exc)) from None
+        return self
+
     @property
     def active_devices(self) -> tuple[DeviceEntry, ...]:
         """The device entries with an empty `revoked_at`."""
@@ -1266,7 +1289,9 @@ def _refuse_extension_collisions(
     extensions: Mapping[str, Any] | None,
 ) -> None:
     """Refuse an extension named after a member `mint` has already verified."""
-    clash = sorted(set(payload_extensions or ()) & set(PAYLOAD_MEMBERS))
+    clash = sorted(
+        set(payload_extensions or ()) & (set(PAYLOAD_MEMBERS) | set(OPTIONAL_PAYLOAD_MEMBERS))
+    )
     if clash:
         raise PolicyError(
             f"payload_extensions names the registered payload member(s) {clash},"
@@ -1292,7 +1317,7 @@ def mint(
     binding_sig: str,
     generation: int = MIN_GENERATION,
     kind: str = "human",
-    stage: str = "verified",
+    stage: str | None = None,
     devices: Sequence[Mapping[str, Any]] = (),
     channels: Sequence[Mapping[str, Any]] = (),
     issued_at: str | None = None,
@@ -1301,8 +1326,23 @@ def mint(
     extensions: Mapping[str, Any] | None = None,
     payload_extensions: Mapping[str, Any] | None = None,
     sort_devices: bool = True,
+    anchors: Sequence[Mapping[str, Any]] | None = None,
+    anchor_keys: "IssuerResolver | None" = None,
+    legacy_real: bool = False,
 ) -> dict[str, Any]:
     """Issue a signed card over a verified binding and a verified device set.
+
+    **Stage is earned, not chosen (charter v1.7).** With `anchors`, every
+    anchor is verified against its attester's key before signing --
+    `anchor_keys` resolves an https attester; a vouch and an onion attester
+    carry their own key -- and `stage` is *computed* from their score at
+    `issued_at`: `real` at `anchors.THRESHOLD` points or more, `verified`
+    below. Passing a `stage` that disagrees is refused, because the writer
+    runs the reader's predicate. Without `anchors` the card is the onion-era
+    shape: `stage` defaults to `verified`, and `real` is refused unless the
+    caller says `legacy_real=True` -- reissuing a subject whose REAL predates
+    the revision, which an issuer SHOULD instead migrate by recording an
+    `onion` anchor for the address it proved.
 
     The issuer verifies before it signs: the holder's `binding_sig` MUST verify
     over the five-member statement built from these arguments, and every device
@@ -1378,6 +1418,48 @@ def mint(
             rule="the issuer verifies the holder's binding before it signs",
         )
 
+    anchor_entries: list[dict[str, Any]] | None = None
+    if anchors is not None:
+        from . import anchors as anchors_mod
+
+        def resolve(attester: str) -> "IssuerKeySet | None":
+            found = anchor_keys(attester) if anchor_keys is not None else None
+            if found is None and attester == locator:
+                # The issuer's own current key, which it is holding right now.
+                # An anchor it signed under an earlier key needs `anchor_keys`.
+                found = IssuerKeySet(
+                    issuer=locator,
+                    keys=(IssuerKey.from_public_key(issuer_key.public_key),),
+                    resolved_at=issued,
+                )
+            return found
+
+        anchor_entries, earned = anchors_mod.check_for_mint(
+            anchors,
+            ain=statement["ain"],
+            issuer=locator,
+            root_key=statement["root_key"],
+            issued_at=issued,
+            resolver=resolve,
+        )
+        if stage is not None and require_stage(stage) != earned.stage:
+            raise PolicyError(
+                f"stage {stage!r} disagrees with the anchors, which score"
+                f" {earned.total} of {anchors_mod.THRESHOLD} at issued_at and so"
+                f" make the card {earned.stage!r}",
+                rule="REAL is anchor points at or above the threshold",
+            )
+        stage = earned.stage
+    elif stage is None:
+        stage = "verified"
+    elif require_stage(stage) == "real" and not legacy_real:
+        raise PolicyError(
+            "a card is REAL because its anchors earned it; mint with anchors=, or"
+            " pass legacy_real=True to reissue a subject whose REAL predates the"
+            " anchor rule",
+            rule="REAL is anchor points at or above the threshold",
+        )
+
     entries: list[dict[str, Any]] = []
     seen: set[str] = set()
     for entry in devices:
@@ -1422,6 +1504,8 @@ def mint(
         "issued_at": issued,
         "expires_at": expires,
     }
+    if anchor_entries is not None:
+        payload["anchors"] = anchor_entries
     payload.update(dict(payload_extensions or {}))
 
     document: dict[str, Any] = {
@@ -1551,6 +1635,22 @@ class CardVerification:
     active_devices: tuple[str, ...] = ()
     revoked_devices: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    stage: str | None = None
+    """The **effective** stage step 13 compared, never above `payload.stage`.
+
+    For a card carrying `anchors` it is recomputed at `now` from the anchors
+    that still count -- unexpired, unrevoked as far as this verifier knows,
+    and with a signature it could check or the issuer's word for one it
+    could not -- so an anchor that lapsed since issue drops a `real` card to
+    `verified` here, without a reissue. `None` until step 5 has passed."""
+    anchor_points: int | None = None
+    """The anchor score behind `stage`, or `None` for an onion-era card."""
+    anchor_score: Any = None
+    """The `anchors.AnchorScore` behind `anchor_points` -- per kind, what
+    counted and what did not and why -- so a door can say which anchors
+    a holder could still add. `None` for an onion-era card."""
+    anchors_current: bool = False
+    """True only if a source of anchor revocations was consulted."""
 
     @property
     def ok(self) -> bool:
@@ -1694,7 +1794,13 @@ def check_counts(
     payload = document.get("payload") if isinstance(document, Mapping) else None
     if not isinstance(payload, Mapping):
         return
-    for name, ceiling in (("devices", max_devices), ("channels", max_channels)):
+    from .anchors import MAX_ANCHORS
+
+    for name, ceiling in (
+        ("devices", max_devices),
+        ("channels", max_channels),
+        ("anchors", MAX_ANCHORS),
+    ):
         entries = payload.get(name)
         if isinstance(entries, list) and len(entries) > ceiling:
             raise MemberSetError(
@@ -1774,6 +1880,10 @@ def validate_structure(document: Mapping[str, Any]) -> None:
             raise MemberSetError(f"{where} is missing {gone}", rule="the channel object")
         require_channel_kind(entry["kind"], f"{where}.kind")
         require_handle(entry["handle"], f"{where}.handle")
+    if "anchors" in payload:
+        from .anchors import require_anchors
+
+        require_anchors(payload["anchors"])
 
     check_no_forbidden_members(document)
     canonicalize(signed_region(document))
@@ -1790,6 +1900,8 @@ def validate_key_material(document: Mapping[str, Any]) -> None:
         require_ed25519(entry["sign_key"], f"{where}.sign_key")
         require_x25519(entry["dh_key"], f"{where}.dh_key")
         require_signature(entry["root_sig"], f"{where}.root_sig")
+    for index, entry in enumerate(payload.get("anchors", ())):
+        require_signature(entry["sig"], f"anchors[{index}].sig")
 
 
 def _resolve(
@@ -1825,8 +1937,22 @@ def verify_card(
     max_channels: int = MAX_CHANNELS,
     key_set_max_age_seconds: int = KEY_SET_MAX_AGE_SECONDS,
     skew_seconds: int = SKEW_SECONDS,
+    anchor_keys: IssuerResolver | None = None,
+    anchor_revocations: "Callable[[str, str], Mapping[tuple[str, str, str], str]] | None" = None,
 ) -> CardVerification:
     """Run the one canonical card-verification procedure, in order.
+
+    **Step 13 compares the effective stage (charter v1.7).** A card carrying
+    `anchors` and saying `real` is REAL here only while its anchors still score
+    `anchors.THRESHOLD` at `now`. Each anchor's own signature is checked where
+    this verifier can resolve the attester -- a vouch and an onion attester
+    carry their key, the card's own issuer is the key set of step 8, any other
+    attester needs `anchor_keys` -- and an anchor whose signature fails counts
+    for nothing. One whose attester cannot be resolved counts on the issuer's
+    signature, which covers it, and says so in `warnings`. `anchor_revocations`
+    is the chain's answer for `(issuer, ain)`; without it only expiry is
+    applied, `anchors_current` is false, and the warning says that too. None of
+    this can raise a stage: it can only find that a `real` card no longer is.
 
     The steps are performed in the order fixed by the specification and abort
     on the first failure. Issuer-key resolution (step 8) precedes envelope
@@ -1933,6 +2059,10 @@ def verify_card(
             active_devices=tuple(state.get("active", ())),
             revoked_devices=tuple(state.get("revoked", ())),
             warnings=tuple(warnings),
+            stage=state.get("stage"),
+            anchor_points=state.get("anchor_points"),
+            anchor_score=state.get("anchor_score"),
+            anchors_current=bool(state.get("anchors_current")),
         )
 
     # 1. size
@@ -1990,6 +2120,7 @@ def verify_card(
         return finish(Outcome.INVALID, 5, exc.message)
     state["issuer"] = parsed["issuer"]
     state["payload"] = parsed["payload"]
+    state["stage"] = parsed["payload"]["stage"]
     passed(5, "members", "presence, type, alphabet, canonical encodings, timestamp profile")
 
     # 6. key material
@@ -2199,14 +2330,113 @@ def verify_card(
         return finish(
             Outcome.UNHONORED, 13, f"{issuer} is honored 'none'; the default is deny"
         )
-    if not stage_at_least(payload["stage"], minimum):
-        return finish(
-            Outcome.UNHONORED,
-            13,
-            f"stage {payload['stage']} is below this door's minimum {minimum}",
-        )
-    passed(13, "policy", f"honor {policy.honor}, min_stage {minimum}")
+    effective = _effective_stage(
+        payload,
+        issuer=issuer,
+        key_set=key_set,
+        anchor_keys=anchor_keys,
+        anchor_revocations=anchor_revocations,
+        reference=reference,
+        state=state,
+        warnings=warnings,
+        on_issuers_word=policy.honor == "full",
+    )
+    if not stage_at_least(effective, minimum):
+        if effective != payload["stage"]:
+            detail = (
+                f"stage {payload['stage']} is now {effective}: its anchors score"
+                f" {state.get('anchor_points')} at {reference}, below the threshold,"
+                f" and this door's minimum is {minimum}"
+            )
+        else:
+            detail = f"stage {effective} is below this door's minimum {minimum}"
+        return finish(Outcome.UNHONORED, 13, detail)
+    passed(13, "policy", f"honor {policy.honor}, min_stage {minimum}, stage {effective}")
     return finish(Outcome.VALID)
+
+
+def _effective_stage(
+    payload: Mapping[str, Any],
+    *,
+    issuer: str,
+    key_set: IssuerKeySet,
+    anchor_keys: IssuerResolver | None,
+    anchor_revocations: "Callable[[str, str], Mapping[tuple[str, str, str], str]] | None",
+    reference: str,
+    state: dict[str, Any],
+    warnings: list[str],
+    on_issuers_word: bool,
+) -> str:
+    """Step 13's stage: `payload.stage`, lowered if the anchors no longer earn it.
+
+    `on_issuers_word` is whether an anchor whose attester this verifier cannot
+    resolve may count on the card's own signature. It may for an issuer honored
+    `full`; for a `provisional` one it may not (section 8.3): counting evidence on
+    the word of an issuer the operator will not take the word of is no evidence.
+    """
+    asserted = payload["stage"]
+    if "anchors" not in payload:
+        state["stage"] = asserted
+        return asserted
+    from . import anchors as anchors_mod
+
+    revoked = None
+    if anchor_revocations is not None:
+        revoked = anchor_revocations(issuer, payload["ain"])
+        state["anchors_current"] = True
+
+    def resolve(attester: str) -> IssuerKeySet | None:
+        if attester == issuer:
+            return key_set
+        return anchor_keys(attester) if anchor_keys is not None else None
+
+    usable: list[Mapping[str, Any]] = []
+    for index, anchor in enumerate(payload["anchors"]):
+        own_key = anchor["kind"] == "vouch" or is_onion_issuer(anchor["attester"])
+        if not own_key and resolve(anchor["attester"]) is None:
+            if on_issuers_word:
+                warnings.append(
+                    f"anchors[{index}] ({anchor['kind']} from {anchor['attester']})"
+                    " counted on the issuer's signature: this verifier cannot"
+                    " resolve its attester"
+                )
+                usable.append(anchor)
+            else:
+                warnings.append(
+                    f"anchors[{index}] ({anchor['kind']} from {anchor['attester']})"
+                    " does not count: its attester is unresolvable here and the"
+                    " issuer is honored provisional, so its word is not enough"
+                )
+            continue
+        try:
+            anchors_mod.verify_anchor(
+                anchor,
+                ain=payload["ain"],
+                issuer=issuer,
+                root_key=payload["root_key"],
+                resolver=resolve,
+            )
+        except AidaIdError as exc:
+            warnings.append(f"anchors[{index}] does not count: {exc.message}")
+            continue
+        usable.append(anchor)
+    earned = anchors_mod.score(
+        usable,
+        at=reference,
+        ain=payload["ain"],
+        root_key=payload["root_key"],
+        revoked=revoked,
+    )
+    state["anchor_points"] = earned.total
+    state["anchor_score"] = earned
+    if revoked is None:
+        warnings.append(
+            "anchor revocations were not consulted; only expiry was applied to the"
+            " anchors"
+        )
+    effective = asserted if asserted != "real" else earned.stage
+    state["stage"] = effective
+    return effective
 
 
 __all__ = [
@@ -2233,6 +2463,7 @@ __all__ = [
     "MIN_GENERATION",
     "NON_STAGES",
     "ONION_SUFFIX",
+    "OPTIONAL_PAYLOAD_MEMBERS",
     "PAYLOAD_MEMBERS",
     "RECOMMENDED_LIFETIME_DAYS",
     "STAGES",

@@ -12,9 +12,10 @@ against the vector file.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from aida_id import ain as ain_mod
+from aida_id import anchors as anchors_mod
 from aida_id import card as card_mod
 from aida_id import issuers, keys, ledger
 
@@ -82,12 +83,40 @@ def make_holder(
     bound_at: str = BOUND_AT,
     issued_at: str = ISSUED_AT,
     channels: Sequence[Mapping[str, Any]] = (),
+    anchors: "Callable[[str, keys.SigningKey], Sequence[Mapping[str, Any]]] | None" = None,
+    anchor_keys: Any = None,
+    legacy_real: bool = False,
 ) -> Holder:
-    """Mint a complete, valid card with one active device."""
+    """Mint a complete, valid card with one active device.
+
+    `stage="real"` earns its stage the way charter v1.7 says a card does: with
+    no `anchors` given, the issuer attests an `onion` anchor for a freshly
+    generated holder onion address -- the old rule's one way to REAL, recorded
+    as the new rule's anchor. `anchors(ain, root)` builds any other set over
+    the subject and root key minted here. `legacy_real=True` mints the
+    onion-era shape, `stage: "real"` with no `anchors` member at all.
+    """
     root = new_key()
     device = new_key()
     dh = keys.AgreementKey.generate()
     subject = ain or new_ain()
+    anchor_set: list[dict[str, Any]] | None = None
+    if anchors is not None:
+        anchor_set = [dict(a) for a in anchors(subject, root)]
+    elif stage == "real" and not legacy_real:
+        holder_onion, _ = onion_issuer()
+        anchor_set = [
+            anchors_mod.make_anchor(
+                issuer_key,
+                kind="onion",
+                attester=issuer,
+                evidence=holder_onion,
+                ain=subject,
+                issuer=issuer,
+                root_key=root.public_key,
+                verified_at=bound_at,
+            )
+        ]
 
     statement = card_mod.binding_statement(
         ain=subject,
@@ -116,11 +145,16 @@ def make_holder(
         binding_sig=binding_sig,
         generation=generation,
         kind=kind,
-        stage=stage,
+        stage=None if anchor_set is not None else stage,
         devices=[entry],
         channels=list(channels),
         issued_at=issued_at,
+        anchors=anchor_set,
+        anchor_keys=anchor_keys,
+        legacy_real=legacy_real,
     )
+    if document["payload"]["stage"] != stage and anchors is None:
+        raise AssertionError(f"make_holder asked for {stage}, minted {document['payload']['stage']}")
     return Holder(
         ain=subject,
         issuer=issuer,

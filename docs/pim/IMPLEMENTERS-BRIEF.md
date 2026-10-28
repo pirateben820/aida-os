@@ -68,7 +68,8 @@ One JSON object. The issuer's signature covers **everything except `signature`**
 | `binding_sig` | string | REQUIRED | 86 chars. Root-key signature, tag `.binding`, over `{ain, issuer, root_key, generation, bound_at}`, **all five taken from this card**. |
 | `devices` | array | REQUIRED | Device objects; MAY be empty. Accept ≥ 32 entries. |
 | `channels` | array | REQUIRED | Channel objects; MAY be empty. Accept ≥ 8 entries. |
-| `stage` | string | REQUIRED | `"verified"` or `"real"` only, totally ordered `verified < real`. `guest`/`local` describe a subject with **no** card, MUST NOT appear, and MUST NOT be used as `min_stage`. |
+| `stage` | string | REQUIRED | `"verified"` or `"real"` only, totally ordered `verified < real`. `guest`/`local` describe a subject with **no** card, MUST NOT appear, and MUST NOT be used as `min_stage`. With `anchors`, the stage the anchors earn at `issued_at`; readers recompute it and never raise it (spec §6.11.7). |
+| `anchors` | array | OPTIONAL | Anchor objects `{kind, attester, key_id, evidence, verified_at, expires_at, sig}` (spec §4.5.1). REAL = 100 points: countersign 100, onion 100, vouch 40 (cap 100), linked_account 50 (cap 75), play_history 50, passkey 25. Absent = onion-era card, `stage` read as asserted. |
 | `issued_at` | string | REQUIRED | Timestamp. |
 | `expires_at` | string | REQUIRED | Strictly greater than `issued_at`. `expires_at − issued_at` MUST NOT exceed **90 days**, SHOULD NOT exceed 30. |
 

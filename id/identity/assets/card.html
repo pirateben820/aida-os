@@ -139,7 +139,7 @@
         </div>
 
         <div class="holo" id="holo"></div>
-        <div class="grade-seal" id="grade-seal"><span class="grade-word" id="grade-word">REAL</span><span class="grade-sub">network verified</span></div>
+        <div class="grade-seal" id="grade-seal"><span class="grade-word" id="grade-word">REAL</span><span class="grade-sub">trust earned</span></div>
 
         <div class="mid">
           <div class="photo-row">
@@ -402,11 +402,11 @@ function render() {
   const seal = document.getElementById('grade-seal');
   seal.className = 'grade-seal ' + t.grade;
   document.getElementById('grade-word').textContent = t.grade.toUpperCase();
-  seal.querySelector('.grade-sub').textContent = t.grade === 'real' ? 'network verified' : 'this node only';
+  seal.querySelector('.grade-sub').textContent = t.grade === 'real' ? 'trust earned' : 'this node only';
   const od = document.getElementById('onion-dot');
   const ot = document.getElementById('onion-text');
   if (t.onion) { od.style.background = '#4ade80'; ot.textContent = t.onion; }
-  else { od.style.background = 'rgba(255,255,255,.2)'; ot.textContent = 'no onion anchor — local id'; }
+  else { od.style.background = 'rgba(255,255,255,.2)'; ot.textContent = 'no onion (one of six anchors)'; }
   const ar = document.getElementById('agree-row');
   ar.innerHTML = '';
   t.agreements.forEach(a => { const c = document.createElement('span'); c.className = 'agree-chip'; c.textContent = a; ar.appendChild(c); });

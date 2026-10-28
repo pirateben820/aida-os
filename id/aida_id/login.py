@@ -1720,7 +1720,11 @@ def verify_response(
     )
     state["verification"] = verification
     if isinstance(document.get("payload"), Mapping):
-        state["stage"] = document["payload"].get("stage")
+        # The effective stage (charter v1.7), which a lapsed anchor can lower
+        # below the card's own word and nothing can raise above it. It is what
+        # the receipt carries, so a receipt never says `real` for a card whose
+        # anchors no longer earn it.
+        state["stage"] = verification.stage or document["payload"].get("stage")
     if not verification.ok:
         failed = verification.failure
         if trust_store is None and failed is not None and failed.name == "policy":
@@ -1896,7 +1900,8 @@ def receipt_for(
 ) -> str:
     """Mint the receipt a successful `verify_response` earned.
 
-    `stage` is copied from the card and a verifier MUST NOT raise it; the
+    `stage` is the card's effective stage (charter v1.7: its own `stage`,
+    lowered if its anchors have lapsed) and a verifier MUST NOT raise it; the
     audience is the one step 2 verified, not one supplied again here.
 
     `result.ok` alone is not enough. A `LoginResult` is an ordinary dataclass a

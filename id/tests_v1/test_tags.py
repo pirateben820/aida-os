@@ -22,6 +22,7 @@ from aida_id.tags import (
     SEPARATOR,
     SIGNATURE_TAGS,
     TAG_AGREEMENT,
+    TAG_ANCHOR,
     TAG_BINDING,
     TAG_CARD,
     TAG_CLAIM,
@@ -29,7 +30,9 @@ from aida_id.tags import (
     TAG_DEVICE_REVOKE,
     TAG_KEYCHAIN,
     TAG_LEDGER,
+    TAG_LINK_PROOF,
     TAG_ONION_PROOF,
+    TAG_PLAY,
     TAG_REBIND,
     TAG_WITHDRAWAL,
     Signer,
@@ -52,8 +55,11 @@ def sample(tag: str) -> dict:
     }
 
 
-def test_the_registry_is_eighteen_tags_and_five_labels():
-    """Charter v1.6 §3.1/§3.2: eighteen signature tags, five domain labels.
+def test_the_registry_is_twenty_one_tags_and_five_labels():
+    """Charter v1.7 §3.1/§3.2: twenty-one signature tags, five domain labels.
+
+    v1.7 adds the three anchor tags and no label; the v1.6 assertions below
+    (the withdrawal row, the keyed labels) still hold and are kept.
 
     The counts moved for the first time since v1.2, and the charter requires
     every site stating them to move in the same round. This asserts the counts,
@@ -63,9 +69,23 @@ def test_the_registry_is_eighteen_tags_and_five_labels():
     covered both constructions would be the same defect as a tag covering two
     message shapes.
     """
-    assert len(REGISTRY) == 18
-    assert len(SIGNATURE_TAGS) == 18
+    assert len(REGISTRY) == 21
+    assert len(SIGNATURE_TAGS) == 21
     assert len(DOMAIN_LABELS) == 5
+
+    assert {TAG_ANCHOR, TAG_LINK_PROOF, TAG_PLAY} <= set(REGISTRY)
+    anchor = row(TAG_ANCHOR)
+    assert anchor.signers == (Signer.ATTESTER_KEY, Signer.VOUCHER_ROOT_KEY)
+    assert anchor.members == (
+        "ain", "issuer", "root_key", "kind", "attester", "key_id", "evidence",
+        "verified_at", "expires_at",
+    )
+    assert anchor.closed
+    assert row(TAG_LINK_PROOF).signers == (Signer.ROOT_KEY,)
+    assert row(TAG_LINK_PROOF).members == ("ain", "issuer", "root_key", "account")
+    assert row(TAG_PLAY).signers == (Signer.ATTESTER_KEY,)
+    # A holder's onion anchor reuses the onion proof unchanged: no new row.
+    assert row(TAG_ONION_PROOF).members == ("issuer", "nonce", "proved_at")
 
     assert TAG_WITHDRAWAL in REGISTRY
     withdrawal = row(TAG_WITHDRAWAL)
@@ -98,8 +118,9 @@ def test_the_module_docstring_states_the_registry_counts():
     import aida_id.tags as tags_module
 
     text = (tags_module.__doc__ or "").lower()
-    assert "eighteen signature tags" in text
+    assert "twenty-one signature tags" in text
     assert "five non-signature domain labels" in text
+    assert "eighteen signature tags" not in text
     # The superseded counts, as counts. The ordinal "seventeenth" survives on
     # purpose: the module records *why* the seventeenth tag was refused a row
     # of its own, and that disposition is what tells a reader the registry

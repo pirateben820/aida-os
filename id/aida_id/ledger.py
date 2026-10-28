@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from . import ain as ain_mod
+from . import anchors as anchors_mod
 from . import keys as keys_mod
 from . import store as store_mod
 from .errors import AidaIdError, EncodingError, MemberSetError, PolicyError
@@ -118,7 +119,10 @@ is `authority == _ROOT_AUTHORITY`, spelled out at its one site.
 """
 _DEVICE_ROLES = frozenset({"device", "root_or_device"})
 
-_CLOSED_VOCABULARY = "the event vocabulary is closed at eleven events"
+_CLOSED_VOCABULARY = "the event vocabulary is closed at thirteen events"
+_ANCHOR_SCORE = (
+    "an anchor block records the score and stage its chain computes after it"
+)
 _KEYCHAIN_VOCABULARY = "the key-history vocabulary is closed at three events"
 _WHITELIST = "detail carries exactly the members its event's row lists"
 _PREIMAGE_RULE = (
@@ -369,6 +373,38 @@ _LEDGER_ROWS: tuple[EventRow, ...] = (
         note="sixteen members; `bound_at` and `pop_sig` are published, never derived",
     ),
     EventRow(event="ain_recheck", required=("old_ain", "new_ain")),
+    EventRow(
+        event="anchor_added",
+        required=("issuer", "root_key", "anchor", "score", "stage"),
+        enums={"stage": frozenset({"verified", "real"})},
+        note=(
+            "charter v1.7: an anchor toward stage real; `anchor` is the complete"
+            " anchor object, so it is its own preimage, and `score` and `stage`"
+            " are recomputed from the chain and MUST agree"
+        ),
+    ),
+    EventRow(
+        event="anchor_revoked",
+        required=(
+            "kind",
+            "attester",
+            "evidence",
+            "revoked_at",
+            "reason",
+            "score",
+            "stage",
+        ),
+        enums={
+            "kind": frozenset(anchors_mod.KINDS),
+            "reason": anchors_mod.REVOKE_REASONS,
+            "stage": frozenset({"verified", "real"}),
+        },
+        occurred_at="revoked_at",
+        note=(
+            "charter v1.7: an anchor stops counting, named by kind, attester and"
+            " evidence; a drop from real to verified is this block's `stage`"
+        ),
+    ),
 )
 
 _KEYCHAIN_ROWS: tuple[EventRow, ...] = (
@@ -777,6 +813,11 @@ _MEMBER_RULES: Mapping[str, Callable[[object, str], Any]] = {
     "actor_class": _text,
     "reason": _text,
     "event": _text,
+    "kind": _text,
+    "attester": _text,
+    "evidence": _text,
+    "stage": _text,
+    "score": _non_negative,
 }
 """Per-member canonical form, keyed by name and applied wherever it appears.
 
@@ -1118,7 +1159,29 @@ def _check_ain_recheck(block: Mapping[str, Any], detail: Mapping[str, Any]) -> N
         )
 
 
+def _check_anchor_added(block: Mapping[str, Any], detail: Mapping[str, Any]) -> None:
+    try:
+        anchors_mod.require_anchor(detail["anchor"], "anchor_added.detail.anchor")
+    except AidaIdError as exc:
+        raise ChainError(exc.message, rule=exc.rule, index=_index_of(block)) from exc
+
+
+def _check_anchor_revoked(block: Mapping[str, Any], detail: Mapping[str, Any]) -> None:
+    where = "anchor_revoked.detail"
+    try:
+        kind = anchors_mod.require_kind(detail["kind"], f"{where}.kind")
+        if anchors_mod.RULES[kind].attester_form == "ain":
+            _ain_value(detail["attester"], f"{where}.attester")
+        else:
+            _locator(detail["attester"], f"{where}.attester")
+        anchors_mod.require_evidence(kind, detail["evidence"], f"{where}.evidence")
+    except AidaIdError as exc:
+        raise ChainError(exc.message, rule=exc.rule, index=_index_of(block)) from exc
+
+
 _ROW_CHECKS: Mapping[str, Callable[[Mapping[str, Any], Mapping[str, Any]], None]] = {
+    "anchor_added": _check_anchor_added,
+    "anchor_revoked": _check_anchor_revoked,
     "binding": _check_binding,
     "device_added": _check_device_added,
     "device_revoked": _check_device_revoked,
@@ -1960,6 +2023,15 @@ class ChainVerdict:
     advisory_revocations: Mapping[str, AdvisoryRevocation] = field(default_factory=dict)
     policy_seq: int = 0
     open_recoveries: tuple[str, ...] = ()
+    anchors: tuple[Mapping[str, Any], ...] = ()
+    """The anchors active at the tip and bound to the live root key (v1.7)."""
+    anchor_revocations: Mapping[tuple[str, str, str], str] = field(default_factory=dict)
+    """Natural key -> `revoked_at`, for every anchor this chain revoked.
+
+    This is the answer `card.verify_card(anchor_revocations=...)` asks for:
+    pass `verdict.revocations_for`. A card minted before a revocation still
+    carries the anchor; this is what stops it counting before the card
+    expires."""
     guardian_policy: GuardianPolicy | None = None
     """The policy in force at the tip, which is not always the highest published.
 
@@ -1973,6 +2045,30 @@ class ChainVerdict:
     @property
     def length(self) -> int:
         return self.tip_index + 1
+
+    def revocations_for(self, issuer: str, ain: str) -> Mapping[tuple[str, str, str], str]:
+        """`anchor_revocations`, for this chain's subject only.
+
+        Shaped as `verify_card`'s `anchor_revocations` callable. A chain for
+        one AIN says nothing about another, so asking it about one is refused
+        rather than answered with an empty map that would read as "none".
+        """
+        if ain != self.subject:
+            raise PolicyError(
+                f"this chain is for {self.subject}, not {ain}",
+                rule="a chain answers for its own subject",
+            )
+        return dict(self.anchor_revocations)
+
+    def anchor_score(self, at: str) -> "anchors_mod.AnchorScore":
+        """The chain's own anchors scored at `at`, against its live root key."""
+        return anchors_mod.score(
+            self.anchors,
+            at=at,
+            ain=self.subject,
+            root_key=self.root_key or "",
+            revoked=self.anchor_revocations,
+        )
 
     @property
     def active_devices(self) -> tuple[str, ...]:
@@ -2179,7 +2275,7 @@ def verify_chain(
     seen_policies: set[int] = set()
     prev_hash = ZERO_HASH
     last_ts: str | None = None
-    state = _ChainState()
+    state = _ChainState(key_set=key_set if spec is LEDGER_CHAIN else None)
     unverified: list[str] = []
     events: list[str] = []
     chain_subject: str | None = None
@@ -2303,11 +2399,13 @@ def verify_chain(
         generation=state.generation,
         root_key=holder.root_key,
         devices=dict(state.devices),
-        unverified=tuple(unverified),
+        unverified=tuple(unverified + state.unverified),
         events=tuple(events),
         advisory_revocations=dict(state.advisory),
         policy_seq=state.policy_seq,
         open_recoveries=state.open_of_kind(RECOVERY_OPENER),
+        anchors=tuple(state.live_anchors(holder.root_key)),
+        anchor_revocations=dict(state.anchor_revocations),
         guardian_policy=(
             state.policy_in_force(last_ts) if last_ts is not None else None
         ),
@@ -2420,6 +2518,17 @@ class _ChainState:
     open_recoveries: dict[str, _Opener] = field(default_factory=dict)
     advisory: dict[str, AdvisoryRevocation] = field(default_factory=dict)
     policies: list[GuardianPolicy] = field(default_factory=list)
+    issuer: str | None = None
+    key_set: "KeySet | None" = None
+    anchors: dict[tuple[str, str, str], tuple[dict[str, Any], str]] = field(
+        default_factory=dict
+    )
+    anchor_revocations: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    unverified: list[str] = field(default_factory=list)
+
+    def live_anchors(self, root_key: str | None) -> list[dict[str, Any]]:
+        """Active anchors bound to `root_key`; a recovery leaves the rest behind."""
+        return [anchor for anchor, bound in self.anchors.values() if bound == root_key]
 
     def open_of_kind(self, kind: str) -> tuple[str, ...]:
         """The open `recovery_id`s of one kind, sorted.
@@ -2502,6 +2611,7 @@ def _state_binding(
     holder.root_key = detail["root_key"]
     holder.learn(detail["root_key"])
     state.generation = detail["generation"]
+    state.issuer = detail["issuer"]
 
 
 def _state_device_added(
@@ -3060,6 +3170,138 @@ def _state_rebind(
     state.generation = detail["generation"]
 
 
+class _ChainAttesterKeys:
+    """The chain's own issuer key set, shaped as an attester resolver's answer."""
+
+    def __init__(self, key_set: "KeySet") -> None:
+        self._key_set = key_set
+
+    def select(self, key_id: str) -> "IssuerKey | None":
+        return self._key_set.select(key_id) if key_id in self._key_set else None
+
+
+def _anchor_score_agrees(
+    block: Mapping[str, Any],
+    detail: Mapping[str, Any],
+    holder: HolderKeys,
+    state: _ChainState,
+    position: int,
+) -> None:
+    after = anchors_mod.score(
+        state.live_anchors(holder.root_key),
+        at=block["ts"],
+        ain=_subject_of(block, LEDGER_CHAIN),
+        root_key=holder.root_key or "",
+        revoked=state.anchor_revocations,
+    )
+    if (detail["score"], detail["stage"]) != (after.total, after.stage):
+        raise ChainError(
+            f"{block['event']} records score {detail['score']} ({detail['stage']});"
+            f" the chain computes {after.total} ({after.stage}) at {block['ts']}",
+            rule=_ANCHOR_SCORE,
+            index=position,
+        )
+
+
+def _state_anchor_added(
+    block: Mapping[str, Any],
+    detail: Mapping[str, Any],
+    holder: HolderKeys,
+    state: _ChainState,
+    position: int,
+) -> None:
+    """An anchor enters: bound to this chain, verified where it can be, scored."""
+    anchor = dict(detail["anchor"])
+    subject = _subject_of(block, LEDGER_CHAIN)
+    if detail["issuer"] != state.issuer:
+        raise ChainError(
+            f"anchor_added names {detail['issuer']}; this chain's issuer is {state.issuer}",
+            rule=_PREIMAGE_RULE,
+            index=position,
+        )
+    if detail["root_key"] != holder.root_key:
+        raise ChainError(
+            "anchor_added.root_key is not the chain's live root key",
+            rule="an anchor is bound to the root key it was attested for",
+            index=position,
+        )
+    if duration_seconds(anchor["verified_at"], block["ts"]) < -SKEW_SECONDS:
+        raise ChainError(
+            "an anchor is recorded after it was verified, not before",
+            rule="a block is appended after the act it records",
+            index=position,
+        )
+    key = anchors_mod.natural_key(anchor)
+    if key in state.anchors:
+        raise ChainError(
+            f"the anchor {key} is already active; revoke it before re-attesting it",
+            rule="one active anchor per kind, attester and evidence",
+            index=position,
+        )
+    revoked_at = state.anchor_revocations.get(key)
+    if revoked_at is not None and duration_seconds(anchor["verified_at"], revoked_at) >= 0:
+        raise ChainError(
+            f"the anchor {key} was revoked at {revoked_at}; a revoked anchor is"
+            " re-attested, never re-added",
+            rule="a revocation is not undone by replaying what it revoked",
+            index=position,
+        )
+    offline = anchor["kind"] == "vouch" or anchors_mod.card_mod.is_onion_issuer(
+        anchor["attester"]
+    )
+    own = anchor["attester"] == state.issuer and state.key_set is not None
+    if offline or own:
+        resolver = (
+            (lambda _attester: _ChainAttesterKeys(state.key_set)) if own else None
+        )
+        try:
+            anchors_mod.verify_anchor(
+                anchor,
+                ain=subject,
+                issuer=detail["issuer"],
+                root_key=detail["root_key"],
+                resolver=resolver,
+            )
+        except AidaIdError as exc:
+            raise ChainError(
+                f"anchor_added.detail.anchor: {exc.message}",
+                rule=exc.rule,
+                index=position,
+            ) from exc
+    else:
+        # Another node's attestation: its key is that node's business, and a
+        # chain carries no key set but its own issuer's. Recorded, not trusted.
+        state.unverified.append(f"{position}.anchor.sig")
+    state.anchors[key] = (anchor, detail["root_key"])
+    _anchor_score_agrees(block, detail, holder, state, position)
+
+
+def _state_anchor_revoked(
+    block: Mapping[str, Any],
+    detail: Mapping[str, Any],
+    holder: HolderKeys,
+    state: _ChainState,
+    position: int,
+) -> None:
+    """An anchor leaves: it must be active, and the score after is recomputed."""
+    key = (detail["kind"], detail["attester"], detail["evidence"])
+    if key not in state.anchors:
+        raise ChainError(
+            f"anchor_revoked names {key}, which is not an active anchor on this chain",
+            rule="a revocation names something the chain added",
+            index=position,
+        )
+    anchor, _bound = state.anchors.pop(key)
+    if duration_seconds(anchor["verified_at"], detail["revoked_at"]) < 0:
+        raise ChainError(
+            "an anchor is revoked after it was verified",
+            rule="a revocation follows what it revokes",
+            index=position,
+        )
+    state.anchor_revocations[key] = detail["revoked_at"]
+    _anchor_score_agrees(block, detail, holder, state, position)
+
+
 _STATE_RULES: Mapping[
     str,
     Callable[
@@ -3077,6 +3319,8 @@ _STATE_RULES: Mapping[
     "rebind_requested": _state_rebind_requested,
     "rebind_cancelled": _state_rebind_cancelled,
     "rebind": _state_rebind,
+    "anchor_added": _state_anchor_added,
+    "anchor_revoked": _state_anchor_revoked,
 }
 
 
@@ -3372,8 +3616,10 @@ class WithdrawalNotice:
 
     **It is not a tombstone block.** Appending a twelfth event erases nothing
     and adds a permanent public record that this person asked to be forgotten,
-    which is worse than doing nothing. The ledger event vocabulary stays at
-    **eleven** and `_LEDGER_ROWS` does not grow.
+    which is worse than doing nothing. The ledger event vocabulary did not grow
+    for it: it stood at **eleven** then, and the **thirteen** of charter v1.7
+    are those eleven plus `anchor_added` and `anchor_revoked` -- none of them a
+    withdrawal.
 
     **Withdrawal is final in v1.** There is no un-withdrawal, for the reason
     that refused `device_reinstated`, `rebind_matured` and `logout`: an issuer
