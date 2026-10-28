@@ -111,5 +111,5 @@ The cards stack on the Pi (`/DATA/AppData/community`) is up (site 200, `communit
 healthy; `community-bot-1` exited two weeks ago; checked-out branch `feat/church-page`, not
 `deployed`). It vendors `aida_id` at 84d7840, issues every v1 card at `stage: "verified"`, has no
 onion route and no anchor route — so today no live card can become REAL. Nothing there was
-changed. The owner of the community stack has an Alexandria task to adopt the rule (see the task
-id in Alexandria's pantheon log for 2026-10-28).
+changed. The owner of the community stack has Alexandria task **2026-10-28-003** (assigned `unassigned`,
+titled for the community-stack (cards) owner, who has no Alexandria name) to adopt the rule.
